@@ -1023,6 +1023,16 @@ pub fn default_ego_browser_candidates() -> Vec<PathBuf> {
     ]
 }
 
+/// Official OpenAI `tunnel-client` install locations outside a shell `PATH`.
+pub fn default_tunnel_client_candidates() -> Vec<PathBuf> {
+    vec![
+        home_dir().join(".local").join("bin").join("tunnel-client"),
+        PathBuf::from("/opt/homebrew/bin/tunnel-client"),
+        PathBuf::from("/usr/local/bin/tunnel-client"),
+        PathBuf::from("/opt/tunnel-client/tunnel-client"),
+    ]
+}
+
 pub fn current_os_installer_kind() -> crate::InstallerKind {
     crate::InstallerKind::PosixShell
 }

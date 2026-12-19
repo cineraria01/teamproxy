@@ -1038,6 +1038,131 @@ impl GeminiMcpUi {
     }
 }
 
+/// UI state of the Codex screen's "ChatGPT Dot 연동" card and system tray check item.
+#[derive(Debug, Clone)]
+pub struct CodexDotUi {
+    pub status: Option<teamproxy_server::dot_adapter::DotStatusSnapshot>,
+    pub cached_enabled: bool,
+    pub reading: bool,
+    pub saving: bool,
+    pub seq: u64,
+    pub sync_in_flight: bool,
+    pub tunnel_id_input: String,
+    pub tunnel_id_dirty: bool,
+    pub org_id_input: String,
+    pub org_id_dirty: bool,
+    pub api_key_input: String,
+    pub model_input: String,
+    pub model_dirty: bool,
+    pub effort_input: String,
+    pub effort_dirty: bool,
+}
+
+impl Default for CodexDotUi {
+    fn default() -> Self {
+        Self {
+            status: None,
+            cached_enabled: false,
+            reading: false,
+            saving: false,
+            seq: 0,
+            sync_in_flight: false,
+            tunnel_id_input: String::new(),
+            tunnel_id_dirty: false,
+            org_id_input: String::new(),
+            org_id_dirty: false,
+            api_key_input: String::new(),
+            model_input: teamproxy_core::dot_bridge::DEFAULT_DOT_MODEL.to_string(),
+            model_dirty: false,
+            effort_input: teamproxy_core::dot_bridge::DEFAULT_DOT_EFFORT.to_string(),
+            effort_dirty: false,
+        }
+    }
+}
+
+impl CodexDotUi {
+    pub fn is_enabled(&self) -> bool {
+        self.status
+            .as_ref()
+            .map_or(self.cached_enabled, |s| s.enabled)
+    }
+
+    pub fn selected_model(&self) -> &str {
+        if self.model_input.is_empty() {
+            teamproxy_core::dot_bridge::DEFAULT_DOT_MODEL
+        } else {
+            self.model_input.as_str()
+        }
+    }
+
+    pub fn selected_effort(&self) -> &str {
+        if self.effort_input.is_empty() {
+            teamproxy_core::dot_bridge::DEFAULT_DOT_EFFORT
+        } else {
+            self.effort_input.as_str()
+        }
+    }
+
+    pub fn begin_read(&mut self) -> Option<u64> {
+        if self.reading || self.saving {
+            return None;
+        }
+        self.seq = self.seq.saturating_add(1);
+        self.reading = true;
+        Some(self.seq)
+    }
+
+    pub fn apply_status(&mut self, seq: u64, snap: teamproxy_server::dot_adapter::DotStatusSnapshot) {
+        if seq != self.seq {
+            return;
+        }
+        self.reading = false;
+        self.install_snapshot(snap, false);
+    }
+
+    pub fn install_snapshot(
+        &mut self,
+        snap: teamproxy_server::dot_adapter::DotStatusSnapshot,
+        clear_clean_edits: bool,
+    ) {
+        self.cached_enabled = snap.enabled;
+        if clear_clean_edits || !self.tunnel_id_dirty {
+            self.tunnel_id_input = snap.tunnel_id.clone().unwrap_or_default();
+            self.tunnel_id_dirty = false;
+        }
+        if clear_clean_edits || !self.org_id_dirty {
+            self.org_id_input = snap.organization_id.clone().unwrap_or_default();
+            self.org_id_dirty = false;
+        }
+        if clear_clean_edits || !self.model_dirty {
+            self.model_input = snap.default_dot_model.clone();
+            self.model_dirty = false;
+        }
+        if clear_clean_edits || !self.effort_dirty {
+            self.effort_input = snap.default_dot_effort_clamped();
+            self.effort_dirty = false;
+        }
+        if clear_clean_edits {
+            self.api_key_input.clear();
+        }
+        self.status = Some(snap);
+    }
+}
+
+trait DotSnapshotEffortExt {
+    fn default_dot_effort_clamped(&self) -> String;
+}
+
+impl DotSnapshotEffortExt for teamproxy_server::dot_adapter::DotStatusSnapshot {
+    fn default_dot_effort_clamped(&self) -> String {
+        teamproxy_core::dot_bridge::clamp_dot_effort(
+            &self.default_dot_model,
+            Some(&self.default_effort),
+            teamproxy_core::dot_bridge::DEFAULT_DOT_EFFORT,
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     // Lifecycle & polling & tray
@@ -1249,6 +1374,22 @@ pub enum Message {
     /// Result of the background `--minimized` pool autostart; does not own `busy_action`.
     AutostartPoolsFinished(Result<String, String>),
     DismissToast,
+
+    // Codex ChatGPT Dot bridge controls
+    CodexDotRefresh,
+    CodexDotStatusLoaded(u64, Box<teamproxy_server::dot_adapter::DotStatusSnapshot>),
+    CodexDotEnabledSynced(bool),
+    CodexDotToggle(bool),
+    CodexDotTunnelIdChanged(String),
+    CodexDotOrgIdChanged(String),
+    CodexDotApiKeyChanged(String),
+    CodexDotModelSelected(String),
+    CodexDotEffortSelected(String),
+    CodexDotSaveConfig,
+    CodexDotClearApiKey,
+    CodexDotRestartTunnel,
+    CodexDotResetOwner,
+    CodexDotWriteFinished(Result<teamproxy_server::dot_adapter::DotStatusSnapshot, String>, &'static str),
 }
 
 pub struct AppState {
@@ -1338,6 +1479,8 @@ pub struct AppState {
     pub self_update: SelfUpdateUi,
     /// Google screen "Gemini 웹 MCP" card.
     pub gemini_mcp: GeminiMcpUi,
+    /// Codex screen "ChatGPT Dot 연동" card.
+    pub codex_dot: CodexDotUi,
 }
 
 impl AppState {
@@ -1417,6 +1560,7 @@ impl AppState {
             quitting: false,
             self_update: SelfUpdateUi::default(),
             gemini_mcp: GeminiMcpUi::default(),
+            codex_dot: CodexDotUi::default(),
         }
     }
 
@@ -1902,6 +2046,33 @@ impl AppState {
         Task::perform(backend::gemini_mcp_status(), move |status| {
             Message::GeminiMcpStatusLoaded(seq, Box::new(status))
         })
+    }
+
+    /// Read-only status fetch for the Codex screen's "ChatGPT Dot 연동" card.
+    fn codex_dot_read_task(&mut self) -> Task<Message> {
+        if self.selected_pool != PoolKind::Codex {
+            return Task::none();
+        }
+        let Some(seq) = self.codex_dot.begin_read() else {
+            return Task::none();
+        };
+        Task::perform(backend::codex_dot_status(), move |snap| {
+            Message::CodexDotStatusLoaded(seq, Box::new(snap))
+        })
+    }
+
+    fn codex_dot_enabled_sync_task(&mut self) -> Task<Message> {
+        if self.codex_dot.sync_in_flight || self.codex_dot.saving {
+            return Task::none();
+        }
+        self.codex_dot.sync_in_flight = true;
+        Task::perform(backend::codex_dot_read_enabled(), Message::CodexDotEnabledSynced)
+    }
+
+    fn sync_tray_codex_dot(&self) {
+        if let Some(tray) = &self.tray {
+            tray.set_codex_dot_checked(self.codex_dot.is_enabled());
+        }
     }
 
     /// Fast path: only the selected pool (2–45ms).
@@ -2560,6 +2731,7 @@ impl AppState {
                     let (handle, rx) = tray::init_system_tray(
                         self.always_on,
                         self.gemini_relay_default_on(),
+                        self.codex_dot.is_enabled(),
                         self.instance_guard.as_deref(),
                     );
                     self.tray = handle;
@@ -2568,6 +2740,7 @@ impl AppState {
                     });
                     tasks.push(Task::run(stream, Message::TrayEvent));
                     tasks.push(self.relay_default_sync_task());
+                    tasks.push(self.codex_dot_enabled_sync_task());
                 }
                 if self.start_minimized {
                     self.start_minimized = false;
@@ -2603,6 +2776,23 @@ impl AppState {
                         backend::gemini_relay_toggle_default_from_tray(target),
                         |(res, relay)| Message::TrayGeminiRelayToggleFinished(res, relay),
                     )
+                }
+                TrayCommand::ToggleCodexDot => {
+                    if self.codex_dot.saving {
+                        self.sync_tray_codex_dot();
+                        return Task::none();
+                    }
+                    let target = !self.codex_dot.is_enabled();
+                    self.codex_dot.saving = true;
+                    self.codex_dot.seq = self.codex_dot.seq.saturating_add(1);
+                    let notice = if target {
+                        "ChatGPT Dot 연동을 켰습니다 (일반 Codex 계정·API는 사용하지 않습니다)."
+                    } else {
+                        "ChatGPT Dot 연동을 껐습니다 (기존 Codex 계정 풀로 복귀)."
+                    };
+                    Task::perform(backend::codex_dot_set_enabled(target), move |res| {
+                        Message::CodexDotWriteFinished(res, notice)
+                    })
                 }
                 TrayCommand::QuitApp => self.quit_app(),
             },
@@ -2686,9 +2876,15 @@ impl AppState {
                 )
             }
             Message::TickRefresh => {
-                let mut tasks = vec![self.relay_default_sync_task()];
+                let mut tasks = vec![
+                    self.relay_default_sync_task(),
+                    self.codex_dot_enabled_sync_task(),
+                ];
                 if !self.window_hidden && !self.refresh_in_flight {
                     tasks.push(self.periodic_snapshot_task());
+                    if self.selected_pool == PoolKind::Codex {
+                        tasks.push(self.codex_dot_read_task());
+                    }
                 }
                 Task::batch(tasks)
             }
@@ -2734,7 +2930,11 @@ impl AppState {
                         .unwrap_or_else(|| offline_detail(pool));
                 }
                 let snapshot = self.fast_snapshot_task();
-                Task::batch([snapshot, self.gemini_mcp_read_task()])
+                Task::batch([
+                    snapshot,
+                    self.gemini_mcp_read_task(),
+                    self.codex_dot_read_task(),
+                ])
             }
             Message::GeminiMcpStatusLoaded(seq, status) => {
                 self.gemini_mcp.apply_status(seq, *status);
@@ -3866,6 +4066,151 @@ impl AppState {
             }
             Message::DismissToast => {
                 self.toast = None;
+                Task::none()
+            }
+            Message::CodexDotRefresh => self.codex_dot_read_task(),
+            Message::CodexDotStatusLoaded(seq, snap) => {
+                self.codex_dot.apply_status(seq, *snap);
+                self.sync_tray_codex_dot();
+                Task::none()
+            }
+            Message::CodexDotEnabledSynced(enabled) => {
+                self.codex_dot.sync_in_flight = false;
+                if !self.codex_dot.saving {
+                    self.codex_dot.cached_enabled = enabled;
+                    if let Some(ref mut st) = self.codex_dot.status {
+                        st.enabled = enabled;
+                    }
+                    self.sync_tray_codex_dot();
+                }
+                Task::none()
+            }
+            Message::CodexDotToggle(enable) => {
+                if self.codex_dot.saving {
+                    return Task::none();
+                }
+                self.codex_dot.saving = true;
+                self.codex_dot.reading = false;
+                self.codex_dot.seq = self.codex_dot.seq.saturating_add(1);
+                let notice = if enable {
+                    "ChatGPT Dot 연동을 켰습니다 (일반 Codex 계정·API는 사용하지 않습니다)."
+                } else {
+                    "ChatGPT Dot 연동을 껐습니다 (기존 Codex 계정 풀로 복귀)."
+                };
+                Task::perform(backend::codex_dot_set_enabled(enable), move |res| {
+                    Message::CodexDotWriteFinished(res, notice)
+                })
+            }
+            Message::CodexDotTunnelIdChanged(val) => {
+                self.codex_dot.tunnel_id_input = val;
+                self.codex_dot.tunnel_id_dirty = true;
+                Task::none()
+            }
+            Message::CodexDotOrgIdChanged(val) => {
+                self.codex_dot.org_id_input = val;
+                self.codex_dot.org_id_dirty = true;
+                Task::none()
+            }
+            Message::CodexDotApiKeyChanged(val) => {
+                self.codex_dot.api_key_input = val;
+                Task::none()
+            }
+            Message::CodexDotModelSelected(model) => {
+                let clamped = teamproxy_core::dot_bridge::clamp_dot_effort(
+                    &model,
+                    Some(&self.codex_dot.effort_input),
+                    teamproxy_core::dot_bridge::DEFAULT_DOT_EFFORT,
+                );
+                self.codex_dot.model_input = model;
+                self.codex_dot.model_dirty = true;
+                self.codex_dot.effort_input = clamped;
+                self.codex_dot.effort_dirty = true;
+                Task::none()
+            }
+            Message::CodexDotEffortSelected(eff) => {
+                self.codex_dot.effort_input = eff;
+                self.codex_dot.effort_dirty = true;
+                Task::none()
+            }
+            Message::CodexDotSaveConfig => {
+                if self.codex_dot.saving {
+                    return Task::none();
+                }
+                self.codex_dot.saving = true;
+                self.codex_dot.reading = false;
+                self.codex_dot.seq = self.codex_dot.seq.saturating_add(1);
+                let patch = teamproxy_server::dot_adapter::DotConfigPatch {
+                    enabled: None,
+                    tunnel_id: Some(self.codex_dot.tunnel_id_input.clone()),
+                    organization_id: Some(self.codex_dot.org_id_input.clone()),
+                    api_key: (!self.codex_dot.api_key_input.trim().is_empty())
+                        .then(|| self.codex_dot.api_key_input.clone()),
+                    clear_api_key: false,
+                    default_dot_model: Some(self.codex_dot.selected_model().to_string()),
+                    default_effort: Some(self.codex_dot.selected_effort().to_string()),
+                    auto_start_tunnel: None,
+                    tunnel_health_port: None,
+                    turn_timeout_secs: None,
+                };
+                Task::perform(backend::codex_dot_save_config(patch), |res| {
+                    Message::CodexDotWriteFinished(res, "ChatGPT Dot 연동 설정을 저장했습니다.")
+                })
+            }
+            Message::CodexDotClearApiKey => {
+                if self.codex_dot.saving {
+                    return Task::none();
+                }
+                self.codex_dot.saving = true;
+                self.codex_dot.reading = false;
+                self.codex_dot.seq = self.codex_dot.seq.saturating_add(1);
+                let patch = teamproxy_server::dot_adapter::DotConfigPatch {
+                    clear_api_key: true,
+                    ..Default::default()
+                };
+                Task::perform(backend::codex_dot_save_config(patch), |res| {
+                    Message::CodexDotWriteFinished(res, "저장된 런타임 API 키를 삭제했습니다.")
+                })
+            }
+            Message::CodexDotRestartTunnel => {
+                if self.codex_dot.saving {
+                    return Task::none();
+                }
+                self.codex_dot.saving = true;
+                self.codex_dot.reading = false;
+                self.codex_dot.seq = self.codex_dot.seq.saturating_add(1);
+                Task::perform(backend::codex_dot_restart_tunnel(), |res| {
+                    Message::CodexDotWriteFinished(res, "tunnel-client 재시작을 요청했습니다.")
+                })
+            }
+            Message::CodexDotResetOwner => {
+                if self.codex_dot.saving {
+                    return Task::none();
+                }
+                self.codex_dot.saving = true;
+                self.codex_dot.reading = false;
+                self.codex_dot.seq = self.codex_dot.seq.saturating_add(1);
+                Task::perform(backend::codex_dot_reset_owner(), |res| {
+                    Message::CodexDotWriteFinished(res, "ChatGPT 소유자 핀을 초기화했습니다.")
+                })
+            }
+            Message::CodexDotWriteFinished(result, ok_notice) => {
+                self.codex_dot.saving = false;
+                match result {
+                    Ok(snap) => {
+                        let warn_not_ready = snap.enabled && !snap.ready;
+                        let msg = match (warn_not_ready, snap.not_ready_reason_ko.as_deref()) {
+                            (true, Some(reason)) => format!("{ok_notice} ({reason})"),
+                            _ => ok_notice.to_string(),
+                        };
+                        self.codex_dot.install_snapshot(snap, true);
+                        self.sync_tray_codex_dot();
+                        self.push_toast(msg, false);
+                    }
+                    Err(err) => {
+                        self.sync_tray_codex_dot();
+                        self.push_toast(err, true);
+                    }
+                }
                 Task::none()
             }
         }

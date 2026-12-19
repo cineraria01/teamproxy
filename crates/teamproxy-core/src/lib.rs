@@ -10,6 +10,7 @@ pub mod cli_tools;
 pub mod codex_reset_credits;
 pub mod codex_session;
 pub mod config;
+pub mod dot_bridge;
 pub mod gemini_mcp;
 pub mod lifecycle;
 pub mod metrics;

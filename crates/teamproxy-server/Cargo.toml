@@ -11,6 +11,7 @@ bytes.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
 h2.workspace = true
+hex.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
@@ -20,6 +21,7 @@ reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 teamproxy-core = { path = "../teamproxy-core" }
 teamproxy-platform = { path = "../teamproxy-platform" }
 tokio.workspace = true

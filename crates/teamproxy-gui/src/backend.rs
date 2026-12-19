@@ -6367,6 +6367,176 @@ pub async fn gemini_relay_toggle_default_from_tray(
     })
 }
 
+// ── Codex ChatGPT Dot bridge controls ────────────────────────────────────
+
+fn codex_dot_dir_from_disk() -> (PathBuf, TeamProxyConfig, PathBuf) {
+    let cfg_path = get_config_path(Some(PoolKind::Codex));
+    let cfg = load_or_create_config(&cfg_path, PoolKind::Codex)
+        .unwrap_or_else(|_| TeamProxyConfig::create_default(PoolKind::Codex));
+    let dot_dir = teamproxy_core::dot_bridge::resolve_dot_dir(Some(&cfg), Some(&cfg_path));
+    (cfg_path, cfg, dot_dir)
+}
+
+/// Lightweight 2-second poll for the tray checkmark so external `teamcodex dot on|off` CLI calls
+/// stay synchronized even while the GUI window is hidden.
+pub async fn codex_dot_read_enabled() -> bool {
+    tokio::task::spawn_blocking(|| {
+        let (_, _, dot_dir) = codex_dot_dir_from_disk();
+        teamproxy_core::dot_bridge::is_dot_enabled_in(&dot_dir)
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Read full Codex ChatGPT Dot status (from the live local server when running so `tunnelRunning` /
+/// `tunnelPid` are included, else directly from `<dot_dir>`).
+pub async fn codex_dot_status() -> teamproxy_server::dot_adapter::DotStatusSnapshot {
+    let (cfg_path, cfg, dot_dir) = codex_dot_dir_from_disk();
+    if cfg.client.is_none() {
+        let ctrl = resolve_local_control(local_http_client(1500).as_ref(), &cfg_path, &cfg).await;
+        if !ctrl.endpoint.is_remote {
+            if let Some(client) = local_http_client(2000) {
+                if let Ok(resp) = apply_control_auth(
+                    client.get(format!("{}/teamproxy/dot/status", ctrl.endpoint.base_url)),
+                    ctrl.endpoint.api_key.as_deref(),
+                )
+                .header("Host", format!("127.0.0.1:{}", ctrl.port))
+                .send()
+                .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(val) = resp.json::<Value>().await {
+                            if let Some(st) = val.get("status").cloned() {
+                                if let Ok(parsed) = serde_json::from_value(st) {
+                                    return parsed;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    tokio::task::spawn_blocking(move || {
+        teamproxy_server::dot_adapter::DotController::for_dot_dir(dot_dir).status_snapshot()
+    })
+    .await
+    .unwrap_or_else(|_| {
+        teamproxy_server::dot_adapter::DotController::for_dot_dir(
+            teamproxy_core::dot_bridge::default_dot_dir(),
+        )
+        .status_snapshot()
+    })
+}
+
+async fn codex_dot_post_control(
+    path: &'static str,
+    payload: Value,
+) -> Option<Result<teamproxy_server::dot_adapter::DotStatusSnapshot, String>> {
+    let (cfg_path, cfg, _) = codex_dot_dir_from_disk();
+    if cfg.client.is_some() {
+        return None;
+    }
+    let ctrl = resolve_local_control(local_http_client(1500).as_ref(), &cfg_path, &cfg).await;
+    if ctrl.endpoint.is_remote {
+        return None;
+    }
+    let client = local_http_client(3000)?;
+    let resp = apply_control_auth(
+        client.post(format!("{}{path}", ctrl.endpoint.base_url)),
+        ctrl.endpoint.api_key.as_deref(),
+    )
+    .header("Host", format!("127.0.0.1:{}", ctrl.port))
+    .json(&payload)
+    .send()
+    .await
+    .ok()?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return None;
+    }
+    let val: Value = resp.json().await.ok()?;
+    if status.is_success() {
+        let parsed = serde_json::from_value(val.get("status")?.clone()).ok()?;
+        Some(Ok(parsed))
+    } else {
+        let msg = val
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("ChatGPT Dot 설정 요청에 실패했습니다.")
+            .to_string();
+        Some(Err(msg))
+    }
+}
+
+pub async fn codex_dot_set_enabled(
+    enabled: bool,
+) -> Result<teamproxy_server::dot_adapter::DotStatusSnapshot, String> {
+    if let Some(res) =
+        codex_dot_post_control("/teamproxy/dot/toggle", json!({ "enabled": enabled })).await
+    {
+        return res;
+    }
+    tokio::task::spawn_blocking(move || {
+        let (_, _, dot_dir) = codex_dot_dir_from_disk();
+        teamproxy_server::dot_adapter::DotController::for_dot_dir(dot_dir)
+            .set_enabled(enabled)
+            .map_err(|e| redact_log_line(&e.to_string()))
+    })
+    .await
+    .map_err(|e| format!("Dot 모드 전환 작업 실패: {e}"))?
+}
+
+pub async fn codex_dot_save_config(
+    patch: teamproxy_server::dot_adapter::DotConfigPatch,
+) -> Result<teamproxy_server::dot_adapter::DotStatusSnapshot, String> {
+    let payload = json!({
+        "enabled": patch.enabled,
+        "tunnelId": patch.tunnel_id,
+        "organizationId": patch.organization_id,
+        "apiKey": patch.api_key,
+        "clearApiKey": patch.clear_api_key,
+        "defaultDotModel": patch.default_dot_model,
+        "defaultEffort": patch.default_effort,
+        "autoStartTunnel": patch.auto_start_tunnel,
+        "tunnelHealthPort": patch.tunnel_health_port,
+        "turnTimeoutSecs": patch.turn_timeout_secs,
+    });
+    if let Some(res) = codex_dot_post_control("/teamproxy/dot/config", payload).await {
+        return res;
+    }
+    tokio::task::spawn_blocking(move || {
+        let (_, _, dot_dir) = codex_dot_dir_from_disk();
+        teamproxy_server::dot_adapter::DotController::for_dot_dir(dot_dir)
+            .apply_patch(patch)
+            .map_err(|e| redact_log_line(&e.to_string()))
+    })
+    .await
+    .map_err(|e| format!("Dot 설정 저장 작업 실패: {e}"))?
+}
+
+pub async fn codex_dot_restart_tunnel() -> Result<teamproxy_server::dot_adapter::DotStatusSnapshot, String> {
+    if let Some(res) = codex_dot_post_control("/teamproxy/dot/tunnel/restart", json!({})).await {
+        return res;
+    }
+    Err("로컬 teamcodex 서버가 실행 중일 때만 터널을 재시작할 수 있습니다. 먼저 「서버 시작」을 누르세요.".to_string())
+}
+
+pub async fn codex_dot_reset_owner() -> Result<teamproxy_server::dot_adapter::DotStatusSnapshot, String> {
+    if let Some(res) = codex_dot_post_control("/teamproxy/dot/reset-owner", json!({})).await {
+        return res;
+    }
+    tokio::task::spawn_blocking(|| {
+        let (_, _, dot_dir) = codex_dot_dir_from_disk();
+        teamproxy_server::dot_adapter::DotController::for_dot_dir(dot_dir)
+            .reset_owner_pin()
+            .map_err(|e| redact_log_line(&e.to_string()))
+    })
+    .await
+    .map_err(|e| format!("소유자 핀 초기화 작업 실패: {e}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

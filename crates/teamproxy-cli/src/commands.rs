@@ -380,6 +380,9 @@ pub async fn dispatch(argv: &[String]) -> i32 {
     if cmd == "gemini-mcp" {
         return crate::gemini_mcp::cmd_gemini_mcp(inv.pool, sub_args).await;
     }
+    if cmd == "dot" && sub_args.first().map(String::as_str) == Some("mcp-serve") {
+        return crate::dot::cmd_dot_mcp_serve(&sub_args[1..]).await;
+    }
     if cmd == "cli" {
         return cmd_cli(&inv, sub_args).await;
     }
@@ -444,6 +447,7 @@ pub async fn dispatch(argv: &[String]) -> i32 {
         "env" => cmd_env(inv.pool, &config_path, sub_args).await,
         "byok" => cmd_byok(inv.pool, &config_path, sub_args).await,
         "remote" => cmd_remote(inv.pool, &config_path, sub_args).await,
+        "dot" => crate::dot::cmd_dot(inv.pool, &config_path, sub_args).await,
         other => {
             let msg = format!("알 수 없는 명령입니다: {other}");
             if as_json {
@@ -476,6 +480,7 @@ const KNOWN_NON_PASSTHROUGH_COMMANDS: &[&str] = &[
     "gui",
     "statusline",
     "doctor",
+    "dot",
     "gemini-mcp",
     "cli",
     "self-update",
@@ -665,6 +670,13 @@ BYOK & 원격:
       TeamProxy 자체 업데이트: 최신 릴리스 Ed25519 서명·SHA-256 검증 후 원자적 교체
       --check 확인만 · --force 같은 버전 재설치 · 실행 중 서버는 유휴 시 자동 전환
   self-update --auto on|off|status [--json]       자동 업데이트 켜기·끄기·조회 (GUI와 같은 설정)
+
+ChatGPT Dot 연동 (Codex · teamcodex 전용):
+  dot [status|on|off|prompt|subs|restart-tunnel|reset-owner] [--json]
+      체크(on)하면 일반 Codex 계정·API를 쓰지 않고 ChatGPT Dot(공식 Secure MCP Tunnel)으로 전환
+  dot setup [--tunnel-id <ID>] [--org-id <ORG>] [--api-key <키>|--api-key-stdin] [--clear-api-key] [--model <모델>] [--effort <강도>] [--auto-tunnel on|off] [--on|--off] [--json]
+      OpenAI Tunnel ID · 런타임 API 키(0600 격리 저장) · 기본 서브레인 모델·강도 설정
+  dot mcp-serve [--dot-dir <경로>]                tunnel-client가 띄우는 stdio MCP 서버 (직접 실행할 일 없음)
 
 Gemini 웹 MCP (Antigravity · teamagy 전용):
   gemini-mcp install|status|uninstall [--json]
@@ -1926,7 +1938,7 @@ async fn cmd_run(
             RelayTimeouts::from_config(&cfg),
         )
         .await?;
-        let exit = run_pool_cli(pool, relay_port, &cfg, None, &user_args, PoolCliLaunch::WaitBesideRelay).await;
+        let exit = run_pool_cli(pool, relay_port, &cfg, None, None, &user_args, PoolCliLaunch::WaitBesideRelay).await;
         let _ = shut_tx.send(true);
         return exit;
     }
@@ -1942,7 +1954,7 @@ async fn cmd_run(
     };
 
     // The server is its own daemon process: nothing here needs to outlive the hand-over.
-    run_pool_cli(pool, port, &cfg, verified_pid, &user_args, PoolCliLaunch::HandOver).await
+    run_pool_cli(pool, port, &cfg, Some(config_path), verified_pid, &user_args, PoolCliLaunch::HandOver).await
 }
 
 /// Final pool CLI argv for `run` / `resume`: teamproxy's own flags removed, the resume
@@ -2050,11 +2062,12 @@ async fn run_pool_cli(
     pool: PoolKind,
     port: u16,
     cfg: &TeamProxyConfig,
+    config_path: Option<&Path>,
     verified_pid: Option<u32>,
     user_args: &[String],
     launch: PoolCliLaunch,
 ) -> Result<i32> {
-    match pool_cli_command(pool, port, cfg, verified_pid, user_args).await? {
+    match pool_cli_command(pool, port, cfg, config_path, verified_pid, user_args).await? {
         Some(cmd) => launch_pool_cli(pool, cmd, launch).await,
         None => Ok(0),
     }
@@ -2066,6 +2079,7 @@ async fn pool_cli_command(
     pool: PoolKind,
     port: u16,
     cfg: &TeamProxyConfig,
+    config_path: Option<&Path>,
     verified_pid: Option<u32>,
     user_args: &[String],
 ) -> Result<Option<Command>> {
@@ -2097,7 +2111,14 @@ async fn pool_cli_command(
         PoolKind::Codex => {
             assert_safe_codex_args(user_args)?;
             let bin = resolve_codex_cli_bin();
-            let router = teamproxy_core::providers::codex::resolve_codex_router(cfg)?;
+            let dot_on = teamproxy_core::dot_bridge::is_dot_enabled_in(
+                &teamproxy_core::dot_bridge::resolve_dot_dir(Some(cfg), config_path),
+            );
+            let router = if dot_on {
+                None
+            } else {
+                teamproxy_core::providers::codex::resolve_codex_router(cfg)?
+            };
             let final_args = build_codex_proxy_args(
                 port,
                 user_args,
@@ -6547,6 +6568,7 @@ mod tests {
             ("install", "install [--pools"),
             ("uninstall", "uninstall [--pools"),
             ("doctor", "doctor [--json]"),
+            ("dot", "dot [status|on|off"),
             ("gui", "gui "),
             ("gemini-mcp", "gemini-mcp relay install"),
             ("self-update", "self-update --auto on|off|status"),

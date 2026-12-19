@@ -1054,6 +1054,16 @@ pub fn default_ego_browser_candidates() -> Vec<PathBuf> {
     out
 }
 
+/// Official OpenAI `tunnel-client` outside `PATH`: the user bin dir, then `%LOCALAPPDATA%\Programs\tunnel-client`.
+pub fn default_tunnel_client_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for dir in [default_bin_dir(), local_app_data().join("Programs").join("tunnel-client")] {
+        out.push(dir.join("tunnel-client.exe"));
+        out.push(dir.join("tunnel-client.cmd"));
+    }
+    out
+}
+
 pub fn current_os_installer_kind() -> crate::InstallerKind {
     crate::InstallerKind::PowerShell
 }

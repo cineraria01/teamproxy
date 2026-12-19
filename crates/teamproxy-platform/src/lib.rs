@@ -1541,6 +1541,38 @@ pub fn find_ego_browser_from(
     path_var: Option<std::ffi::OsString>,
     candidates: &[PathBuf],
 ) -> Option<PathBuf> {
+    find_named_binary_from("ego-browser", override_path, path_var, candidates)
+}
+
+/// Environment override for the official OpenAI `tunnel-client` executable (an absolute path).
+/// When set, it alone decides.
+pub const TUNNEL_CLIENT_ENV: &str = "TEAMPROXY_TUNNEL_CLIENT";
+
+/// The installed OpenAI Secure MCP Tunnel daemon (`tunnel-client`): [`TUNNEL_CLIENT_ENV`] when
+/// set, else `PATH`, else the per-OS install locations.
+pub fn find_tunnel_client() -> Option<PathBuf> {
+    find_tunnel_client_from(
+        std::env::var_os(TUNNEL_CLIENT_ENV),
+        std::env::var_os("PATH"),
+        &imp::default_tunnel_client_candidates(),
+    )
+}
+
+/// [`find_tunnel_client`] over explicit inputs.
+pub fn find_tunnel_client_from(
+    override_path: Option<std::ffi::OsString>,
+    path_var: Option<std::ffi::OsString>,
+    candidates: &[PathBuf],
+) -> Option<PathBuf> {
+    find_named_binary_from("tunnel-client", override_path, path_var, candidates)
+}
+
+fn find_named_binary_from(
+    bin_name: &str,
+    override_path: Option<std::ffi::OsString>,
+    path_var: Option<std::ffi::OsString>,
+    candidates: &[PathBuf],
+) -> Option<PathBuf> {
     let runnable = |p: &Path| {
         p.is_absolute() && p.to_str().is_some_and(|s| imp::resolve_binary_in_path_var(s, std::ffi::OsStr::new("")).is_some())
     };
@@ -1549,7 +1581,7 @@ pub fn find_ego_browser_from(
         return runnable(&p).then_some(p);
     }
     path_var
-        .and_then(|pv| imp::resolve_binary_in_path_var("ego-browser", &pv))
+        .and_then(|pv| imp::resolve_binary_in_path_var(bin_name, &pv))
         .or_else(|| candidates.iter().find(|c| runnable(c)).cloned())
 }
 
@@ -3440,6 +3472,34 @@ mod tests {
         assert_eq!(find_ego_browser_from(None, None, &candidates), Some(installed.join(&name)));
         assert_eq!(find_ego_browser_from(None, empty_path, &[missing]), None);
         assert!(imp::default_ego_browser_candidates().iter().all(|c| c.is_absolute()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tunnel_client_is_found_by_override_then_path_then_install_locations() {
+        let base = unique_test_dir("tunnel-client");
+        let on_path = base.join("path");
+        let installed = base.join("installed");
+        std::fs::create_dir_all(&on_path).unwrap();
+        std::fs::create_dir_all(&installed).unwrap();
+        let name = format!("tunnel-client{}", std::env::consts::EXE_SUFFIX);
+        let exe = std::env::current_exe().unwrap();
+        std::fs::copy(&exe, on_path.join(&name)).unwrap();
+        std::fs::copy(&exe, installed.join(&name)).unwrap();
+        let missing = base.join("missing").join(&name);
+        let path_var = Some(std::env::join_paths([&on_path]).unwrap());
+        let empty_path = Some(std::env::join_paths([base.join("empty")]).unwrap());
+        let candidates = [missing.clone(), installed.join(&name)];
+
+        assert_eq!(find_tunnel_client_from(Some(exe.clone().into()), None, &[]), Some(exe));
+        assert_eq!(find_tunnel_client_from(Some(missing.clone().into()), path_var.clone(), &candidates), None);
+        assert_eq!(find_tunnel_client_from(Some(name.clone().into()), path_var.clone(), &candidates), None);
+        let found = find_tunnel_client_from(None, path_var, &candidates).unwrap();
+        assert_eq!(found.parent(), Some(on_path.as_path()));
+        assert_eq!(find_tunnel_client_from(None, empty_path.clone(), &candidates), Some(installed.join(&name)));
+        assert_eq!(find_tunnel_client_from(None, None, &candidates), Some(installed.join(&name)));
+        assert_eq!(find_tunnel_client_from(None, empty_path, &[missing]), None);
+        assert!(imp::default_tunnel_client_candidates().iter().all(|c| c.is_absolute()));
         let _ = std::fs::remove_dir_all(&base);
     }
 

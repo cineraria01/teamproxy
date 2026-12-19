@@ -16,6 +16,7 @@ use crate::cursor_h2::{
     is_h2_preface_head, serve_cursor_h2_connection, CursorH2Context, PrefixedStream,
 };
 use crate::cursor_lane::{answer_cursor_lane_http, CursorLane, CursorLaneOptions};
+use crate::dot_adapter::{handle_dot_control_endpoint, DotController};
 use crate::remote::{
     apply_account_action_to_config, build_teamproxy_status, is_cross_site, is_loopback_host,
     is_loopback_ip, is_serve_request, parse_priority, presented_keys, remote_verdict,
@@ -411,6 +412,8 @@ struct ServerShared {
     remote_failures: AtomicU32,
     /// Cursor pool: the isolated OpenAI lane (`cursorOpenAI.enabled: false` → `None`).
     cursor_lane: Option<Arc<CursorLane>>,
+    /// Codex pool: ChatGPT Dot bridge & official `tunnel-client` supervisor (`None` on other pools).
+    dot_controller: Option<Arc<DotController>>,
     /// The listener is bound to a loopback address (`proxy.host` 127.0.0.1 / ::1 / localhost):
     /// every caller is local, so the loopback `Host` fence applies to all of them.
     bind_is_loopback: bool,
@@ -1200,7 +1203,10 @@ pub async fn start_proxy_server(
 ) -> Result<ProxyHandle> {
     config.assert_safe_for_server()?;
     let pool = config.pool_kind();
-    let allow_empty = config.proxy.allow_no_accounts == Some(true);
+    let dot_controller = (pool == PoolKind::Codex)
+        .then(|| DotController::new(&config, config_path.as_deref()));
+    let dot_enabled = dot_controller.as_ref().is_some_and(|d| d.is_enabled());
+    let allow_empty = config.proxy.allow_no_accounts == Some(true) || dot_enabled;
     if config.accounts.is_empty() && !allow_empty {
         return Err(anyhow!(
             "No accounts configured. Run `{} login` or set proxy.allowNoAccounts: true.",
@@ -1388,6 +1394,7 @@ pub async fn start_proxy_server(
         remote_cache: Mutex::new(remote_cache),
         remote_failures: AtomicU32::new(0),
         cursor_lane,
+        dot_controller,
         bind_is_loopback: bind_ip.is_loopback(),
         pending_upgrade: Mutex::new(None),
         supervision,
@@ -1429,6 +1436,9 @@ pub async fn start_proxy_server(
     let mut join_handles = Vec::new();
     // Joined on shutdown: the background loop writes its final quota snapshot before exiting.
     join_handles.push(warmup.spawn_background(token_refresh_ms, write_state_files, shut_rx.clone()));
+    if let Some(ref dot) = shared.dot_controller {
+        join_handles.push(dot.spawn_supervisor(shut_rx.clone()));
+    }
     join_handles.push(spawn_accept_loop(listener, shared.clone(), shut_rx.clone()));
     if let Some(v6) = v6_listener {
         join_handles.push(spawn_accept_loop(v6, shared.clone(), shut_rx));
@@ -1858,7 +1868,16 @@ async fn handle_http_request(
     // Increment `active_requests` with `SeqCst` before re-checking `draining` (Dekker pair with
     // `ProxyHandle::try_begin_upgrade_drain`) so no request can slip in after an idle upgrade
     // drain is armed.
-    let capacity = shared.account_manager.total_capacity().max(1);
+    let codex_dot_active = pool == PoolKind::Codex
+        && shared
+            .dot_controller
+            .as_ref()
+            .is_some_and(|d| d.is_enabled());
+    let capacity = if codex_dot_active {
+        shared.account_manager.total_capacity().max(8)
+    } else {
+        shared.account_manager.total_capacity().max(1)
+    };
     let current_active = shared.active_requests.fetch_add(1, Ordering::SeqCst);
     let active_guard = ActiveReqGuard(shared.active_requests.clone());
     if shared.draining.load(Ordering::SeqCst) && !(is_local && is_cursor_lane_path(path_only)) {
@@ -1898,7 +1917,14 @@ async fn handle_http_request(
         let model = (pool == PoolKind::Agy)
             .then(|| request_model(&body_bytes, true))
             .flatten();
-        let usable = shared.account_manager.usable_count_for_model(model.as_deref());
+        let usable = if codex_dot_active {
+            shared
+                .account_manager
+                .usable_count_for_model(model.as_deref())
+                .max(byok_cfg.min_usable_accounts.max(1))
+        } else {
+            shared.account_manager.usable_count_for_model(model.as_deref())
+        };
         // In-flight 0: the concurrency half was decided when the slot was reserved.
         let adm = admit_byok(usable, 0, &byok_cfg);
         if !adm.ok {
@@ -1943,6 +1969,17 @@ async fn handle_http_request(
             body_bytes = applied.body;
         } else {
             let _ = scrub_byok_headers_only(&mut headers);
+        }
+    }
+
+    // Codex ChatGPT Dot mode: when enabled, 100% of Codex traffic (`/codex/responses`,
+    // `/v1/responses`, `/v1/chat/completions`, `/v1/models`, and BYOK equivalents) is handled
+    // exclusively by the local Dot bridge — zero requests ever go to Codex upstream accounts.
+    if codex_dot_active {
+        if let Some(ref dot) = shared.dot_controller {
+            return dot
+                .handle_inference_http(&method, &effective_target, &headers, &body_bytes)
+                .await;
         }
     }
 
@@ -2528,8 +2565,33 @@ async fn handle_teamproxy_control(
                         && !teamproxy_core::auto_update::auto_update_disabled_by_env()
                 ),
             );
+            if let Some(ref dot) = shared.dot_controller {
+                obj.insert(
+                    "dot".into(),
+                    serde_json::to_value(dot.status_snapshot()).unwrap_or(Value::Null),
+                );
+            }
         }
         return json_response(StatusCode::OK, body);
+    }
+
+    if path == "/teamproxy/dot" || path.starts_with("/teamproxy/dot/") {
+        let ctrl_body = if method == Method::POST {
+            match read_bounded_body(req.into_body(), CONTROL_BODY_MAX_BYTES, body_timeout).await {
+                Ok(b) => b,
+                Err(e) => return body_read_error_response(e),
+            }
+        } else {
+            Vec::new()
+        };
+        return handle_dot_control_endpoint(
+            &method,
+            path,
+            &ctrl_body,
+            is_remote_serve,
+            shared.dot_controller.as_ref(),
+        )
+        .await;
     }
 
     // The shared BYOK master key and its Basic Auth unlock every pool on this machine: reading or
@@ -6038,6 +6100,7 @@ mod tests {
             }),
             remote_failures: AtomicU32::new(0),
             cursor_lane: None,
+            dot_controller: None,
             bind_is_loopback: true,
             pending_upgrade: Mutex::new(None),
             supervision: ServerSupervision::Unsupervised,

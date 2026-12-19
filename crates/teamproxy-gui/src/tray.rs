@@ -15,11 +15,14 @@ const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/tray-icon.png");
 
 /// Menu label for the always-relay toggle item in the system tray / menu bar.
 pub const GEMINI_RELAY_MENU_LABEL: &str = "Gemini 웹 중계";
+/// Menu label for the Codex ChatGPT Dot mode toggle in the system tray / menu bar.
+pub const CODEX_DOT_MENU_LABEL: &str = "ChatGPT Dot 연동 (Codex)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
     OpenDashboard,
     ToggleGeminiRelay,
+    ToggleCodexDot,
     QuitApp,
 }
 
@@ -76,6 +79,7 @@ pub struct SystemTrayHandle {
     _tray: TrayIcon,
     status_item: MenuItem,
     gemini_relay_item: CheckMenuItem,
+    codex_dot_item: CheckMenuItem,
 }
 
 impl SystemTrayHandle {
@@ -86,6 +90,12 @@ impl SystemTrayHandle {
     pub fn set_gemini_relay_checked(&self, enabled: bool) {
         if self.gemini_relay_item.is_checked() != enabled {
             self.gemini_relay_item.set_checked(enabled);
+        }
+    }
+
+    pub fn set_codex_dot_checked(&self, enabled: bool) {
+        if self.codex_dot_item.is_checked() != enabled {
+            self.codex_dot_item.set_checked(enabled);
         }
     }
 }
@@ -104,6 +114,7 @@ fn always_on_menu_label(always_on: bool) -> &'static str {
 pub fn init_system_tray(
     always_on: bool,
     gemini_relay_enabled: bool,
+    codex_dot_enabled: bool,
     instance_guard: Option<&teamproxy_platform::SingleInstanceGuard>,
 ) -> (Option<SystemTrayHandle>, mpsc::UnboundedReceiver<TrayCommand>) {
     let (tx, rx) = mpsc::unbounded_channel::<TrayCommand>();
@@ -131,14 +142,18 @@ pub fn init_system_tray(
     let open_item = MenuItem::new("대시보드 열기", true, None);
     let gemini_relay_item =
         CheckMenuItem::new(GEMINI_RELAY_MENU_LABEL, true, gemini_relay_enabled, None);
+    let codex_dot_item =
+        CheckMenuItem::new(CODEX_DOT_MENU_LABEL, true, codex_dot_enabled, None);
     let status_item = MenuItem::new(always_on_menu_label(always_on), false, None);
     let quit_item = MenuItem::new("완전 종료", true, None);
     let open_id = open_item.id().clone();
     let gemini_relay_id = gemini_relay_item.id().clone();
+    let codex_dot_id = codex_dot_item.id().clone();
     let quit_id = quit_item.id().clone();
 
     let _ = menu.append(&open_item);
     let _ = menu.append(&gemini_relay_item);
+    let _ = menu.append(&codex_dot_item);
     let _ = menu.append(&status_item);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&quit_item);
@@ -149,6 +164,8 @@ pub fn init_system_tray(
             let _ = tx_menu.send(TrayCommand::OpenDashboard);
         } else if ev.id == gemini_relay_id {
             let _ = tx_menu.send(TrayCommand::ToggleGeminiRelay);
+        } else if ev.id == codex_dot_id {
+            let _ = tx_menu.send(TrayCommand::ToggleCodexDot);
         } else if ev.id == quit_id {
             let _ = tx_menu.send(TrayCommand::QuitApp);
         }
@@ -187,6 +204,7 @@ pub fn init_system_tray(
             _tray: tray,
             status_item,
             gemini_relay_item,
+            codex_dot_item,
         }),
         rx,
     )
@@ -199,9 +217,11 @@ mod tests {
     #[test]
     fn tray_menu_labels_and_commands_cover_gemini_relay() {
         assert_eq!(GEMINI_RELAY_MENU_LABEL, "Gemini 웹 중계");
+        assert_eq!(CODEX_DOT_MENU_LABEL, "ChatGPT Dot 연동 (Codex)");
         assert!(always_on_menu_label(true).contains("켜짐"));
         assert!(always_on_menu_label(false).contains("꺼짐"));
         assert_ne!(TrayCommand::OpenDashboard, TrayCommand::ToggleGeminiRelay);
+        assert_ne!(TrayCommand::ToggleGeminiRelay, TrayCommand::ToggleCodexDot);
         assert_ne!(TrayCommand::ToggleGeminiRelay, TrayCommand::QuitApp);
     }
 }
