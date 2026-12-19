@@ -17,7 +17,7 @@ use sha2::Digest as _;
 
 use super::error::GeminiError;
 use super::protocol::{WebModel, AGENT_PATH, CHAT_PATH};
-use super::usage::{format_unresolved_limit_ko, AccountUsage};
+use super::usage::AccountUsage;
 
 /// Environment variable that replaces the Gemini web accounts registry path.
 pub const ACCOUNTS_ENV: &str = "TEAMPROXY_GEMINI_WEB_ACCOUNTS";
@@ -273,10 +273,6 @@ impl GeminiWebAccount {
             models: self.models.clone(),
             last_checked_ms: self.last_checked_ms,
             usage: self.usage.clone(),
-            auto_select_note: self
-                .usage
-                .as_ref()
-                .and_then(|u| format_unresolved_limit_ko(u, crate::config::now_ms())),
         }
     }
 
@@ -324,10 +320,6 @@ pub struct AccountPublicView {
     pub last_checked_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<AccountUsage>,
-    /// Korean notice while auto-selection tries this account after the healthy ones
-    /// ([`format_unresolved_limit_ko`]); absent otherwise.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_select_note: Option<String>,
 }
 
 /// Compact account reference attached to `gemini_models` and `gemini_task_*` results.
@@ -740,7 +732,6 @@ impl AccountsRegistry {
                         }
                     }
                     if let Some(u) = account.usage.as_mut() {
-                        u.carry_unresolved_limit_from(prev);
                         u.settle_unresolved_limit(check_now);
                     }
                 }
@@ -864,7 +855,6 @@ impl AccountsRegistry {
                 update.usage.quota_limited_scope = prev_quota.1;
                 update.usage.quota_recorded_at_ms = prev_quota.2;
             }
-            update.usage.carry_unresolved_limit_from(prev);
             update.usage.settle_unresolved_limit(checked_ms);
             acc.usage = Some(update.usage);
             if let Some((status, reason)) = update.health {
