@@ -329,7 +329,9 @@ pub fn check_service(pool: PoolKind, f: &ServiceFacts) -> Check {
         .filter_map(|l| l.path.as_ref().map(|p| format!("{} ({})", l.label, p.display())))
         .collect();
     let installed = f.status.as_ref().filter(|s| s.installed);
-    if let Some(problem) = &f.definition_problem {
+    // Only the registered service that runs this config: an orphan `.cmd` or another config's
+    // service keeps the answers below.
+    if let (Some(_), true, Some(problem)) = (installed, f.owns_config, &f.definition_problem) {
         return Check::new(
             "service",
             Some(pool),
@@ -1088,6 +1090,16 @@ mod tests {
         assert_eq!(c.level, Level::Error);
         assert!(c.message.contains(problem), "{}", c.message);
         assert_eq!(c.fix.as_deref(), Some("teamproxy install --service --pools codex (서비스 정의를 다시 쓰기)"));
+        // An orphan `.cmd` with no registered task is not an error.
+        let orphan = ServiceFacts { status: Some(status(false, false, false)), ..broken.clone() };
+        let c = check_service(p, &orphan);
+        assert_eq!(c.level, Level::Info, "{}", c.message);
+        assert!(c.message.contains("등록되어 있지 않습니다"), "{}", c.message);
+        // Another config's service (`doctor --config-dir …`) is not this config's error.
+        let foreign = ServiceFacts { owns_config: false, ..broken };
+        let c = check_service(p, &foreign);
+        assert_eq!(c.level, Level::Info, "{}", c.message);
+        assert!(c.message.contains("다른 설정"), "{}", c.message);
     }
 
     #[test]
