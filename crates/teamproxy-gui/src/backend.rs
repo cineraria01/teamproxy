@@ -356,7 +356,7 @@ fn load_shared_byok_raw_at(path: &Path) -> Result<SharedByokConfig, String> {
 }
 
 /// This computer's pool configs (`get_config_path` per pool), the ones its pool servers start from.
-fn gui_pool_configs() -> Vec<(PoolKind, PathBuf)> {
+pub(crate) fn gui_pool_configs() -> Vec<(PoolKind, PathBuf)> {
     PoolKind::ALL
         .iter()
         .map(|&pool| (pool, get_config_path(Some(pool))))
@@ -2640,18 +2640,31 @@ async fn install_external_cli_in(
     })
 }
 
-/// Build an instant (<1ms) offline preview from local config + cached `.quota.json` so switching
-/// to an uncached pool never flashes a blank empty screen while live probing runs.
-pub fn build_instant_offline_detail(pool: PoolKind) -> PoolDetailSnapshot {
+/// The shared BYOK config `pool`'s server checks, for a preview: read, never created.
+pub(crate) fn shared_byok_for_pool_readonly_in(
+    configs: &[(PoolKind, PathBuf)],
+    pool: PoolKind,
+) -> Option<SharedByokConfig> {
+    let path = shared_byok_location_for_configs(configs).path_for(pool);
+    load_shared_byok_config(&path).ok().flatten()
+}
+
+/// Build an instant (<1ms) offline preview from the pool config at `cfg_path` + cached
+/// `.quota.json` and an already-read shared BYOK config, so switching to an uncached pool never
+/// flashes a blank empty screen while live probing runs. Reads only; never creates a file.
+pub fn build_instant_offline_detail_with(
+    pool: PoolKind,
+    cfg_path: &Path,
+    shared_opt: Option<SharedByokConfig>,
+) -> PoolDetailSnapshot {
     let now = now_ms();
-    let cfg_path = get_config_path(Some(pool));
+    let cfg_path = cfg_path.to_path_buf();
     let cfg = load_config(&cfg_path)
         .ok()
         .flatten()
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
     let port = cfg.effective_port();
     let (accounts, usable_cnt) = build_accounts_from_offline_config(pool, &cfg_path, &cfg, now);
-    let shared_opt = shared_byok_for_pool(pool);
     let byok_norm = normalize_byok_config_with_shared(cfg.byok.as_ref(), shared_opt.as_ref());
     let byok = ByokViewState {
         enabled: byok_norm.enabled,
@@ -6743,6 +6756,34 @@ mod tests {
         let outcome = describe_port_taken(PoolKind::Anthropic, foreign.port, &cfg).await;
         assert!(outcome.unwrap_err().contains("다른 프로세스"));
         foreign.assert_never_saw_key();
+    }
+
+    /// The offline preview reads the shared BYOK file its pool's server checks but never
+    /// creates it (switching pools must not write a master key file).
+    #[test]
+    fn offline_preview_reads_shared_byok_without_creating_it() {
+        let dir = unique_temp_dir("offline-byok");
+        let _guard = TempDirGuard(dir.clone());
+        let cfg_path = dir.join("teamclaude.json");
+        let byok_path = dir.join("named-byok.json");
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.proxy.port = 4567;
+        cfg.shared_byok_config = Some(byok_path.to_string_lossy().to_string());
+        teamproxy_core::config::save_config_atomic(&cfg_path, &cfg).unwrap();
+        let configs = [(PoolKind::Anthropic, cfg_path.clone())];
+
+        assert!(shared_byok_for_pool_readonly_in(&configs, PoolKind::Anthropic).is_none());
+        assert!(!byok_path.exists(), "the preview created the file");
+
+        let written = ensure_shared_byok_config(&byok_path).unwrap();
+        let before = std::fs::read(&byok_path).unwrap();
+        let read = shared_byok_for_pool_readonly_in(&configs, PoolKind::Anthropic).unwrap();
+        assert_eq!(read.api_key, written.api_key);
+        assert_eq!(std::fs::read(&byok_path).unwrap(), before);
+
+        let detail = build_instant_offline_detail_with(PoolKind::Anthropic, &cfg_path, Some(read));
+        assert_eq!(detail.port, 4567);
+        assert_eq!(detail.config_path, cfg_path.to_string_lossy());
     }
 
     /// Only the identity check attaches `proxy.apiKey`: the endpoint builder never does.

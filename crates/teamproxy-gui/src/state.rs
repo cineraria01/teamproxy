@@ -26,6 +26,25 @@ use teamproxy_core::updater::{
 use teamproxy_platform::open_browser;
 use tokio::sync::oneshot;
 
+/// The instant offline preview of `pool`: this machine's pool config and the shared BYOK file
+/// its server checks (read, never created).
+#[cfg(not(test))]
+fn offline_detail(pool: PoolKind) -> PoolDetailSnapshot {
+    let shared = backend::shared_byok_for_pool_readonly_in(&backend::gui_pool_configs(), pool);
+    let cfg_path = teamproxy_core::config::get_config_path(Some(pool));
+    backend::build_instant_offline_detail_with(pool, &cfg_path, shared)
+}
+
+/// Unit tests build the preview from no config and no shared BYOK file, so they never read this
+/// machine's pool configs or the shared BYOK file those name.
+#[cfg(test)]
+fn offline_detail(pool: PoolKind) -> PoolDetailSnapshot {
+    let no_config = std::env::temp_dir()
+        .join("teamproxy-gui-test-no-config")
+        .join("absent.json");
+    backend::build_instant_offline_detail_with(pool, &no_config, None)
+}
+
 pub const ACCOUNT_FORM_SCROLL: iced::widget::Id = iced::widget::Id::new("account-form-scroll");
 pub const ACCOUNT_FIRST_FIELD: iced::widget::Id = iced::widget::Id::new("add-account-first-field");
 
@@ -1415,7 +1434,7 @@ impl AppState {
         state.start_minimized = start_minimized;
         state.instance_guard = instance_guard;
         let pool = state.selected_pool;
-        state.detail = backend::build_instant_offline_detail(pool);
+        state.detail = offline_detail(pool);
         state.shared_byok = backend::load_shared_byok_view_state();
         state.sync_shared_auth_user_input();
         // Fast-path selected pool arrives in ~2–45ms; full 6-pool overview & OS install status
@@ -2712,7 +2731,7 @@ impl AppState {
                         .detail_cache
                         .get(&pool)
                         .cloned()
-                        .unwrap_or_else(|| backend::build_instant_offline_detail(pool));
+                        .unwrap_or_else(|| offline_detail(pool));
                 }
                 let snapshot = self.fast_snapshot_task();
                 Task::batch([snapshot, self.gemini_mcp_read_task()])
@@ -7780,7 +7799,7 @@ mod tests {
             st.remote_client_url_input = "https://other-pool.example".to_string();
             st.remote_client_token_input = "secret-token".to_string();
             st.remote_allow_login_input = "other-user".to_string();
-            st.detail = backend::build_instant_offline_detail(PoolKind::Anthropic);
+            st.detail = offline_detail(PoolKind::Anthropic);
             let _ = st.update(Message::TrayEvent(TrayCommand::ToggleGeminiRelay));
             let _ = st.update(Message::TrayGeminiRelayToggleFinished(
                 Ok(on_state.clone()),
