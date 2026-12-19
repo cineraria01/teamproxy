@@ -919,6 +919,66 @@ async fn post_send_429_with_same_run_daily_zero_records_daily_zero_and_ignores_o
     );
 }
 
+// ── audit atq9pwf 낮음 17: a turn-start snapshot must not revive a cleared mark ──────────────
+
+#[test]
+fn turn_start_snapshot_never_revives_a_mark_the_user_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = seed(dir.path());
+    let mut reg = read(&path);
+    let mut snapshot = reading(3_000, 4_000, 5, Vec::new());
+    snapshot.mark_unresolved_limit(UnresolvedLimitSignal::Unknown, AT);
+    reg.accounts[0].usage = Some(snapshot.clone());
+    // The turn started with `snapshot`; meanwhile the user toggled the account off and on.
+    reg.set_enabled("Profile A", false).unwrap();
+    reg.set_enabled("Profile A", true).unwrap();
+    // The turn then ends with a non-quota error; its same-run reading is merged with the
+    // turn-start snapshot exactly as `finalize_post_send_error` does.
+    let mut fresh = reading(3_000, 4_000, 5, Vec::new());
+    fresh.fetched_at_ms = AT + 5;
+    fresh.merge_from_previous_parts(&snapshot, true, true);
+    reg.apply_usage_update(
+        AccountUsageUpdate {
+            profile_id: "Profile A".into(),
+            usage: fresh,
+            health: None,
+            started_at_ms: AT + 5,
+            query_ok: true,
+            mode_quota_ok: true,
+        },
+        AT + 5,
+    );
+    let a = reg.resolve("Profile A").unwrap();
+    assert_eq!(a.usage.as_ref().unwrap().unresolved_limit_at_ms, None);
+    let order: Vec<&str> = reg
+        .auto_select_order_at(AT + 6)
+        .iter()
+        .map(|a| a.profile_id.as_str())
+        .collect();
+    assert_eq!(order, ["Profile A", "Profile B", "Profile C"]);
+
+    // A mark still on disk is kept through the same kind of update.
+    let mut reg2 = read(&path);
+    reg2.accounts[0].usage = Some(snapshot.clone());
+    let mut fresh2 = reading(3_000, 4_000, 5, Vec::new());
+    fresh2.fetched_at_ms = AT + 5;
+    reg2.apply_usage_update(
+        AccountUsageUpdate {
+            profile_id: "Profile A".into(),
+            usage: fresh2,
+            health: None,
+            started_at_ms: AT + 5,
+            query_ok: true,
+            mode_quota_ok: true,
+        },
+        AT + 5,
+    );
+    assert_eq!(
+        reg2.resolve("Profile A").unwrap().usage.as_ref().unwrap().unresolved_limit_at_ms,
+        Some(AT)
+    );
+}
+
 // ── audit atq9pwf 중간 2: the mark stays visible after a refresh marks the account Ready ────
 
 #[tokio::test]
