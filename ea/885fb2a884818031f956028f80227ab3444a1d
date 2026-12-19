@@ -1,0 +1,9 @@
+Lane: tp-version-2-0-41
+Coord: t1grk
+Worked-on: hyeongsu-wsl claude-opus-5-5/high
+Audit: 1 pass 높음 0 중간 0 낮음 0
+Merged-by: mini-m6-4
+Verified-on: mini-m6-3 (추측)
+Bounced: 0
+PR: #154
+Landed: 2026-12-19T02:15:27Z
