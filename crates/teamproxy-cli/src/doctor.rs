@@ -13,7 +13,9 @@ use crate::statusline::probe_running_server;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use teamproxy_core::app_json::{account_views, describe_error_reason_ko, AccountView};
-use teamproxy_core::byok::{load_shared_byok_config, SHARED_BYOK_ENV_VAR, SHARED_BYOK_FILENAME};
+use teamproxy_core::byok::{
+    default_shared_byok_path, load_shared_byok_config, SHARED_BYOK_ENV_VAR, SHARED_BYOK_FILENAME,
+};
 use teamproxy_core::cli_tools::{detect_external_cli_fast, external_cli_for_pool, ALL_EXTERNAL_CLIS};
 use teamproxy_core::config::{
     load_config_readonly, pool_config_path, read_server_state, shared_byok_path_for_dir, PoolKind,
@@ -828,7 +830,7 @@ fn gather_byok_location(cfg_dir: &Path) -> (PathBuf, ByokLocationFacts) {
                 .iter()
                 .any(|(_, c)| c.shared_byok_config.as_deref().is_none_or(|s| s.trim().is_empty()));
         follows_env
-            .then(|| teamproxy_platform::default_config_dir().join(SHARED_BYOK_FILENAME))
+            .then(default_shared_byok_path)
             .filter(|f| *f != path)
     });
     let copy = cfg_dir.join(SHARED_BYOK_FILENAME);
