@@ -251,6 +251,24 @@ pub fn shared_byok_path_for_dir(dir: &Path) -> SharedByokLocation {
     shared_byok_location_for_configs(&configs)
 }
 
+/// The last step of the shared BYOK path rule ([`TeamProxyConfig::effective_shared_byok_path`]):
+/// `<default config dir>/teamproxy-byok.json`, the file a pool server opens when neither
+/// `sharedByokConfig` nor `TEAMPROXY_BYOK_CONFIG` names one (an OS service teamproxy registers
+/// never carries the variable).
+pub fn default_shared_byok_path() -> PathBuf {
+    teamproxy_platform::default_config_dir().join(crate::byok::SHARED_BYOK_FILENAME)
+}
+
+/// `sharedByokConfig` when it is a relative path. The server resolves it against its own working
+/// dir (launchd `/`, systemd home) and a CLI or GUI against its current dir, so the two would
+/// open different files; callers that create or write the file refuse it.
+pub fn relative_shared_byok_config(cfg: &TeamProxyConfig) -> Option<&str> {
+    cfg.shared_byok_config
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty() && teamproxy_platform::expand_tilde(raw).is_relative())
+}
+
 fn replace_json_suffix(config_path: &Path, suffix: &str) -> PathBuf {
     let raw = config_path.to_string_lossy();
     let stem = raw.strip_suffix(".json").unwrap_or(&raw);
@@ -1717,6 +1735,27 @@ pub fn redact_log_line(text: &str) -> String {
 mod tests {
     use super::*;
     use teamproxy_testkit::{HANG_GUARD, NEVER_HAPPENS};
+
+    #[test]
+    fn relative_shared_byok_config_flags_only_relative_paths() {
+        let with = |raw: Option<&str>| {
+            let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+            cfg.shared_byok_config = raw.map(str::to_string);
+            relative_shared_byok_config(&cfg).map(str::to_string)
+        };
+        assert_eq!(with(Some(" rel/teamproxy-byok.json ")), Some("rel/teamproxy-byok.json".into()));
+        assert_eq!(with(Some("teamproxy-byok.json")), Some("teamproxy-byok.json".into()));
+        assert_eq!(with(Some("~/x/teamproxy-byok.json")), None);
+        let abs = std::env::temp_dir().join("teamproxy-byok.json");
+        assert_eq!(with(Some(abs.to_str().unwrap())), None);
+        assert_eq!(with(Some("   ")), None);
+        assert_eq!(with(None), None);
+        // The rule's last step is the default config dir's file.
+        assert_eq!(
+            default_shared_byok_path(),
+            teamproxy_platform::default_config_dir().join(crate::byok::SHARED_BYOK_FILENAME)
+        );
+    }
 
     #[test]
     fn shared_byok_path_for_dir_follows_server_rule_for_explicit_env_and_default() {

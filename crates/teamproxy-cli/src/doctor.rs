@@ -5,21 +5,18 @@
 //! anything; [`evaluate`] turns those facts into checks. The rules live in pure functions so
 //! they are unit-tested without a real server, service or PATH.
 
-use crate::commands::{
-    canonical_current_exe, config_dir_arg, has_flag_before_double_dash, relative_shared_byok_config,
-};
+use crate::commands::{canonical_current_exe, config_dir_arg, has_flag_before_double_dash};
 use teamproxy_platform::SELF_LINK_NAME;
 use crate::statusline::probe_running_server;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use teamproxy_core::app_json::{account_views, describe_error_reason_ko, AccountView};
-use teamproxy_core::byok::{
-    default_shared_byok_path, load_shared_byok_config, SHARED_BYOK_ENV_VAR, SHARED_BYOK_FILENAME,
-};
+use teamproxy_core::byok::{load_shared_byok_config, SHARED_BYOK_ENV_VAR, SHARED_BYOK_FILENAME};
 use teamproxy_core::cli_tools::{detect_external_cli_fast, external_cli_for_pool, ALL_EXTERNAL_CLIS};
 use teamproxy_core::config::{
-    load_config_readonly, pool_config_path, read_server_state, shared_byok_path_for_dir, PoolKind,
-    ServerStateFile, SharedByokLocation, TeamProxyConfig,
+    default_shared_byok_path, load_config_readonly, pool_config_path, read_server_state,
+    relative_shared_byok_config, shared_byok_path_for_dir, PoolKind, ServerStateFile,
+    SharedByokLocation, TeamProxyConfig,
 };
 use teamproxy_core::lifecycle::{service_owns_config, MULTICALL_BIN_NAMES};
 use teamproxy_platform::{LegacyService, ServiceConfig, ServiceStatus};

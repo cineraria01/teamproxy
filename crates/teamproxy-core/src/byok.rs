@@ -268,14 +268,7 @@ pub fn get_shared_byok_path() -> PathBuf {
             return teamproxy_platform::expand_tilde(trimmed);
         }
     }
-    default_shared_byok_path()
-}
-
-/// The last step of the shared BYOK path rule: `<default config dir>/teamproxy-byok.json`, the
-/// file a pool server opens when neither `sharedByokConfig` nor `TEAMPROXY_BYOK_CONFIG` names
-/// one (an OS service teamproxy registers never carries the variable).
-pub fn default_shared_byok_path() -> PathBuf {
-    teamproxy_platform::default_config_dir().join(SHARED_BYOK_FILENAME)
+    crate::config::default_shared_byok_path()
 }
 
 /// Load the shared BYOK configuration file if present, returning `Ok(None)` on ENOENT.

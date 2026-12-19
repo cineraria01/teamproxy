@@ -35,7 +35,8 @@ use teamproxy_core::config::{
     atomic_config_update, clear_server_state, get_config_path, get_quota_cache_path,
     get_server_state_path, load_config, load_config_readonly, load_or_create_config, now_ms,
     plan_oauth_import, pool_config_mismatch, pool_config_path, redact_log_line,
-    validate_account_name, AccountConfig, OAuthImportInput, PoolKind, RemoteClientConfig,
+    relative_shared_byok_config, validate_account_name, AccountConfig, OAuthImportInput, PoolKind,
+    RemoteClientConfig,
     RemoteConfig, TeamProxyConfig,
 };
 pub use teamproxy_core::lifecycle::MULTICALL_BIN_NAMES;
@@ -5025,16 +5026,6 @@ fn usage_failure(as_json: bool, code: &str, msg: &str) -> i32 {
     1
 }
 
-
-/// `sharedByokConfig` when it is a relative path. The server resolves it against its own working
-/// dir (launchd `/`, systemd home) and a CLI against the shell's current dir, so the two would
-/// open different files.
-pub fn relative_shared_byok_config(cfg: &TeamProxyConfig) -> Option<&str> {
-    cfg.shared_byok_config
-        .as_deref()
-        .map(str::trim)
-        .filter(|raw| !raw.is_empty() && teamproxy_platform::expand_tilde(raw).is_relative())
-}
 
 /// The shared BYOK file `cfg`'s pool server opens ([`TeamProxyConfig::effective_shared_byok_path`]),
 /// refused for a relative `sharedByokConfig` so the CLI never creates or writes a key file
