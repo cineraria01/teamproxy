@@ -33,10 +33,10 @@ use teamproxy_core::cli_tools::{
 use teamproxy_core::codex_session::is_codex_session_id;
 use teamproxy_core::config::{
     atomic_config_update, clear_server_state, get_config_path, get_quota_cache_path,
-    get_server_state_path, load_config, load_or_create_config, now_ms, plan_oauth_import,
-    pool_config_mismatch, pool_config_path, redact_log_line, shared_byok_path_for_dir,
+    get_server_state_path, load_config, load_config_readonly, load_or_create_config, now_ms,
+    plan_oauth_import, pool_config_mismatch, pool_config_path, redact_log_line,
     validate_account_name, AccountConfig, OAuthImportInput, PoolKind, RemoteClientConfig,
-    RemoteConfig, SharedByokLocation, TeamProxyConfig,
+    RemoteConfig, TeamProxyConfig,
 };
 pub use teamproxy_core::lifecycle::MULTICALL_BIN_NAMES;
 use teamproxy_core::lifecycle::{
@@ -5238,11 +5238,24 @@ async fn cmd_install(args: &[String]) -> i32 {
         }
     };
 
-    // The file the pool servers of `cfg_dir` open (their own rule), so install prepares and
-    // reports that one; a copy an older install left next to the configs is never touched.
-    let shared_byok_location = shared_byok_path_for_dir(&cfg_dir);
-    let shared_byok_path =
-        shared_byok_location.path_for(pools.first().copied().unwrap_or(PoolKind::Anthropic));
+    // The file each installed pool's server opens (the server rule on that pool's own config,
+    // or a default config when it has none), so install prepares and reports that one; another
+    // pool's `sharedByokConfig` and a copy an older install left next to the configs are never
+    // touched.
+    let installed_byok_paths: Vec<PathBuf> = pools
+        .iter()
+        .map(|&pool| {
+            load_config_readonly(&pool_config_path(&cfg_dir, pool))
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| TeamProxyConfig::create_default(pool))
+                .effective_shared_byok_path()
+        })
+        .collect();
+    let shared_byok_path = installed_byok_paths.first().cloned().unwrap_or_else(|| {
+        TeamProxyConfig::create_default(PoolKind::Anthropic).effective_shared_byok_path()
+    });
+    let shared_byok_split = installed_byok_paths.iter().any(|p| *p != shared_byok_path);
     let shared_byok_existed = shared_byok_path.exists();
     let shared_byok_was_complete = if shared_byok_existed {
         matches!(
@@ -5313,7 +5326,7 @@ async fn cmd_install(args: &[String]) -> i32 {
                 "기존 설정 유지"
             }
         );
-        if matches!(shared_byok_location, SharedByokLocation::Split(_)) {
+        if shared_byok_split {
             println!(
                 "  주의: 풀마다 공용 BYOK 파일이 다릅니다 — teamproxy doctor --config-dir '{}'로 확인하세요.",
                 cfg_dir.display()
