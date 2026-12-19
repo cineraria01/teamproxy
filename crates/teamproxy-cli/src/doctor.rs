@@ -5,7 +5,9 @@
 //! anything; [`evaluate`] turns those facts into checks. The rules live in pure functions so
 //! they are unit-tested without a real server, service or PATH.
 
-use crate::commands::{canonical_current_exe, config_dir_arg, has_flag_before_double_dash};
+use crate::commands::{
+    canonical_current_exe, config_dir_arg, has_flag_before_double_dash, relative_shared_byok_config,
+};
 use teamproxy_platform::SELF_LINK_NAME;
 use crate::statusline::probe_running_server;
 use serde_json::{json, Value};
@@ -168,6 +170,8 @@ pub struct ByokLocationFacts {
     pub service_file: Option<PathBuf>,
     /// The other pools' files when they disagree (the first one is [`DoctorFacts::byok`]).
     pub other_files: Vec<ByokFacts>,
+    /// `(pool, sharedByokConfig)` written as a relative path (server and CLI open different files).
+    pub relative: Vec<(PoolKind, String)>,
 }
 
 /// A name looked up on PATH.
@@ -541,6 +545,20 @@ pub fn check_shared_byok_location(b: &ByokFacts, l: &ByokLocationFacts) -> Vec<C
             .fix("클라이언트에는 서버 파일의 키를 쓰세요 (teamproxy byok shared status)"),
         );
     }
+    for (pool, raw) in &l.relative {
+        out.push(
+            Check::new(
+                "byok",
+                Some(*pool),
+                Level::Warn,
+                format!(
+                    "{}의 sharedByokConfig(\"{raw}\")가 상대 경로입니다. 서버는 자기 작업 폴더(launchd는 /, systemd는 홈) 기준으로, CLI는 셸의 현재 폴더 기준으로 열어 서로 다른 파일을 씁니다. CLI·install은 이 파일을 만들거나 바꾸지 않습니다.",
+                    pool.cli_name()
+                ),
+            )
+            .fix("sharedByokConfig를 절대 경로(또는 ~/…)로 고치세요"),
+        );
+    }
     if let Some(ref env) = l.env_override {
         let which = match l.service_file {
             Some(ref service) => format!(
@@ -794,15 +812,21 @@ fn gather_byok_location(cfg_dir: &Path) -> (PathBuf, ByokLocationFacts) {
     // The OS services teamproxy registers carry no `TEAMPROXY_BYOK_CONFIG`, so a pool whose
     // config names no `sharedByokConfig` opens the rule's last step there: the default config
     // dir's file. Doctor never assumes the shell's variable reaches the server.
+    let configs: Vec<(PoolKind, TeamProxyConfig)> = PoolKind::ALL
+        .iter()
+        .filter_map(|&pool| {
+            load_config_readonly(&pool_config_path(cfg_dir, pool)).ok().flatten().map(|c| (pool, c))
+        })
+        .collect();
+    let relative = configs
+        .iter()
+        .filter_map(|(pool, c)| relative_shared_byok_config(c).map(|raw| (*pool, raw.to_string())))
+        .collect();
     let service_file = env_override.as_ref().and_then(|_| {
-        let configs: Vec<TeamProxyConfig> = PoolKind::ALL
-            .iter()
-            .filter_map(|&pool| load_config_readonly(&pool_config_path(cfg_dir, pool)).ok().flatten())
-            .collect();
         let follows_env = configs.is_empty()
             || configs
                 .iter()
-                .any(|c| c.shared_byok_config.as_deref().is_none_or(|s| s.trim().is_empty()));
+                .any(|(_, c)| c.shared_byok_config.as_deref().is_none_or(|s| s.trim().is_empty()));
         follows_env
             .then(|| teamproxy_platform::default_config_dir().join(SHARED_BYOK_FILENAME))
             .filter(|f| *f != path)
@@ -820,7 +844,7 @@ fn gather_byok_location(cfg_dir: &Path) -> (PathBuf, ByokLocationFacts) {
         }
     }
     let other_files = other_paths.into_iter().map(|p| gather_byok(p)).collect();
-    (path, ByokLocationFacts { split, unused_copy, env_override, service_file, other_files })
+    (path, ByokLocationFacts { split, unused_copy, env_override, service_file, other_files, relative })
 }
 
 fn gather_byok(path: &Path) -> ByokFacts {

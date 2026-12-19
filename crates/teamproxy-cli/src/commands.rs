@@ -4352,7 +4352,7 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
             Ok(0)
         }
         "rotate" if is_shared_flag => {
-            let shared_path = existing_cfg.effective_shared_byok_path();
+            let shared_path = cli_shared_byok_path(&existing_cfg)?;
             let updated = rotate_shared_byok_key(&shared_path)?;
             let basic_auth_enabled = updated.enabled && updated.has_basic_auth();
             let username = if basic_auth_enabled {
@@ -4404,7 +4404,7 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
         }
         "shared" => match sub2.unwrap_or("status") {
             "status" => {
-                let shared_path = existing_cfg.effective_shared_byok_path();
+                let shared_path = cli_shared_byok_path(&existing_cfg)?;
                 let shared = ensure_shared_byok_config(&shared_path)?;
                 let has_shared_key = shared.has_valid_key();
                 let shared_api_key_val = if shared.enabled && has_shared_key {
@@ -4465,7 +4465,7 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
                 Ok(0)
             }
             "rotate" => {
-                let shared_path = existing_cfg.effective_shared_byok_path();
+                let shared_path = cli_shared_byok_path(&existing_cfg)?;
                 let updated = rotate_shared_byok_key(&shared_path)?;
                 let basic_auth_enabled = updated.enabled && updated.has_basic_auth();
                 let username = if basic_auth_enabled {
@@ -4501,7 +4501,7 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
         "auth" => match sub2.unwrap_or("") {
             "set" => {
                 let (user, pass) = read_byok_auth_credentials(args)?;
-                let shared_path = existing_cfg.effective_shared_byok_path();
+                let shared_path = cli_shared_byok_path(&existing_cfg)?;
                 let updated = set_shared_byok_basic_auth(&shared_path, &user, &pass)?;
                 let basic_auth_enabled = updated.enabled && updated.has_basic_auth();
                 let username = if basic_auth_enabled {
@@ -4527,7 +4527,7 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
                 Ok(0)
             }
             "clear" => {
-                let shared_path = existing_cfg.effective_shared_byok_path();
+                let shared_path = cli_shared_byok_path(&existing_cfg)?;
                 let _updated = clear_shared_byok_basic_auth(&shared_path)?;
                 if as_json {
                     println!(
@@ -4552,7 +4552,7 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
         },
         "status" => {
             let cfg = load_config(config_path)?.unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-            let shared_path = cfg.effective_shared_byok_path();
+            let shared_path = cli_shared_byok_path(&cfg)?;
             let shared = ensure_shared_byok_config(&shared_path)?;
             let norm = normalize_byok_config_with_shared(cfg.byok.as_ref(), Some(&shared));
             let base_url = format_byok_base_url(cfg.effective_port(), &norm.prefix);
@@ -5026,6 +5026,28 @@ fn usage_failure(as_json: bool, code: &str, msg: &str) -> i32 {
 }
 
 
+/// `sharedByokConfig` when it is a relative path. The server resolves it against its own working
+/// dir (launchd `/`, systemd home) and a CLI against the shell's current dir, so the two would
+/// open different files.
+pub fn relative_shared_byok_config(cfg: &TeamProxyConfig) -> Option<&str> {
+    cfg.shared_byok_config
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty() && teamproxy_platform::expand_tilde(raw).is_relative())
+}
+
+/// The shared BYOK file `cfg`'s pool server opens ([`TeamProxyConfig::effective_shared_byok_path`]),
+/// refused for a relative `sharedByokConfig` so the CLI never creates or writes a key file
+/// in the shell's current dir.
+pub fn cli_shared_byok_path(cfg: &TeamProxyConfig) -> Result<PathBuf> {
+    match relative_shared_byok_config(cfg) {
+        Some(raw) => Err(anyhow!(
+            "풀 설정의 sharedByokConfig(\"{raw}\")가 상대 경로라 서버(작업 폴더 기준)와 이 셸(현재 폴더 기준)이 서로 다른 파일을 엽니다. 공용 BYOK 파일을 만들거나 바꾸지 않았습니다 — 절대 경로(또는 ~/…)로 고치세요."
+        )),
+        None => Ok(cfg.effective_shared_byok_path()),
+    }
+}
+
 /// `--config-dir <dir>` (before `--`), else the default config directory.
 pub fn config_dir_arg(args: &[String]) -> PathBuf {
     flag_value_before_sep(args, "--config-dir")
@@ -5241,17 +5263,28 @@ async fn cmd_install(args: &[String]) -> i32 {
     // The file each installed pool's server opens (the server rule on that pool's own config,
     // or a default config when it has none), so install prepares and reports that one; another
     // pool's `sharedByokConfig` and a copy an older install left next to the configs are never
-    // touched.
-    let installed_byok_paths: Vec<PathBuf> = pools
+    // touched. A relative `sharedByokConfig` is refused before anything is created.
+    let installed_byok_paths: Result<Vec<PathBuf>> = pools
         .iter()
         .map(|&pool| {
-            load_config_readonly(&pool_config_path(&cfg_dir, pool))
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| TeamProxyConfig::create_default(pool))
-                .effective_shared_byok_path()
+            cli_shared_byok_path(
+                &load_config_readonly(&pool_config_path(&cfg_dir, pool))
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| TeamProxyConfig::create_default(pool)),
+            )
         })
         .collect();
+    let installed_byok_paths = match installed_byok_paths {
+        Ok(paths) => paths,
+        Err(e) => {
+            if as_json {
+                return emit_json_err("shared_byok_failed", &e.to_string());
+            }
+            eprint_redacted(&format!("공용 BYOK 설정 초기화 실패: {e}"));
+            return 1;
+        }
+    };
     let shared_byok_path = installed_byok_paths.first().cloned().unwrap_or_else(|| {
         TeamProxyConfig::create_default(PoolKind::Anthropic).effective_shared_byok_path()
     });
