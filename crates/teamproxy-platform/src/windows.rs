@@ -314,6 +314,26 @@ impl WindowsRestartRunner for OsWindowsRestartRunner {
         write_atomic_file(cmd_path, content.as_bytes(), false)
     }
 
+    fn record_cmd_upgrade_failure(
+        &mut self,
+        log_path: &Path,
+        cmd_path: &Path,
+        label: &str,
+        err: &anyhow::Error,
+    ) {
+        if let Some(parent) = log_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = open_private_log_file(log_path) {
+            let _ = write!(
+                file,
+                "[service-restart] WARN: failed to upgrade '{}' for scheduled task '{}': {err:#}; starting with existing .cmd\r\n",
+                cmd_path.display(),
+                label,
+            );
+        }
+    }
+
     fn query_task_state(&mut self, label: &str) -> Result<TaskState> {
         query_task_state(label)
     }

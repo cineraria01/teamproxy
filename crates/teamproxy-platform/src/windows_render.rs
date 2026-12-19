@@ -771,9 +771,11 @@ pub(crate) fn remove_staged_handover_files_in_dir(dir: &Path, label: &str) {
 ///    helper aborts immediately — running the same `Stop-TaskTree` (`/End` + surviving wrapper
 ///    and server `Stop-Process -Force`) whenever `/Run` has already executed — so `stop` strictly
 ///    wins without leaving an orphaned `.cmd` supervisor loop or server process behind.
-/// 7. Starts the task again (`schtasks.exe /Run`) under the new supervised-loop `.cmd`, and if
-///    swapping or starting fails all retries without cancellation, appends a diagnostic line to
-///    `log_path` so the pool never remains down silently.
+/// 7. Starts the task again (`schtasks.exe /Run`) — under the new supervised-loop `.cmd` when
+///    swapped, or falling back to the existing `.cmd` after recording a `[upgrade-handover] WARN:`
+///    diagnostic line to `log_path` when `.cmd` replacement failed — and if starting fails all
+///    retries without cancellation, appends a `[upgrade-handover] ERROR:` line to `log_path` so
+///    the pool never remains down silently.
 pub(crate) fn render_detached_service_handover_ps(
     old_server_pid: u32,
     dir: &Path,
@@ -862,35 +864,50 @@ pub(crate) fn render_detached_service_handover_ps(
            }}; \
            Start-Sleep -Milliseconds (50 * $attempt) \
          }}; \
+         if (-not (Test-Path -LiteralPath $staged)) {{ \
+           Remove-Item -LiteralPath $swapTmp -Force -ErrorAction SilentlyContinue; \
+           exit 0 \
+         }}; \
+         $tPreRun = Get-ScheduledTask -TaskPath '\\' -TaskName $label -ErrorAction SilentlyContinue | Select-Object -First 1; \
+         if (-not $tPreRun -or (-not $tPreRun.Settings.Enabled) -or (-not (Test-Path -LiteralPath $dest))) {{ \
+           Remove-Item -LiteralPath $staged, $swapTmp -Force -ErrorAction SilentlyContinue; \
+           exit 0 \
+         }}; \
+         if (-not $swapped) {{ \
+           try {{ \
+             $logDir = Split-Path -Parent $logPath; \
+             if ($logDir -and (-not (Test-Path -LiteralPath $logDir))) {{ New-Item -ItemType Directory -Force -Path $logDir | Out-Null }}; \
+             $warnLine = \"[upgrade-handover] WARN: failed to replace '$dest' after 8 attempts; restarting scheduled task '$label' with existing .cmd (cmd_swapped=$swapped)`r`n\"; \
+             [System.IO.File]::AppendAllText($logPath, $warnLine, [System.Text.UTF8Encoding]::new($false)) \
+           }} catch {{}} \
+         }}; \
          $started = $false; \
          $ranOnce = $false; \
          $finalState = 'Missing'; \
-         if ($swapped) {{ \
-           for ($attempt = 1; $attempt -le 5; $attempt++) {{ \
-             if (-not (Test-Path -LiteralPath $staged)) {{ \
-               if ($ranOnce) {{ Stop-TaskTree }}; \
-               Remove-Item -LiteralPath $swapTmp -Force -ErrorAction SilentlyContinue; \
-               exit 0 \
-             }}; \
-             $tCur = Get-ScheduledTask -TaskPath '\\' -TaskName $label -ErrorAction SilentlyContinue | Select-Object -First 1; \
-             if (-not $tCur -or (-not $tCur.Settings.Enabled) -or (-not (Test-Path -LiteralPath $dest))) {{ \
-               if ($ranOnce) {{ Stop-TaskTree }}; \
-               Remove-Item -LiteralPath $staged, $swapTmp -Force -ErrorAction SilentlyContinue; \
-               exit 0 \
-             }}; \
-             $ranOnce = $true; \
-             & schtasks.exe /Run /TN $label >$null 2>$null; \
-             Start-Sleep -Milliseconds 300; \
-             if (-not (Test-Path -LiteralPath $staged)) {{ \
-               Stop-TaskTree; \
-               Remove-Item -LiteralPath $swapTmp -Force -ErrorAction SilentlyContinue; \
-               exit 0 \
-             }}; \
-             $tAfter = Get-ScheduledTask -TaskPath '\\' -TaskName $label -ErrorAction SilentlyContinue | Select-Object -First 1; \
-             if ($tAfter) {{ $finalState = [string]$tAfter.State }}; \
-             if ($tAfter -and ([string]$tAfter.State -eq 'Running')) {{ $started = $true; break }}; \
-             Start-Sleep -Milliseconds 300 \
-           }} \
+         for ($attempt = 1; $attempt -le 5; $attempt++) {{ \
+           if (-not (Test-Path -LiteralPath $staged)) {{ \
+             if ($ranOnce) {{ Stop-TaskTree }}; \
+             Remove-Item -LiteralPath $swapTmp -Force -ErrorAction SilentlyContinue; \
+             exit 0 \
+           }}; \
+           $tCur = Get-ScheduledTask -TaskPath '\\' -TaskName $label -ErrorAction SilentlyContinue | Select-Object -First 1; \
+           if (-not $tCur -or (-not $tCur.Settings.Enabled) -or (-not (Test-Path -LiteralPath $dest))) {{ \
+             if ($ranOnce) {{ Stop-TaskTree }}; \
+             Remove-Item -LiteralPath $staged, $swapTmp -Force -ErrorAction SilentlyContinue; \
+             exit 0 \
+           }}; \
+           $ranOnce = $true; \
+           & schtasks.exe /Run /TN $label >$null 2>$null; \
+           Start-Sleep -Milliseconds 300; \
+           if (-not (Test-Path -LiteralPath $staged)) {{ \
+             Stop-TaskTree; \
+             Remove-Item -LiteralPath $swapTmp -Force -ErrorAction SilentlyContinue; \
+             exit 0 \
+           }}; \
+           $tAfter = Get-ScheduledTask -TaskPath '\\' -TaskName $label -ErrorAction SilentlyContinue | Select-Object -First 1; \
+           if ($tAfter) {{ $finalState = [string]$tAfter.State }}; \
+           if ($tAfter -and ([string]$tAfter.State -eq 'Running')) {{ $started = $true; break }}; \
+           Start-Sleep -Milliseconds 300 \
          }}; \
          if ($ranOnce -and (-not (Test-Path -LiteralPath $staged))) {{ \
            Stop-TaskTree; \
@@ -962,6 +979,13 @@ pub(crate) trait WindowsRestartRunner {
     fn stop(&mut self, label: &str) -> Result<()>;
     fn read_cmd(&mut self, cmd_path: &Path) -> Option<String>;
     fn write_cmd(&mut self, cmd_path: &Path, content: &str) -> Result<()>;
+    fn record_cmd_upgrade_failure(
+        &mut self,
+        log_path: &Path,
+        cmd_path: &Path,
+        label: &str,
+        err: &anyhow::Error,
+    );
     fn query_task_state(&mut self, label: &str) -> Result<TaskState>;
     fn sleep_poll(&mut self);
     fn start(&mut self, label: &str) -> Result<()>;
@@ -977,7 +1001,11 @@ pub(crate) fn restart_windows_service_with(
     if let Some(existing) = runner.read_cmd(&cmd_path) {
         if !is_supervised_server_cmd(&existing) {
             if let Some(upgraded) = upgrade_existing_server_cmd(&existing, label) {
-                runner.write_cmd(&cmd_path, &upgraded)?;
+                if let Err(err) = runner.write_cmd(&cmd_path, &upgraded) {
+                    let fallback_log = dir.join("logs").join(format!("{label}.log"));
+                    let log_path = resolve_handover_log_path(&upgraded, &fallback_log);
+                    runner.record_cmd_upgrade_failure(&log_path, &cmd_path, label, &err);
+                }
             }
         }
     }
@@ -1980,6 +2008,46 @@ TASK|1\r\n\
     }
 
     #[test]
+    fn detached_handover_restarts_existing_cmd_and_logs_when_cmd_swap_fails() {
+        let dir = Path::new(r"C:\Users\u\AppData\Local\teamproxy");
+        let ps = render_detached_service_handover_ps(
+            4242,
+            dir,
+            "teamgateway",
+            &dir.join(".teamgateway-server.cmd.next-4242"),
+            &dir.join("teamgateway-server.cmd"),
+            Path::new(r"D:\Custom\o'k\gateway.log"),
+        );
+
+        assert!(
+            !ps.contains("if ($swapped)"),
+            "helper must never skip schtasks /Run when .cmd replacement fails; old .cmd must still start: {ps}"
+        );
+        let swap_pos = ps
+            .find("Move-Item -LiteralPath $swapTmp -Destination $dest -Force")
+            .expect("atomic staged .cmd move");
+        let swap_fail_log_pos = ps
+            .find("if (-not $swapped)")
+            .expect("log .cmd swap failure before starting task");
+        let warn_text_pos = ps
+            .find("[upgrade-handover] WARN: failed to replace '$dest'")
+            .expect("diagnostic warning naming failed .cmd replacement and fallback to existing .cmd");
+        let run_pos = ps
+            .find("& schtasks.exe /Run /TN $label >$null 2>$null;")
+            .expect("schtasks /Run must still execute after swap failure");
+        let err_log_pos = ps
+            .find("[upgrade-handover] ERROR:")
+            .expect("post-/Run failure log");
+        assert!(
+            swap_pos < swap_fail_log_pos
+                && swap_fail_log_pos < warn_text_pos
+                && warn_text_pos < run_pos
+                && run_pos < err_log_pos,
+            "swap failure warning must be written before /Run (while log file is unlocked) and followed by /Run on existing .cmd: {ps}"
+        );
+    }
+
+    #[test]
     fn service_restart_upgrades_legacy_cmd_waits_out_of_running_and_starts() {
         struct FakeRestartRunner {
             events: Vec<String>,
@@ -1999,10 +2067,22 @@ TASK|1\r\n\
             fn write_cmd(&mut self, _cmd_path: &Path, content: &str) -> Result<()> {
                 self.events.push("write_cmd".into());
                 if self.fail_write {
-                    bail!("disk full");
+                    bail!("access is denied");
                 }
                 self.cmd_content = Some(content.to_string());
                 Ok(())
+            }
+            fn record_cmd_upgrade_failure(
+                &mut self,
+                log_path: &Path,
+                _cmd_path: &Path,
+                label: &str,
+                err: &anyhow::Error,
+            ) {
+                self.events.push(format!(
+                    "log_upgrade_failure:{label}:{}:{err}",
+                    log_path.display()
+                ));
             }
             fn query_task_state(&mut self, label: &str) -> Result<TaskState> {
                 let st = self.states.pop_front().unwrap_or(TaskState::Ready);
@@ -2068,17 +2148,32 @@ set \"LOG=C:\\Users\\u\\AppData\\Local\\teamproxy\\logs\\gateway.log\"\r\n\
             ]
         );
 
-        // Propagate atomic `.cmd` rewrite failure instead of silently booting the stale batch file.
+        // When `.cmd` upgrade fails (e.g. locked by AV or read-only ACL), record the failure to
+        // the pool log and still boot the service with the existing `.cmd` so the pool never stays down.
         let mut failing_runner = FakeRestartRunner {
             events: Vec::new(),
             cmd_content: Some(legacy_cmd.into()),
-            states: [TaskState::Ready].into_iter().collect(),
+            states: [TaskState::Running, TaskState::Ready].into_iter().collect(),
             fail_write: true,
         };
-        assert!(restart_windows_service_with(dir, "teamgateway", &mut failing_runner).is_err());
+        restart_windows_service_with(dir, "teamgateway", &mut failing_runner).unwrap();
         assert_eq!(
             failing_runner.events,
-            vec!["stop:teamgateway", "read_cmd", "write_cmd"]
+            vec![
+                "stop:teamgateway",
+                "read_cmd",
+                "write_cmd",
+                r"log_upgrade_failure:teamgateway:C:\Users\u\AppData\Local\teamproxy\logs\gateway.log:access is denied",
+                "state:teamgateway=Running",
+                "sleep_poll",
+                "state:teamgateway=Ready",
+                "start:teamgateway",
+            ]
+        );
+        assert_eq!(
+            failing_runner.cmd_content.as_deref(),
+            Some(legacy_cmd),
+            "existing legacy .cmd must remain intact for the fallback start"
         );
     }
 }
