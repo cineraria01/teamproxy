@@ -1,14 +1,14 @@
 #![cfg(target_os = "windows")]
 
 use crate::windows_render::{
-    cmd_env_value, collect_task_tree_pids, encode_powershell_encoded_command, encode_utf16le_bom,
+    cmd_env_value, collect_task_tree_pids, handover_server_cmd, server_cmd_program, CmdHost, encode_powershell_encoded_command, encode_utf16le_bom,
     format_detached_powershell_command_line, format_task_user_from_env,
     has_active_staged_handover_in_dir, is_teamproxy_multicall_shim,
     parse_scheduled_service_membership, parse_task_state, parse_whoami_sid, parse_win_process,
     parse_win_process_table, render_detached_service_handover_ps, render_multicall_shim,
     render_server_cmd, render_server_vbs, render_task_xml, resolve_handover_log_path,
     restart_windows_service_with, scheduled_service_membership_query, stop_windows_service_with,
-    task_state_query, upgrade_server_cmd, win_process_query, win_process_table_query,
+    task_state_query, win_process_query, win_process_table_query,
     win_start_token, win_start_token_for, windows_service_status, TaskState, WinProcessInfo,
     WindowsRestartRunner, WindowsStopRunner, WINDOWS_POWERSHELL_REL_PATH,
 };
@@ -346,10 +346,41 @@ impl WindowsRestartRunner for OsWindowsRestartRunner {
     }
 }
 
-pub fn service_restart(label: &str) -> Result<()> {
+/// The real environment and file system, for the `.cmd` path checks.
+struct OsCmdHost;
+
+impl CmdHost for OsCmdHost {
+    fn env_var(&self, name: &str) -> Option<String> {
+        std::env::var(name).ok()
+    }
+
+    fn is_file(&self, path: &Path) -> bool {
+        path.is_file()
+    }
+}
+
+pub fn service_restart(config: &ServiceConfig) -> Result<()> {
     let dir = local_app_data().join("teamproxy");
     let mut runner = OsWindowsRestartRunner;
-    restart_windows_service_with(&dir, label, &mut runner)
+    restart_windows_service_with(&dir, config, &mut runner, &OsCmdHost)
+}
+
+/// Why the installed `{label}-server.cmd` cannot start the server: its program, with variables
+/// expanded as cmd would, is not a file. `None` when there is no `.cmd` or it is fine.
+pub fn service_definition_problem(label: &str) -> Option<String> {
+    let cmd_path = local_app_data()
+        .join("teamproxy")
+        .join(format!("{label}-server.cmd"));
+    let cmd = String::from_utf8_lossy(&fs::read(&cmd_path).ok()?).into_owned();
+    match server_cmd_program(&cmd, &OsCmdHost) {
+        Some(program) if program.is_file() => None,
+        Some(program) => Some(format!(
+            "{} runs '{}', which is not a file",
+            cmd_path.display(),
+            program.display()
+        )),
+        None => Some(format!("{} has no server line teamproxy can read", cmd_path.display())),
+    }
 }
 
 fn system_powershell_exe() -> PathBuf {
@@ -530,11 +561,19 @@ pub fn hand_over_service_restart(fallback: &ServiceConfig) -> Result<()> {
     let dir = local_app_data().join("teamproxy");
     fs::create_dir_all(&dir)?;
     let cmd_path = dir.join(format!("{}-server.cmd", fallback.label));
-    let new_cmd = match fs::read_to_string(&cmd_path) {
-        Ok(existing) => upgrade_server_cmd(&existing, fallback)?,
-        Err(_) => render_server_cmd(fallback)?,
-    };
-    let log_path = resolve_handover_log_path(&new_cmd, &fallback.log_path);
+    let existing = fs::read_to_string(&cmd_path).ok();
+    let (new_cmd, warning) = handover_server_cmd(existing.as_deref(), fallback, &OsCmdHost)?;
+    let log_path = resolve_handover_log_path(&new_cmd, &fallback.log_path, &OsCmdHost);
+    if let Some(reason) = warning {
+        if let Ok(mut file) = open_private_log_file(&log_path) {
+            let _ = write!(
+                file,
+                "[upgrade-handover] WARN: kept '{}' for scheduled task '{}': {reason}\r\n",
+                cmd_path.display(),
+                fallback.label,
+            );
+        }
+    }
     let self_pid = std::process::id();
     let staged_path = dir.join(format!(".{}-server.cmd.next-{self_pid}", fallback.label));
     write_atomic_file(&staged_path, new_cmd.as_bytes(), false)?;

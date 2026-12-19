@@ -148,124 +148,137 @@ pub(crate) fn is_supervised_server_cmd(cmd: &str) -> bool {
     supervised && has_loop_label && has_goto_loop
 }
 
-fn parse_cmd_set_entries(cmd: &str) -> Vec<(String, String)> {
-    let mut entries = Vec::new();
-    for line in cmd.lines() {
-        let line = line.trim();
-        let Some(head) = line.get(..5) else { continue };
-        if !head.eq_ignore_ascii_case("set \"") || !line.ends_with('"') || line.len() < 6 {
-            continue;
-        }
-        let Some((k, v)) = line[5..line.len() - 1].split_once('=') else {
-            continue;
-        };
-        let key = k.replace("%%", "%");
-        if key.is_empty() {
-            continue;
-        }
-        entries.push((key, v.replace("%%", "%")));
-    }
-    entries
+/// What a `.cmd` path check needs from the machine: environment variables and existing files.
+/// The OS gives the real ones (`windows.rs`); tests give fixed ones.
+pub(crate) trait CmdHost {
+    fn env_var(&self, name: &str) -> Option<String>;
+    fn is_file(&self, path: &Path) -> bool;
 }
 
-/// Parse the `"<program>" "<arg1>" ...` tokens preceding `>> "%LOG%"` in a server `.cmd` execution line.
-pub(crate) fn parse_server_cmd_invocation(cmd: &str) -> Option<(PathBuf, Vec<String>)> {
-    let exec_part = cmd.lines().find_map(|line| {
-        let trimmed = line.trim();
-        let idx = trimmed.find(">> \"%LOG%\"")?;
-        Some(trimmed[..idx].trim())
-    })?;
-    let mut tokens = Vec::new();
-    let mut chars = exec_part.chars().peekable();
-    while let Some(&ch) = chars.peek() {
-        if ch.is_ascii_whitespace() {
-            chars.next();
-            continue;
-        }
-        if ch == '"' {
-            chars.next();
-            let mut tok = String::new();
-            let mut closed = false;
-            while let Some(c) = chars.next() {
-                if c == '"' {
-                    if chars.peek() == Some(&'"') {
-                        chars.next();
-                        tok.push('"');
-                    } else {
-                        closed = true;
-                        break;
-                    }
-                } else {
-                    tok.push(c);
+/// `text` from a batch file as cmd reads it: `%%` is one `%`, `%NAME%` the variable's value (empty
+/// when unset), `%0`..`%9`/`%*` the (empty) script arguments. `None` for forms whose value cannot be
+/// known here (`%~…` modifiers, `%NAME:…%` substitutions).
+pub(crate) fn expand_batch_text(text: &str, host: &dyn CmdHost) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find('%') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        match after.chars().next() {
+            Some('%') => {
+                out.push('%');
+                rest = &after[1..];
+            }
+            Some('~') => return None,
+            Some(c) if c.is_ascii_digit() || c == '*' => rest = &after[1..],
+            _ => match after.find('%') {
+                Some(end) if after[..end].contains(':') => return None,
+                Some(end) => {
+                    out.push_str(&host.env_var(&after[..end]).unwrap_or_default());
+                    rest = &after[end + 1..];
                 }
-            }
-            if !closed {
-                return None;
-            }
-            tokens.push(tok.replace("%%", "%"));
-        } else {
-            let mut tok = String::new();
-            while let Some(&c) = chars.peek() {
-                if c.is_ascii_whitespace() {
-                    break;
-                }
-                tok.push(c);
-                chars.next();
-            }
-            tokens.push(tok.replace("%%", "%"));
+                // cmd drops a `%` that opens no variable.
+                None => rest = after,
+            },
         }
     }
-    let program = tokens.first()?.clone();
-    if program.is_empty() {
-        return None;
-    }
-    Some((PathBuf::from(program), tokens.into_iter().skip(1).collect()))
+    out.push_str(rest);
+    Some(out)
 }
 
-/// Upgrade an existing `{label}-server.cmd` (including older one-shot wrappers) to the current
-/// supervised-loop layout in place, preserving its recorded program, arguments, environment
-/// variables, and `LOG` path. Returns `None` if `old_cmd` lacks a parseable server command line
-/// or `LOG` path.
-pub(crate) fn upgrade_existing_server_cmd(old_cmd: &str, label: &str) -> Option<String> {
-    let (program, args) = parse_server_cmd_invocation(old_cmd)?;
-    let mut env = Vec::new();
-    let mut log_path: Option<PathBuf> = None;
-    for (k, v) in parse_cmd_set_entries(old_cmd) {
-        if k.eq_ignore_ascii_case("LOG") {
-            if !v.is_empty() {
-                log_path = Some(PathBuf::from(v));
-            }
-        } else if k.eq_ignore_ascii_case("ERRORLEVEL")
-            || k.eq_ignore_ascii_case(SUPERVISED_ENV_KEY)
-        {
-            continue;
-        } else {
-            env.push((k, v));
+/// The line that runs the server: every `{label}-server.cmd` teamproxy ever wrote (JS installer,
+/// Rust 2.0.0 – 2.0.40 one-shot, supervised loop) and the hand-written ones measured on machines
+/// start it with the quoted program and send its output to the log with `2>&1`.
+fn server_exec_line(cmd: &str) -> Option<&str> {
+    cmd.lines()
+        .map(str::trim)
+        .find(|l| l.starts_with('"') && l.contains(">>") && l.contains(" 2>&1"))
+}
+
+/// The program the server line of `cmd` runs, with its variables expanded as cmd would.
+pub(crate) fn server_cmd_program(cmd: &str, host: &dyn CmdHost) -> Option<PathBuf> {
+    let raw = server_exec_line(cmd)?[1..].split('"').next()?;
+    let program = expand_batch_text(raw, host)?;
+    (!program.is_empty()).then(|| PathBuf::from(program))
+}
+
+/// The `LOG` path of `cmd` as cmd expands it, or `fallback` when it has none or it cannot be known
+/// (a variable form like `%LOCALAPPDATA%\…` is never taken as a literal, relative path).
+pub(crate) fn resolve_handover_log_path(cmd: &str, fallback: &Path, host: &dyn CmdHost) -> PathBuf {
+    cmd_set_value_raw(cmd, "LOG")
+        .and_then(|raw| expand_batch_text(&raw, host))
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| fallback.to_path_buf())
+}
+
+/// What `restart` and the post-update hand-over do with `{label}-server.cmd`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ServerCmdPlan {
+    /// Replace it with this text (always [`render_server_cmd`] of the service config).
+    Write(String),
+    /// Leave it as it is; with a reason when it should have been replaced but could not be.
+    Leave(Option<String>),
+}
+
+/// The one rule for rewriting an existing server `.cmd`. The new text never comes from the old
+/// file's characters: it is [`render_server_cmd`] of `config`, the same rule `install` uses. The old
+/// file only tells its shape — a supervised loop whose program resolves to a real file is kept, a
+/// one-shot wrapper (or a loop whose program does not resolve, like 2.0.41's `%%LOCALAPPDATA%%`) is
+/// replaced, anything else is left. The new text is written only when its program resolves to a real
+/// file, so no path writes a `.cmd` that cannot start the server.
+pub(crate) fn plan_server_cmd(
+    existing: Option<&str>,
+    config: &ServiceConfig,
+    host: &dyn CmdHost,
+) -> ServerCmdPlan {
+    let runs_a_file = |cmd: &str| server_cmd_program(cmd, host).is_some_and(|p| host.is_file(&p));
+    if let Some(old) = existing {
+        if server_exec_line(old).is_none() {
+            return ServerCmdPlan::Leave(Some(
+                "not a server .cmd teamproxy knows (no server line)".to_string(),
+            ));
+        }
+        let supervised = is_supervised_server_cmd(old);
+        if supervised && runs_a_file(old) {
+            return ServerCmdPlan::Leave(None);
+        }
+        if !supervised && old.lines().any(|l| l.trim().eq_ignore_ascii_case(":loop")) {
+            return ServerCmdPlan::Leave(Some("a loop .cmd teamproxy did not write".to_string()));
         }
     }
-    let cfg = ServiceConfig {
-        pool: String::new(),
-        label: label.to_string(),
-        program,
-        args,
-        env,
-        log_path: log_path?,
-    };
-    render_server_cmd(&cfg).ok()
-}
-
-/// Rewrite `old_cmd` into the current supervised-loop `.cmd`, preserving its recorded invocation
-/// and environment when parseable, or falling back to `render_server_cmd(fallback)` otherwise.
-pub(crate) fn upgrade_server_cmd(old_cmd: &str, fallback: &ServiceConfig) -> Result<String> {
-    if let Some(upgraded) = upgrade_existing_server_cmd(old_cmd, &fallback.label) {
-        return Ok(upgraded);
+    match render_server_cmd(config) {
+        Ok(new) if runs_a_file(&new) => ServerCmdPlan::Write(new),
+        Ok(_) => ServerCmdPlan::Leave(Some(format!(
+            "the new .cmd would run '{}', which is not a file",
+            config.program.display()
+        ))),
+        Err(e) => ServerCmdPlan::Leave(Some(format!("{e:#}"))),
     }
-    render_server_cmd(fallback)
 }
 
-/// Value of `key` from the `set "KEY=VALUE"` lines of a rendered server `.cmd` (the inverse of
-/// [`render_server_cmd`], undoing [`cmd_literal`]'s `%%`). Variable names compare case-insensitively.
-pub(crate) fn cmd_env_value(cmd: &str, key: &str) -> Option<String> {
+/// The `.cmd` the detached hand-over stages, plus the warning to log when the existing one stays.
+pub(crate) fn handover_server_cmd(
+    existing: Option<&str>,
+    config: &ServiceConfig,
+    host: &dyn CmdHost,
+) -> Result<(String, Option<String>)> {
+    match plan_server_cmd(existing, config, host) {
+        ServerCmdPlan::Write(new) => Ok((new, None)),
+        ServerCmdPlan::Leave(reason) => match existing {
+            Some(old) => Ok((old.to_string(), reason)),
+            None => bail!(
+                "no {}-server.cmd to start: {}",
+                config.label,
+                reason.unwrap_or_default()
+            ),
+        },
+    }
+}
+
+/// Raw value (as written in the file) of `key` from the `set "KEY=VALUE"` lines of a server `.cmd`.
+/// Variable names compare case-insensitively; the last one wins, as in cmd.
+fn cmd_set_value_raw(cmd: &str, key: &str) -> Option<String> {
     let mut found = None;
     for line in cmd.lines() {
         let line = line.trim();
@@ -277,10 +290,16 @@ pub(crate) fn cmd_env_value(cmd: &str, key: &str) -> Option<String> {
             continue;
         };
         if k.replace("%%", "%").eq_ignore_ascii_case(key) {
-            found = Some(v.replace("%%", "%"));
+            found = Some(v.to_string());
         }
     }
     found
+}
+
+/// Value of `key` from the `set "KEY=VALUE"` lines of a rendered server `.cmd` (the inverse of
+/// [`render_server_cmd`], undoing [`cmd_literal`]'s `%%`). Variable names compare case-insensitively.
+pub(crate) fn cmd_env_value(cmd: &str, key: &str) -> Option<String> {
+    cmd_set_value_raw(cmd, key).map(|v| v.replace("%%", "%"))
 }
 
 /// Multicall launcher `teamclaude.cmd` etc.: runs `target` (with the pool `prefix`, if any) under
@@ -734,15 +753,6 @@ pub(crate) fn parse_scheduled_service_membership(
     process_runs_under_task_scripts(self_pid, &rows, dir, label)
 }
 
-/// Resolve the log file where a detached scheduled-task handover helper records failures:
-/// prefer the `LOG` path preserved inside `rendered_cmd`, falling back to `fallback_log_path`.
-pub(crate) fn resolve_handover_log_path(rendered_cmd: &str, fallback_log_path: &Path) -> PathBuf {
-    cmd_env_value(rendered_cmd, "LOG")
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| fallback_log_path.to_path_buf())
-}
-
 /// `true` when `file_name` is a staged handover token (`.{label}-server.cmd.next-<pid>` or its
 /// transient `.swap` copy) written by [`hand_over_service_restart`]. Deleting matching files in
 /// `service_stop` cancels any in-flight detached handover helper so an explicit `stop` always wins.
@@ -1078,21 +1088,26 @@ pub(crate) trait WindowsRestartRunner {
 
 pub(crate) fn restart_windows_service_with(
     dir: &Path,
-    label: &str,
+    config: &ServiceConfig,
     runner: &mut dyn WindowsRestartRunner,
+    host: &dyn CmdHost,
 ) -> Result<()> {
+    let label = config.label.as_str();
     runner.stop(label)?;
     let cmd_path = dir.join(format!("{label}-server.cmd"));
-    if let Some(existing) = runner.read_cmd(&cmd_path) {
-        if !is_supervised_server_cmd(&existing) {
-            if let Some(upgraded) = upgrade_existing_server_cmd(&existing, label) {
-                if let Err(err) = runner.write_cmd(&cmd_path, &upgraded) {
-                    let fallback_log = dir.join("logs").join(format!("{label}.log"));
-                    let log_path = resolve_handover_log_path(&upgraded, &fallback_log);
-                    runner.record_cmd_upgrade_failure(&log_path, &cmd_path, label, &err);
-                }
-            }
+    let existing = runner.read_cmd(&cmd_path);
+    let (log_from, err) = match plan_server_cmd(existing.as_deref(), config, host) {
+        ServerCmdPlan::Write(new) => match runner.write_cmd(&cmd_path, &new) {
+            Ok(()) => (new, None),
+            Err(err) => (new, Some(err)),
+        },
+        ServerCmdPlan::Leave(reason) => {
+            (existing.unwrap_or_default(), reason.map(|r| anyhow::anyhow!(r)))
         }
+    };
+    if let Some(err) = err {
+        let log_path = resolve_handover_log_path(&log_from, &config.log_path, host);
+        runner.record_cmd_upgrade_failure(&log_path, &cmd_path, label, &err);
     }
     // Task XML sets `<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>`; wait until
     // Task Scheduler transitions out of `Running` so `schtasks /Run` is never silently ignored.
@@ -1736,7 +1751,7 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_server_cmd_rewrites_legacy_one_shot_cmd_preserving_env_log_and_args() {
+    fn legacy_one_shot_cmd_is_replaced_by_the_rendered_config_not_reassembled() {
         let legacy_v2040 = "\
 @echo off\r\n\
 chcp 65001 >nul 2>nul\r\n\
@@ -1748,40 +1763,213 @@ set \"LOG=C:\\Users\\홍길동\\AppData\\Local\\teamproxy\\logs\\gateway.log\"\r
 if exist \"%LOG%\" for %%F in (\"%LOG%\") do if %%~zF GTR 10485760 move /y \"%LOG%\" \"%LOG%.1\" >nul\r\n\
 \"C:\\Users\\홍길동\\100%%\\teamproxy.exe\" \"gateway\" \"server\" \"--config\" \"C:\\Users\\홍길동\\100%%\\teamgateway.json\" >> \"%LOG%\" 2>&1 & call exit /b %%ERRORLEVEL%%\r\n";
         assert!(!is_supervised_server_cmd(legacy_v2040));
+        let host = FakeHost::with_files(&[r"C:\Users\홍길동\100%\teamproxy.exe"]);
+        // What the old file runs, read as cmd reads it (`%%` is one `%`).
+        assert_eq!(
+            server_cmd_program(legacy_v2040, &host),
+            Some(PathBuf::from(r"C:\Users\홍길동\100%\teamproxy.exe"))
+        );
+        // The new text is the service config rendered, never the old file's characters.
+        let mut config = sample_config();
+        config.program = PathBuf::from(r"C:\Users\홍길동\100%\teamproxy.exe");
+        let rendered = render_server_cmd(&config).unwrap();
+        assert_eq!(
+            plan_server_cmd(Some(legacy_v2040), &config, &host),
+            ServerCmdPlan::Write(rendered.clone())
+        );
+        assert!(!rendered.contains("CUSTOM_EXTRA"), "{rendered}");
+        // The rewritten file is kept on the next restart.
+        assert_eq!(plan_server_cmd(Some(&rendered), &config, &host), ServerCmdPlan::Leave(None));
+        // A file with no server line is left as it is, with the reason.
+        assert!(matches!(
+            plan_server_cmd(Some("corrupted content"), &config, &host),
+            ServerCmdPlan::Leave(Some(_))
+        ));
+    }
 
-        let fallback = sample_config();
-        let upgraded = upgrade_server_cmd(legacy_v2040, &fallback).unwrap();
-        assert!(is_supervised_server_cmd(&upgraded), "{upgraded}");
-        assert_eq!(cmd_env_value(&upgraded, "TEAMPROXY_SUPERVISED").as_deref(), Some("1"));
-        assert_eq!(
-            cmd_env_value(&upgraded, "TEAMCLAUDE_CONFIG").as_deref(),
-            Some(r"C:\Users\홍길동\100%\teamgateway.json")
-        );
-        assert_eq!(cmd_env_value(&upgraded, "TEAMCLAUDE_PROVIDER").as_deref(), Some("gateway"));
-        assert_eq!(cmd_env_value(&upgraded, "CUSTOM_EXTRA").as_deref(), Some("keep=me"));
-        assert_eq!(
-            cmd_env_value(&upgraded, "LOG").as_deref(),
-            Some(r"C:\Users\홍길동\AppData\Local\teamproxy\logs\gateway.log")
-        );
-        assert_eq!(
-            parse_server_cmd_invocation(&upgraded),
-            Some((
-                PathBuf::from(r"C:\Users\홍길동\100%\teamproxy.exe"),
-                vec![
-                    "gateway".into(),
-                    "server".into(),
-                    "--config".into(),
-                    r"C:\Users\홍길동\100%\teamgateway.json".into(),
+    /// Fixed environment and files for the `.cmd` path checks.
+    struct FakeHost {
+        env: Vec<(&'static str, &'static str)>,
+        files: Vec<PathBuf>,
+    }
+
+    impl FakeHost {
+        fn with_files(files: &[&str]) -> Self {
+            FakeHost {
+                env: vec![
+                    ("LOCALAPPDATA", r"C:\Users\ciner\AppData\Local"),
+                    ("USERPROFILE", r"C:\Users\ciner"),
                 ],
-            ))
-        );
-        // Upgrading an already-upgraded `.cmd` is idempotent.
-        assert_eq!(upgrade_server_cmd(&upgraded, &fallback).unwrap(), upgraded);
-        // Broken / unreadable `.cmd` falls back cleanly to `fallback`.
-        assert_eq!(
-            upgrade_server_cmd("corrupted content", &fallback).unwrap(),
-            render_server_cmd(&fallback).unwrap()
-        );
+                files: files.iter().map(PathBuf::from).collect(),
+            }
+        }
+    }
+
+    impl CmdHost for FakeHost {
+        fn env_var(&self, name: &str) -> Option<String> {
+            // Windows variable names are case-insensitive.
+            self.env
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.to_string())
+        }
+        fn is_file(&self, path: &Path) -> bool {
+            self.files.iter().any(|f| f == path)
+        }
+    }
+
+    #[test]
+    fn batch_text_expands_like_cmd_and_refuses_what_it_cannot_know() {
+        let host = FakeHost::with_files(&[]);
+        let e = |t: &str| expand_batch_text(t, &host);
+        assert_eq!(e(r"%LOCALAPPDATA%\x").as_deref(), Some(r"C:\Users\ciner\AppData\Local\x"));
+        assert_eq!(e(r"%localappdata%\x").as_deref(), Some(r"C:\Users\ciner\AppData\Local\x"));
+        assert_eq!(e(r"%%LOCALAPPDATA%%\x").as_deref(), Some(r"%LOCALAPPDATA%\x"));
+        assert_eq!(e(r"C:\100%%\x").as_deref(), Some(r"C:\100%\x"));
+        assert_eq!(e(r"%UNSET%\x").as_deref(), Some(r"\x"));
+        assert_eq!(e(r"a%1b%*c").as_deref(), Some("abc"));
+        assert_eq!(e("50%").as_deref(), Some("50"));
+        assert_eq!(e(r"%~dp0x"), None);
+        assert_eq!(e(r"%PATH:a=b%"), None);
+    }
+
+    // Every `{label}-server.cmd` shape found in the repository history and on machines.
+    // Each one-shot or broken shape is replaced by the config rendered; nothing of the old text is reused.
+    const EXE: &str = r"C:\Users\ciner\AppData\Local\Programs\TeamProxy\teamproxy.exe";
+
+    /// JS installer `scripts/install-win.mjs` 804434e: node + index.js, `%LOCALAPPDATA%`/`%USERPROFILE%`,
+    /// unquoted `codex server`, last line `exit /b %ERRORLEVEL%`.
+    /// Runs node.exe `…\index.js codex server`, log `%LOCALAPPDATA%\teamproxy\logs\teamcodex.log`.
+    const JS_804434E: &str = "@echo off\r\nrem teamcodex server for the scheduled task teamcodex (scripts/install-win.mjs; rerun the installer instead of editing).\r\nsetlocal\r\nset \"TEAMCLAUDE_CONFIG=%USERPROFILE%\\.config\\teamcodex.json\"\r\nset \"TEAMCLAUDE_PROVIDER=\"\r\nset \"LOG=%LOCALAPPDATA%\\teamproxy\\logs\\teamcodex.log\"\r\nif not exist \"%LOCALAPPDATA%\\teamproxy\\logs\" mkdir \"%LOCALAPPDATA%\\teamproxy\\logs\"\r\nrem Keep one old log of up to 10 MB.\r\nif exist \"%LOG%\" for %%F in (\"%LOG%\") do if %%~zF GTR 10485760 move /y \"%LOG%\" \"%LOG%.1\" >nul\r\n\"%LOCALAPPDATA%\\node\\node.exe\" \"%USERPROFILE%\\teamproxy\\src\\index.js\" codex server >> \"%LOG%\" 2>&1\r\nexit /b %ERRORLEVEL%\r\n";
+    /// JS installer c651b1d: same, ending `& exit /b` on the server line.
+    const JS_C651B1D: &str = "@echo off\r\nsetlocal\r\nset \"TEAMCLAUDE_CONFIG=%USERPROFILE%\\.config\\teamcodex.json\"\r\nset \"TEAMCLAUDE_PROVIDER=\"\r\nset \"LOG=%LOCALAPPDATA%\\teamproxy\\logs\\teamcodex.log\"\r\nif not exist \"%LOCALAPPDATA%\\teamproxy\\logs\" mkdir \"%LOCALAPPDATA%\\teamproxy\\logs\"\r\n\"%LOCALAPPDATA%\\node\\node.exe\" \"%USERPROFILE%\\teamproxy\\src\\index.js\" codex server >> \"%LOG%\" 2>&1 & exit /b\r\n";
+    /// JS installer 4ac72e5 … 6b41d42 (last JS): `& call exit /b %%ERRORLEVEL%%`.
+    const JS_4AC72E5: &str = "@echo off\r\nsetlocal\r\nset \"TEAMCLAUDE_CONFIG=%USERPROFILE%\\.config\\teamcodex.json\"\r\nset \"TEAMCLAUDE_PROVIDER=\"\r\nset \"LOG=%LOCALAPPDATA%\\teamproxy\\logs\\teamcodex.log\"\r\nif not exist \"%LOCALAPPDATA%\\teamproxy\\logs\" mkdir \"%LOCALAPPDATA%\\teamproxy\\logs\"\r\n\"%LOCALAPPDATA%\\node\\node.exe\" \"%USERPROFILE%\\teamproxy\\src\\index.js\" codex server >> \"%LOG%\" 2>&1 & call exit /b %%ERRORLEVEL%%\r\n";
+    /// Rust 2.0.0 b9f7cb6: absolute paths, no `LOG` variable, log path on the server line.
+    const RUST_200: &str = "@echo off\r\nsetlocal\r\nset \"TEAMCLAUDE_CONFIG=C:\\Users\\ciner\\.config\\teamcodex.json\"\r\nset \"TEAMCLAUDE_PROVIDER=codex\"\r\n\"C:\\Users\\ciner\\AppData\\Local\\Programs\\TeamProxy\\teamproxy.exe\" \"codex\" \"server\" \"--config\" \"C:\\Users\\ciner\\.config\\teamcodex.json\" >> \"C:\\Users\\ciner\\AppData\\Local\\teamproxy\\logs\\codex.log\" 2>&1\r\n";
+    /// Rust 2.0.9 76aba28: `LOG` variable + rotation, `& call exit /b %%ERRORLEVEL%%`, values unescaped.
+    const RUST_209: &str = "@echo off\r\nsetlocal\r\nset \"TEAMCLAUDE_CONFIG=C:\\Users\\ciner\\.config\\teamcodex.json\"\r\nset \"TEAMCLAUDE_PROVIDER=codex\"\r\nset \"LOG=C:\\Users\\ciner\\AppData\\Local\\teamproxy\\logs\\codex.log\"\r\nif exist \"%LOG%\" for %%F in (\"%LOG%\") do if %%~zF GTR 10485760 move /y \"%LOG%\" \"%LOG%.1\" >nul\r\n\"C:\\Users\\ciner\\AppData\\Local\\Programs\\TeamProxy\\teamproxy.exe\" \"codex\" \"server\" \"--config\" \"C:\\Users\\ciner\\.config\\teamcodex.json\" >> \"%LOG%\" 2>&1 & call exit /b %%ERRORLEVEL%%\r\n";
+    /// Rust a1fb588 / d6144d2 … 2.0.40: `chcp 65001`, `setlocal EnableExtensions DisableDelayedExpansion`, `%` doubled.
+    const RUST_2040: &str = "@echo off\r\nchcp 65001 >nul 2>nul\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\nset \"TEAMCLAUDE_CONFIG=C:\\Users\\ciner\\.config\\teamcodex.json\"\r\nset \"TEAMCLAUDE_PROVIDER=codex\"\r\nset \"LOG=C:\\Users\\ciner\\AppData\\Local\\teamproxy\\logs\\codex.log\"\r\nif exist \"%LOG%\" for %%F in (\"%LOG%\") do if %%~zF GTR 10485760 move /y \"%LOG%\" \"%LOG%.1\" >nul\r\n\"C:\\Users\\ciner\\AppData\\Local\\Programs\\TeamProxy\\teamproxy.exe\" \"codex\" \"server\" \"--config\" \"C:\\Users\\ciner\\.config\\teamcodex.json\" >> \"%LOG%\" 2>&1 & call exit /b %%ERRORLEVEL%%\r\n";
+    /// Measured on chw2372 (`teamcodex-server.cmd`, also teamagy·teamclaude): LF endings, no final
+    /// newline, `%LOCALAPPDATA%`, unquoted `codex server`, `exit /b %ERRORLEVEL%`.
+    const CHW2372_CODEX: &str = "@echo off\nsetlocal\nset \"LOG=%LOCALAPPDATA%\\teamproxy\\logs\\teamcodex.log\"\nif not exist \"%LOCALAPPDATA%\\teamproxy\\logs\" mkdir \"%LOCALAPPDATA%\\teamproxy\\logs\"\nif exist \"%LOG%\" for %%F in (\"%LOG%\") do if %%~zF GTR 10485760 move /y \"%LOG%\" \"%LOG%.1\" >nul\n\"%LOCALAPPDATA%\\Programs\\TeamProxy\\teamproxy.exe\" codex server >> \"%LOG%\" 2>&1\nexit /b %ERRORLEVEL%";
+    const CHW2372_AGY: &str = "@echo off\nsetlocal\nset \"LOG=%LOCALAPPDATA%\\teamproxy\\logs\\teamagy.log\"\nif not exist \"%LOCALAPPDATA%\\teamproxy\\logs\" mkdir \"%LOCALAPPDATA%\\teamproxy\\logs\"\nif exist \"%LOG%\" for %%F in (\"%LOG%\") do if %%~zF GTR 10485760 move /y \"%LOG%\" \"%LOG%.1\" >nul\n\"%LOCALAPPDATA%\\Programs\\TeamProxy\\teamproxy.exe\" agy server >> \"%LOG%\" 2>&1\nexit /b %ERRORLEVEL%";
+    /// What 2.0.41 wrote over `CHW2372_CODEX` (`teamcodex-server.cmd.broken-2041`): a supervised loop
+    /// whose program and `LOG` are the literal text `%LOCALAPPDATA%\…`.
+    const BROKEN_2041: &str = "@echo off\r\nchcp 65001 >nul 2>nul\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\nset \"ERRORLEVEL=\"\r\nset \"TEAMPROXY_SUPERVISED=1\"\r\nset \"LOG=%%LOCALAPPDATA%%\\teamproxy\\logs\\teamcodex.log\"\r\n:loop\r\nif exist \"%LOG%\" for %%F in (\"%LOG%\") do if %%~zF GTR 10485760 move /y \"%LOG%\" \"%LOG%.1\" >nul\r\n\"%%LOCALAPPDATA%%\\Programs\\TeamProxy\\teamproxy.exe\" \"codex\" \"server\" >> \"%LOG%\" 2>&1\r\nif \"%ERRORLEVEL%\"==\"0\" goto loop\r\nif exist \"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" (\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 60\" >nul 2>nul || \"%SystemRoot%\\System32\\PING.EXE\" -n 61 127.0.0.1 >nul 2>nul || ping.exe -n 61 127.0.0.1 >nul 2>nul) else if exist \"%WINDIR%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" (\"%WINDIR%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 60\" >nul 2>nul || \"%SystemRoot%\\System32\\PING.EXE\" -n 61 127.0.0.1 >nul 2>nul || ping.exe -n 61 127.0.0.1 >nul 2>nul) else (powershell.exe -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 60\" >nul 2>nul || \"%SystemRoot%\\System32\\PING.EXE\" -n 61 127.0.0.1 >nul 2>nul || ping.exe -n 61 127.0.0.1 >nul 2>nul)\r\ngoto loop\r\n";
+
+    /// The config `service_config_for` gives `teamcodex restart` on chw2372.
+    fn codex_config() -> ServiceConfig {
+        ServiceConfig {
+            pool: "codex".to_string(),
+            label: "teamcodex".to_string(),
+            program: PathBuf::from(EXE),
+            args: vec![
+                "codex".to_string(),
+                "server".to_string(),
+                "--config".to_string(),
+                r"C:\Users\ciner\.config\teamcodex.json".to_string(),
+            ],
+            env: vec![
+                ("TEAMCLAUDE_CONFIG".to_string(), r"C:\Users\ciner\.config\teamcodex.json".to_string()),
+                ("TEAMCLAUDE_PROVIDER".to_string(), "codex".to_string()),
+            ],
+            log_path: PathBuf::from(r"C:\Users\ciner\AppData\Local\teamproxy\logs\codex.log"),
+        }
+    }
+
+    #[test]
+    fn every_historic_one_shot_or_broken_cmd_is_replaced_by_the_rendered_config() {
+        let node = r"C:\Users\ciner\AppData\Local\node\node.exe";
+        let codex_log = r"C:\Users\ciner\AppData\Local\teamproxy\logs\codex.log";
+        let teamcodex_log = r"C:\Users\ciner\AppData\Local\teamproxy\logs\teamcodex.log";
+        // (name, file, program it runs as cmd reads it, its log)
+        let shapes = [
+            ("js-804434e", JS_804434E, node, teamcodex_log),
+            ("js-c651b1d", JS_C651B1D, node, teamcodex_log),
+            ("js-4ac72e5", JS_4AC72E5, node, teamcodex_log),
+            ("rust-2.0.0", RUST_200, EXE, codex_log),
+            ("rust-2.0.9", RUST_209, EXE, codex_log),
+            ("rust-2.0.40", RUST_2040, EXE, codex_log),
+            ("chw2372-codex", CHW2372_CODEX, EXE, teamcodex_log),
+            ("chw2372-agy", CHW2372_AGY, EXE, r"C:\Users\ciner\AppData\Local\teamproxy\logs\teamagy.log"),
+            ("broken-2.0.41", BROKEN_2041, r"%LOCALAPPDATA%\Programs\TeamProxy\teamproxy.exe", r"%LOCALAPPDATA%\teamproxy\logs\teamcodex.log"),
+        ];
+        let host = FakeHost::with_files(&[EXE, node]);
+        let config = codex_config();
+        let rendered = render_server_cmd(&config).unwrap();
+        // 2.0.0 had no LOG variable: the fallback is the config's log.
+        let fallback = Path::new(codex_log);
+        for (name, old, program, log) in shapes {
+            assert_eq!(server_cmd_program(old, &host), Some(PathBuf::from(program)), "{name}");
+            if name != "rust-2.0.0" {
+                assert_eq!(resolve_handover_log_path(old, fallback, &host), PathBuf::from(log), "{name}");
+            }
+            assert_eq!(
+                plan_server_cmd(Some(old), &config, &host),
+                ServerCmdPlan::Write(rendered.clone()),
+                "{name}"
+            );
+            // The detached hand-over stages the very same text.
+            assert_eq!(handover_server_cmd(Some(old), &config, &host).unwrap(), (rendered.clone(), None), "{name}");
+        }
+        // The text written runs the config's exe with its arguments and logs to a real path.
+        assert!(is_supervised_server_cmd(&rendered));
+        assert_eq!(server_cmd_program(&rendered, &host), Some(PathBuf::from(EXE)));
+        assert_eq!(resolve_handover_log_path(&rendered, Path::new("x"), &host), PathBuf::from(codex_log));
+        assert!(rendered.contains(
+            "\"codex\" \"server\" \"--config\" \"C:\\Users\\ciner\\.config\\teamcodex.json\" >> \"%LOG%\" 2>&1"
+        ));
+        assert!(!rendered.contains("%%LOCALAPPDATA%%") && !rendered.contains("%LOCALAPPDATA%"), "{rendered}");
+        // Already rewritten: kept.
+        assert_eq!(plan_server_cmd(Some(&rendered), &config, &host), ServerCmdPlan::Leave(None));
+        assert_eq!(handover_server_cmd(Some(&rendered), &config, &host).unwrap(), (rendered.clone(), None));
+        // No `.cmd` at all: the rendered one.
+        assert_eq!(plan_server_cmd(None, &config, &host), ServerCmdPlan::Write(rendered.clone()));
+    }
+
+    #[test]
+    fn a_cmd_is_never_written_when_its_program_is_not_a_file_or_the_old_shape_is_unknown() {
+        let config = codex_config();
+        // The exe the config names is missing (e.g. `restart` from the GUI without a CLI binary).
+        let no_exe = FakeHost::with_files(&[]);
+        for old in [CHW2372_CODEX, BROKEN_2041, RUST_2040, JS_804434E] {
+            let ServerCmdPlan::Leave(Some(reason)) = plan_server_cmd(Some(old), &config, &no_exe) else {
+                panic!("must not write over {old}");
+            };
+            assert!(reason.contains("not a file"), "{reason}");
+            let (staged, warning) = handover_server_cmd(Some(old), &config, &no_exe).unwrap();
+            assert_eq!(staged, old, "the hand-over restarts the existing .cmd");
+            assert!(warning.is_some());
+        }
+        let mut no_cli = config.clone();
+        no_cli.program = PathBuf::new();
+        assert!(matches!(
+            plan_server_cmd(Some(CHW2372_CODEX), &no_cli, &FakeHost::with_files(&[EXE])),
+            ServerCmdPlan::Leave(Some(_))
+        ));
+        // Nothing to start and nothing provable to write: the hand-over refuses.
+        assert!(handover_server_cmd(None, &config, &no_exe).is_err());
+
+        // Shapes teamproxy never wrote are left alone even when the exe is there.
+        let host = FakeHost::with_files(&[EXE]);
+        for unknown in [
+            "corrupted content",
+            "@echo off\r\nstart teamproxy.exe codex server\r\n",
+            "@echo off\r\n:loop\r\n\"C:\\x\\teamproxy.exe\" codex server >> \"C:\\x\\l.log\" 2>&1\r\ngoto loop\r\n",
+        ] {
+            assert!(
+                matches!(plan_server_cmd(Some(unknown), &config, &host), ServerCmdPlan::Leave(Some(_))),
+                "{unknown}"
+            );
+            assert_eq!(handover_server_cmd(Some(unknown), &config, &host).unwrap().0, unknown);
+        }
+        // A supervised loop whose exe resolves is kept as it is, even if it is not today's text.
+        let mut other = config.clone();
+        other.log_path = PathBuf::from(r"D:\logs\codex.log");
+        let supervised_other = render_server_cmd(&other).unwrap();
+        assert_eq!(plan_server_cmd(Some(&supervised_other), &config, &host), ServerCmdPlan::Leave(None));
     }
 
     #[test]
@@ -1873,16 +2061,26 @@ TASK|1\r\n\
     fn detached_handover_resolves_cmd_log_path_and_appends_error_on_failure() {
         let fallback_log = Path::new(r"C:\Users\u\AppData\Local\teamproxy\logs\gateway.log");
         let custom_cmd = "set \"LOG=D:\\Custom\\o'k\\gateway.log\"\r\n";
+        let host = FakeHost::with_files(&[]);
         assert_eq!(
-            resolve_handover_log_path(custom_cmd, fallback_log),
+            resolve_handover_log_path(custom_cmd, fallback_log, &host),
             PathBuf::from(r"D:\Custom\o'k\gateway.log")
         );
         assert_eq!(
-            resolve_handover_log_path("set \"LOG=   \"\r\n", fallback_log),
+            resolve_handover_log_path("set \"LOG=   \"\r\n", fallback_log, &host),
             fallback_log.to_path_buf()
         );
         assert_eq!(
-            resolve_handover_log_path("@echo off\r\n", fallback_log),
+            resolve_handover_log_path("@echo off\r\n", fallback_log, &host),
+            fallback_log.to_path_buf()
+        );
+        // A variable form is expanded, never taken as a literal relative path.
+        assert_eq!(
+            resolve_handover_log_path("set \"LOG=%LOCALAPPDATA%\\teamproxy\\logs\\teamcodex.log\"\r\n", fallback_log, &host),
+            PathBuf::from(r"C:\Users\ciner\AppData\Local\teamproxy\logs\teamcodex.log")
+        );
+        assert_eq!(
+            resolve_handover_log_path("set \"LOG=%~dp0x.log\"\r\n", fallback_log, &host),
             fallback_log.to_path_buf()
         );
 
@@ -2190,6 +2388,15 @@ set \"TEAMCLAUDE_CONFIG=C:\\Users\\u\\.config\\teamgateway.json\"\r\n\
 set \"TEAMCLAUDE_PROVIDER=gateway\"\r\n\
 set \"LOG=C:\\Users\\u\\AppData\\Local\\teamproxy\\logs\\gateway.log\"\r\n\
 \"C:\\Users\\u\\.local\\bin\\teamproxy.exe\" \"gateway\" \"server\" >> \"%LOG%\" 2>&1 & call exit /b %%ERRORLEVEL%%\r\n";
+        let config = ServiceConfig {
+            pool: "gateway".to_string(),
+            label: "teamgateway".to_string(),
+            program: PathBuf::from(r"C:\Users\u\.local\bin\teamproxy.exe"),
+            args: vec!["gateway".to_string(), "server".to_string()],
+            env: vec![("TEAMCLAUDE_PROVIDER".to_string(), "gateway".to_string())],
+            log_path: PathBuf::from(r"C:\Users\u\AppData\Local\teamproxy\logs\gateway.log"),
+        };
+        let host = FakeHost::with_files(&[r"C:\Users\u\.local\bin\teamproxy.exe"]);
 
         let mut runner = FakeRestartRunner {
             events: Vec::new(),
@@ -2199,7 +2406,7 @@ set \"LOG=C:\\Users\\u\\AppData\\Local\\teamproxy\\logs\\gateway.log\"\r\n\
                 .collect(),
             fail_write: false,
         };
-        restart_windows_service_with(dir, "teamgateway", &mut runner).unwrap();
+        restart_windows_service_with(dir, &config, &mut runner, &host).unwrap();
         assert_eq!(
             runner.events,
             vec![
@@ -2222,7 +2429,7 @@ set \"LOG=C:\\Users\\u\\AppData\\Local\\teamproxy\\logs\\gateway.log\"\r\n\
         // Second restart on an already-upgraded `.cmd` skips `write_cmd`.
         runner.events.clear();
         runner.states = [TaskState::Ready].into_iter().collect();
-        restart_windows_service_with(dir, "teamgateway", &mut runner).unwrap();
+        restart_windows_service_with(dir, &config, &mut runner, &host).unwrap();
         assert_eq!(
             runner.events,
             vec![
@@ -2241,7 +2448,7 @@ set \"LOG=C:\\Users\\u\\AppData\\Local\\teamproxy\\logs\\gateway.log\"\r\n\
             states: [TaskState::Running, TaskState::Ready].into_iter().collect(),
             fail_write: true,
         };
-        restart_windows_service_with(dir, "teamgateway", &mut failing_runner).unwrap();
+        restart_windows_service_with(dir, &config, &mut failing_runner, &host).unwrap();
         assert_eq!(
             failing_runner.events,
             vec![
@@ -2260,6 +2467,48 @@ set \"LOG=C:\\Users\\u\\AppData\\Local\\teamproxy\\logs\\gateway.log\"\r\n\
             Some(legacy_cmd),
             "existing legacy .cmd must remain intact for the fallback start"
         );
+
+        // chw2372's `%LOCALAPPDATA%` one-shot and 2.0.41's broken loop: `restart` writes the
+        // config rendered (the same text the hand-over stages), then starts.
+        let codex = codex_config();
+        let codex_host = FakeHost::with_files(&[EXE]);
+        for old in [CHW2372_CODEX, BROKEN_2041] {
+            let mut r = FakeRestartRunner {
+                events: Vec::new(),
+                cmd_content: Some(old.into()),
+                states: [TaskState::Ready].into_iter().collect(),
+                fail_write: false,
+            };
+            restart_windows_service_with(dir, &codex, &mut r, &codex_host).unwrap();
+            assert_eq!(
+                r.events,
+                vec!["stop:teamcodex", "read_cmd", "write_cmd", "state:teamcodex=Ready", "start:teamcodex"]
+            );
+            let written = r.cmd_content.unwrap();
+            assert_eq!(written, render_server_cmd(&codex).unwrap());
+            assert_eq!(handover_server_cmd(Some(old), &codex, &codex_host).unwrap().0, written);
+            assert_eq!(server_cmd_program(&written, &codex_host), Some(PathBuf::from(EXE)));
+        }
+        // The exe cannot be proven: nothing is written, the warning goes to the old file's log
+        // as cmd expands it, and the existing `.cmd` still starts.
+        let mut r = FakeRestartRunner {
+            events: Vec::new(),
+            cmd_content: Some(CHW2372_CODEX.into()),
+            states: [TaskState::Ready].into_iter().collect(),
+            fail_write: false,
+        };
+        restart_windows_service_with(dir, &codex, &mut r, &FakeHost::with_files(&[])).unwrap();
+        assert_eq!(r.events.len(), 5, "{:?}", r.events);
+        assert!(!r.events.contains(&"write_cmd".to_string()), "{:?}", r.events);
+        assert!(
+            r.events[2].starts_with(
+                r"log_upgrade_failure:teamcodex:C:\Users\ciner\AppData\Local\teamproxy\logs\teamcodex.log:the new .cmd would run"
+            ),
+            "{:?}",
+            r.events
+        );
+        assert_eq!(r.events[4], "start:teamcodex");
+        assert_eq!(r.cmd_content.as_deref(), Some(CHW2372_CODEX));
     }
 
     #[test]

@@ -192,7 +192,15 @@ pub trait LifecycleOps: Send + Sync {
     /// The pool config an OS service is installed with by default.
     fn default_config_path(&self, pool: PoolKind) -> PathBuf;
     fn service_stop(&self, label: &str) -> anyhow::Result<()>;
-    fn service_restart(&self, label: &str) -> anyhow::Result<()>;
+    /// Restart the OS service `label`; Windows rewrites an older or broken `.cmd` from the
+    /// [`service_config_for`] of `pool`/`config_path`/`launch.cli_bin`.
+    fn service_restart(
+        &self,
+        pool: PoolKind,
+        label: &str,
+        config_path: &Path,
+        launch: &ServerLaunch,
+    ) -> anyhow::Result<()>;
     /// Hand over a drained server running under an older one-shot OS scheduled-service wrapper:
     /// rewrites the wrapper to the supervised-loop layout and restarts the OS service from a
     /// detached helper so the drained server can exit cleanly.
@@ -203,8 +211,7 @@ pub trait LifecycleOps: Send + Sync {
         config_path: &Path,
         launch: &ServerLaunch,
     ) -> anyhow::Result<()> {
-        let _ = (pool, config_path, launch);
-        self.service_restart(label)
+        self.service_restart(pool, label, config_path, launch)
     }
     fn detect_legacy(&self, pool: PoolKind) -> Vec<LegacyService>;
     fn stop_legacy(&self, pool: PoolKind) -> anyhow::Result<Vec<LegacyService>>;
@@ -310,8 +317,15 @@ impl LifecycleOps for SystemOps {
     fn service_stop(&self, label: &str) -> anyhow::Result<()> {
         teamproxy_platform::service_stop(label)
     }
-    fn service_restart(&self, label: &str) -> anyhow::Result<()> {
-        teamproxy_platform::service_restart(label)
+    fn service_restart(
+        &self,
+        pool: PoolKind,
+        label: &str,
+        config_path: &Path,
+        launch: &ServerLaunch,
+    ) -> anyhow::Result<()> {
+        let config = service_config_for(pool, label.to_string(), launch.cli_bin.clone(), config_path);
+        teamproxy_platform::service_restart(&config)
     }
     fn hand_over_service_restart(
         &self,
@@ -1042,7 +1056,8 @@ async fn launch_local_server(
 
     match plan {
         RestartPlan::Service(label) => {
-            blocking(ops, move |o| o.service_restart(&label))
+            let (cfg_path, launch_owned) = (config_path.to_path_buf(), launch.clone());
+            blocking(ops, move |o| o.service_restart(pool, &label, &cfg_path, &launch_owned))
                 .await?
                 .map_err(|e| os_err("OS 서비스 재시작 실패", e))?;
             report.port = match (intent, verified_state) {
@@ -1470,7 +1485,13 @@ mod tests {
             }
             Ok(())
         }
-        fn service_restart(&self, label: &str) -> anyhow::Result<()> {
+        fn service_restart(
+            &self,
+            _pool: PoolKind,
+            label: &str,
+            _config_path: &Path,
+            _launch: &ServerLaunch,
+        ) -> anyhow::Result<()> {
             self.log(format!("service_restart {label}"));
             self.start_server();
             Ok(())

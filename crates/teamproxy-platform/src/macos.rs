@@ -550,7 +550,12 @@ pub fn service_stop(label: &str) -> Result<()> {
     run_steps(&plan_service_stop(label, loaded, running))
 }
 
-pub fn service_restart(label: &str) -> Result<()> {
+pub fn service_definition_problem(_label: &str) -> Option<String> {
+    None
+}
+
+pub fn service_restart(config: &ServiceConfig) -> Result<()> {
+    let label = config.label.as_str();
     let domain = gui_domain();
     let out = Command::new("/bin/launchctl")
         .args(["kickstart", "-k", &format!("{domain}/{label}")])
@@ -568,7 +573,7 @@ pub fn detect_current_scheduled_service(_pool: &str) -> Option<String> {
 }
 
 pub fn hand_over_service_restart(fallback: &ServiceConfig) -> Result<()> {
-    service_restart(&fallback.label)
+    service_restart(fallback)
 }
 
 pub fn read_keychain_secret(service: &str, account: &str) -> Result<Option<String>> {

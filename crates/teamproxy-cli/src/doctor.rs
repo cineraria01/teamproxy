@@ -122,6 +122,9 @@ pub struct ServiceFacts {
     pub owns_config: bool,
     /// Legacy services found for the pool (only asked when the service would run this config).
     pub legacy: Vec<LegacyService>,
+    /// Why the installed service definition cannot start the server (Windows `.cmd` whose
+    /// program is not a file), from `teamproxy_platform::service_definition_problem`.
+    pub definition_problem: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -326,6 +329,15 @@ pub fn check_service(pool: PoolKind, f: &ServiceFacts) -> Check {
         .filter_map(|l| l.path.as_ref().map(|p| format!("{} ({})", l.label, p.display())))
         .collect();
     let installed = f.status.as_ref().filter(|s| s.installed);
+    if let Some(problem) = &f.definition_problem {
+        return Check::new(
+            "service",
+            Some(pool),
+            Level::Error,
+            format!("OS 서비스 정의가 서버를 띄울 수 없습니다: {problem}"),
+        )
+        .fix(format!("{install} (서비스 정의를 다시 쓰기)"));
+    }
     match (installed, active_legacy.is_empty()) {
         (Some(st), true) if f.owns_config && !dormant_legacy.is_empty() => Check::new(
             "service",
@@ -775,6 +787,7 @@ async fn gather_pool(pool: PoolKind, cfg_dir: &Path) -> PoolFacts {
                 } else {
                     Vec::new()
                 },
+                definition_problem: teamproxy_platform::service_definition_problem(&label),
             }
         })
         .await
@@ -1032,7 +1045,7 @@ mod tests {
     #[test]
     fn legacy_next_to_new_service_is_an_error_only_for_the_owned_config() {
         let p = PoolKind::Anthropic;
-        let dual = ServiceFacts { status: Some(status(true, true, true)), owns_config: true, legacy: vec![legacy(true)] };
+        let dual = ServiceFacts { status: Some(status(true, true, true)), owns_config: true, legacy: vec![legacy(true)], ..Default::default() };
         let c = check_service(p, &dual);
         assert_eq!(c.level, Level::Error);
         assert!(c.message.contains("com.hyeongsu.teamclaude"));
@@ -1052,13 +1065,29 @@ mod tests {
         // Only next to the service that runs this config.
         let foreign_on_disk = ServiceFacts { owns_config: false, legacy: vec![dormant], ..dual.clone() };
         assert_eq!(check_service(p, &foreign_on_disk).level, Level::Info);
-        let only_legacy = ServiceFacts { status: Some(status(false, false, false)), owns_config: true, legacy: vec![legacy(true)] };
+        let only_legacy = ServiceFacts { status: Some(status(false, false, false)), owns_config: true, legacy: vec![legacy(true)], ..Default::default() };
         assert_eq!(check_service(p, &only_legacy).level, Level::Info);
-        let foreign = ServiceFacts { status: Some(status(true, true, true)), owns_config: false, legacy: Vec::new() };
+        let foreign = ServiceFacts { status: Some(status(true, true, true)), owns_config: false, legacy: Vec::new(), ..Default::default() };
         assert!(check_service(p, &foreign).message.contains("다른 설정"));
-        let disabled = ServiceFacts { status: Some(status(true, false, false)), owns_config: true, legacy: Vec::new() };
+        let disabled = ServiceFacts { status: Some(status(true, false, false)), owns_config: true, legacy: Vec::new(), ..Default::default() };
         assert_eq!(check_service(p, &disabled).level, Level::Warn);
         assert_eq!(check_service(p, &ServiceFacts::default()).level, Level::Info);
+    }
+
+    #[test]
+    fn a_service_definition_that_cannot_start_the_server_is_an_error_with_the_install_fix() {
+        let p = PoolKind::Codex;
+        let problem = r"C:\Users\u\AppData\Local\teamproxy\teamcodex-server.cmd runs '%LOCALAPPDATA%\Programs\TeamProxy\teamproxy.exe', which is not a file";
+        let broken = ServiceFacts {
+            status: Some(status(true, true, true)),
+            owns_config: true,
+            definition_problem: Some(problem.to_string()),
+            ..Default::default()
+        };
+        let c = check_service(p, &broken);
+        assert_eq!(c.level, Level::Error);
+        assert!(c.message.contains(problem), "{}", c.message);
+        assert_eq!(c.fix.as_deref(), Some("teamproxy install --service --pools codex (서비스 정의를 다시 쓰기)"));
     }
 
     #[test]

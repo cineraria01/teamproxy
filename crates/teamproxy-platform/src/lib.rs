@@ -1016,9 +1016,16 @@ pub fn service_stop(label: &str) -> Result<()> {
     imp::service_stop(label)
 }
 
-/// Restart an installed OS-managed user service.
-pub fn service_restart(label: &str) -> Result<()> {
-    imp::service_restart(label)
+/// Restart an installed OS-managed user service. Windows also brings its `{label}-server.cmd` to
+/// the supervised loop rendered from `config` when the existing one is an older or broken wrapper.
+pub fn service_restart(config: &ServiceConfig) -> Result<()> {
+    imp::service_restart(config)
+}
+
+/// Why the installed service definition of `label` cannot start the server (Windows: its
+/// `{label}-server.cmd` runs a program that is not a file). Always `None` on macOS and Linux.
+pub fn service_definition_problem(label: &str) -> Option<String> {
+    imp::service_definition_problem(label)
 }
 
 /// When the current server process lacks an explicit supervisor environment variable (such as an

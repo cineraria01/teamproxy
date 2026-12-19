@@ -7858,7 +7858,13 @@ mod tests {
             self.calls.lock().unwrap().push("service_stop".into());
             Ok(())
         }
-        fn service_restart(&self, _label: &str) -> Result<()> {
+        fn service_restart(
+            &self,
+            _pool: PoolKind,
+            _label: &str,
+            _config_path: &Path,
+            _launch: &ServerLaunch,
+        ) -> Result<()> {
             self.calls.lock().unwrap().push("service_restart".into());
             Ok(())
         }
