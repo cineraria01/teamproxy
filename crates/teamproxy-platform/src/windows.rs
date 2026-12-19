@@ -376,11 +376,11 @@ pub fn service_definition_problem(label: &str) -> Option<String> {
     match server_cmd_program(&cmd, &OsCmdHost) {
         Some(program) if cmd_can_start(&program, &OsCmdHost) => None,
         Some(program) => Some(format!(
-            "{} runs '{}', which cmd cannot start (not a file, or a \\\\?\\ path)",
+            "{}의 실행 파일 '{}'을(를) cmd가 시작할 수 없습니다 (파일이 없거나 절대 경로가 아니거나 \\\\?\\ 경로)",
             cmd_path.display(),
             program.display()
         )),
-        None => Some(format!("{} has no server line teamproxy can read", cmd_path.display())),
+        None => Some(format!("{}에서 서버 실행 줄을 읽을 수 없습니다", cmd_path.display())),
     }
 }
 
