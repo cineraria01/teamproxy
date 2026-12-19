@@ -17,8 +17,8 @@ use super::ego::fake::Fake;
 use super::protocol::Effort;
 use super::relay::{self, RelayThreadState};
 use super::usage::{
-    AccountUsage, BudgetWarningLevel, DisabledModeInfo, ParsedUsagePage, QuotaScope,
-    UnresolvedLimitSignal, UsagePct, UsageWindow,
+    format_usage_summary_ko, AccountUsage, BudgetWarningLevel, DisabledModeInfo, ParsedUsagePage,
+    QuotaScope, UnresolvedLimitSignal, UsagePct, UsageWindow,
 };
 use super::web::{GeminiWeb, ThreadKind, TurnRequest};
 
@@ -917,4 +917,40 @@ async fn post_send_429_with_same_run_daily_zero_records_daily_zero_and_ignores_o
         order(&path, now),
         ids(&["Profile A", "Profile B", "Profile C"])
     );
+}
+
+// ── audit atq9pwf 중간 2: the mark stays visible after a refresh marks the account Ready ────
+
+#[tokio::test]
+async fn unresolved_mark_stays_visible_after_refresh_marks_account_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = seed(dir.path());
+    assert_eq!(
+        auto_turn("multiPostSendFail429", &path).await,
+        Err("rate_limited".into())
+    );
+    let fake = Fake::new("multiOk");
+    within("refresh", web(&fake, &path).refresh_usage(Some("Profile A"), false))
+        .await
+        .unwrap();
+    let reg = read(&path);
+    let a = reg.resolve("Profile A").unwrap();
+    assert_eq!(a.status, AccountHealth::Ready, "refresh still reports a healthy reading");
+    let now = crate::config::now_ms();
+    let summary = format_usage_summary_ko(a.usage.as_ref().unwrap(), now);
+    for want in ["자동 선택에서 뒤로 밀림", "원인 미확인", "끄고 켜면 풀림"] {
+        assert!(summary.contains(want), "{want}: {summary}");
+    }
+    let views = serde_json::to_value(reg.public_views()).unwrap();
+    let note = views[0]["auto_select_note"].as_str().unwrap_or("");
+    assert!(note.contains("자동 선택에서 뒤로 밀림"), "{views}");
+    assert!(views[1].get("auto_select_note").is_none(), "{views}");
+
+    AccountsRegistry::set_enabled_at(&path, "Profile A", false).unwrap();
+    AccountsRegistry::set_enabled_at(&path, "Profile A", true).unwrap();
+    let reg = read(&path);
+    let summary = format_usage_summary_ko(reg.resolve("Profile A").unwrap().usage.as_ref().unwrap(), now);
+    assert!(!summary.contains("자동 선택에서 뒤로 밀림"), "{summary}");
+    let views = serde_json::to_value(reg.public_views()).unwrap();
+    assert!(views[0].get("auto_select_note").is_none(), "{views}");
 }
