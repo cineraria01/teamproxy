@@ -31,7 +31,7 @@ use super::stream::{
 };
 use super::usage::{
     format_quota_reached_ko, parse_usage_query_response, parse_vxubxb_response, AccountUsage,
-    QuotaScope, EXECUTE_QUERY_SUFFIX,
+    QuotaScope, UnresolvedLimitSignal, EXECUTE_QUERY_SUFFIX,
 };
 
 /// Bound on each control request (page, model list, XSRF token).
@@ -677,6 +677,41 @@ fn continuation_from_saved(saved: &RelayThreadState) -> Option<ThreadContinuatio
     cont.is_valid().then_some(cont)
 }
 
+/// Continue the saved thread on its pinned account unless that profile now signs in as a
+/// different email (then a new thread with the reason).
+fn pinned_thread_continuation(
+    saved: &RelayThreadState,
+    pinned: &GeminiWebAccount,
+) -> (Option<ThreadContinuation>, Option<String>) {
+    if emails_conflict(saved.account_email_sha256.as_deref(), &pinned.email_sha256) {
+        (
+            None,
+            Some(
+                "앞 대화를 이어 가지 못했습니다(로그인 계정이 바뀜) — 새 대화로 시작했습니다"
+                    .to_string(),
+            ),
+        )
+    } else {
+        (continuation_from_saved(saved), None)
+    }
+}
+
+/// Whether some other enabled account in `order` is healthy right now: no unresolved post-send
+/// limit and no measured pre-send block.
+fn has_healthy_alternative(
+    order: &[&GeminiWebAccount],
+    pinned: &GeminiWebAccount,
+    requested_model: Option<&str>,
+    effort: Effort,
+    now_ms: i64,
+) -> bool {
+    order.iter().any(|a| {
+        a.profile_id != pinned.profile_id
+            && !a.has_unresolved_limit_at(now_ms)
+            && check_account_pre_send_quota(a, requested_model, effort, now_ms).is_ok()
+    })
+}
+
 fn emails_conflict(saved_sha: Option<&str>, current_sha: &str) -> bool {
     let saved = saved_sha.map(str::trim).filter(|s| !s.is_empty());
     let current = (!current_sha.trim().is_empty()).then_some(current_sha.trim());
@@ -1279,6 +1314,29 @@ impl GeminiWeb {
         }
     }
 
+    /// A turn on this account just succeeded: the unresolved-limit mark it carried when the turn
+    /// started is resolved (it was tried as the last resort or chosen explicitly).
+    fn clear_unresolved_limit_after_success(
+        &self,
+        account: &mut Option<AccountRef>,
+        prev_usage: Option<&AccountUsage>,
+    ) {
+        let Some(seen_at) = prev_usage.and_then(|u| u.unresolved_limit_at_ms) else {
+            return;
+        };
+        let Some(acc) = account.as_mut() else {
+            return;
+        };
+        if let Some(path) = &self.accounts_path {
+            AccountsRegistry::clear_unresolved_limit_after_success_at(path, &acc.profile_id, seen_at);
+        }
+        if let Some(u) = acc.usage.as_mut() {
+            if u.unresolved_limit_at_ms.is_some_and(|at| at <= seen_at) {
+                u.clear_unresolved_limit();
+            }
+        }
+    }
+
     fn finalize_post_send_error(
         &self,
         error: GeminiError,
@@ -1316,6 +1374,10 @@ impl GeminiWeb {
                     usage.record_quota_hit_at(scope, Some(ts), now);
                 } else {
                     usage.clear_quota_hit();
+                    usage.mark_unresolved_limit(
+                        UnresolvedLimitSignal::from_same_run(&usage, query_ok, mode_quota_ok, mode),
+                        now,
+                    );
                 }
                 let reason = format_quota_reached_ko(scope, resolved_reset, now);
                 if let Some(acc) = account.as_mut() {
@@ -1346,7 +1408,7 @@ impl GeminiWeb {
             }
             GeminiError::RateLimited => {
                 if let Some(acc) = account.as_mut() {
-                    let (usage, query_ok, mode_quota_ok) = match raw_usage {
+                    let (mut usage, query_ok, mode_quota_ok) = match raw_usage {
                         Some(raw) => {
                             let interp = interpret_raw_usage(raw, now);
                             let mut fresh = interp.usage;
@@ -1363,13 +1425,26 @@ impl GeminiWeb {
                     };
                     // HTTP 429 is a transient rate limit: never record a synthetic pre-send
                     // `quota_limited_until_ms` block; only real exhaustion signals in `usage`
-                    // carry a reset timestamp.
-                    let reason = match usage.resolve_reset_at_ms(QuotaScope::Query, now) {
+                    // carry a reset timestamp. Without one, the account is only moved behind
+                    // the healthy ones (unresolved-limit mark).
+                    let resolved_reset = usage.resolve_reset_at_ms(QuotaScope::Query, now);
+                    let reason = match resolved_reset {
                         Some(ts) => format_quota_reached_ko(QuotaScope::Query, Some(ts), now),
                         None => "요청 한도(429)".to_string(),
                     };
+                    if resolved_reset.is_none() {
+                        usage.mark_unresolved_limit(
+                            UnresolvedLimitSignal::from_same_run(
+                                &usage,
+                                query_ok,
+                                mode_quota_ok,
+                                mode,
+                            ),
+                            now,
+                        );
+                    }
                     if let Some(path) = &self.accounts_path {
-                        if raw_usage.is_some() {
+                        if raw_usage.is_some() || resolved_reset.is_none() {
                             AccountsRegistry::record_usage_update_at(
                                 path,
                                 accounts::AccountUsageUpdate {
@@ -1393,6 +1468,7 @@ impl GeminiWeb {
                     if raw_usage.is_some()
                         || usage.has_measurements()
                         || usage.quota_limited_until_ms.is_some()
+                        || usage.unresolved_limit_at_ms.is_some()
                     {
                         acc.usage = Some(usage);
                     }
@@ -1546,6 +1622,7 @@ impl GeminiWeb {
             prev_usage.as_ref(),
             post_turn_usage.as_ref(),
         );
+        self.clear_unresolved_limit_after_success(&mut account, prev_usage.as_ref());
 
         let mut persist_note: Option<String> = None;
         if let (Some(state_dir), Some(safe_key), Some(cont)) = (
@@ -1766,7 +1843,7 @@ impl GeminiWeb {
                 .await;
         }
 
-        let enabled = registry.enabled_in_order();
+        let enabled = registry.auto_select_order_at(now_ms);
         if enabled.is_empty() {
             return Err(TurnError::plain(no_enabled_account_err()));
         }
@@ -1774,9 +1851,29 @@ impl GeminiWeb {
         let mut failures: Vec<(String, GeminiError)> = Vec::new();
         let mut fallback_reason: Option<String> = None;
         let mut skip_profile_id: Option<&str> = None;
+        // A pinned account with an unresolved post-send limit gives way to a healthy one (new
+        // thread there); if the loop still ends up on it, it keeps its own thread.
+        let mut deferred_pin: Option<&GeminiWebAccount> = None;
 
         if let Some(saved) = saved_thread.as_ref() {
             match find_pinned_account(&registry, saved) {
+                Some(pinned)
+                    if pinned.enabled
+                        && pinned.has_unresolved_limit_at(now_ms)
+                        && has_healthy_alternative(
+                            &enabled,
+                            pinned,
+                            requested_model,
+                            req.effort,
+                            now_ms,
+                        ) =>
+                {
+                    fallback_reason = Some(format!(
+                        "앞 대화를 이어 가지 못했습니다(이전 계정 {}: 앞선 전송이 시각 없는 한도 오류로 끝나 아직 풀린 측정이 없음) — 다음 계정의 새 대화로 시작했습니다",
+                        account_label(pinned)
+                    ));
+                    deferred_pin = Some(pinned);
+                }
                 Some(pinned) if pinned.enabled => {
                     let (pre_result, from_cached_quota) = match check_account_pre_send_quota(
                         pinned,
@@ -1793,20 +1890,7 @@ impl GeminiWeb {
                     };
                     match pre_result {
                         Ok(prepared) => {
-                            let (continuation, reason) = if emails_conflict(
-                                saved.account_email_sha256.as_deref(),
-                                &pinned.email_sha256,
-                            ) {
-                                (
-                                    None,
-                                    Some(
-                                        "앞 대화를 이어 가지 못했습니다(로그인 계정이 바뀜) — 새 대화로 시작했습니다"
-                                            .to_string(),
-                                    ),
-                                )
-                            } else {
-                                (continuation_from_saved(saved), None)
-                            };
+                            let (continuation, reason) = pinned_thread_continuation(saved, pinned);
                             return self
                                 .send_turn_with_continuation(
                                     prepared,
@@ -1884,15 +1968,26 @@ impl GeminiWeb {
         let Some(prepared) = ready_turn else {
             return Err(TurnError::plain(summarize_pre_send_failures(failures)));
         };
-        // Once past preparation, the fresh turn is sent exactly once with zero failover or retry.
+        let (continuation, initial_reason) = match (deferred_pin, saved_thread.as_ref()) {
+            (Some(pinned), Some(saved))
+                if prepared
+                    .account
+                    .as_ref()
+                    .is_some_and(|a| a.profile_id == pinned.profile_id) =>
+            {
+                pinned_thread_continuation(saved, pinned)
+            }
+            _ => (None, fallback_reason),
+        };
+        // Once past preparation, the turn is sent exactly once with zero failover or retry.
         self.send_turn_with_continuation(
             prepared,
             req.prompt,
             req.effort,
             TurnThreadCtx {
-                continuation: None,
+                continuation,
                 expected_thread: raw_saved_thread,
-                initial_reason: fallback_reason,
+                initial_reason,
                 safe_conversation_key: safe_conversation_key.as_deref(),
             },
         )
@@ -4878,13 +4973,30 @@ mod tests {
             assert_eq!(u_a.quota_limited_until_ms, None, "{scenario}");
             assert_eq!(u_a.quota_recorded_at_ms, None, "{scenario}");
 
-            // Next turn must NOT skip Profile A: it still runs normally on Profile A.
+            // #98: the next auto turn goes to the healthy Profile B first (A moved behind) ...
             let fake_next = Fake::new("multiOk");
             let web_next = GeminiWeb::with_transport(fake_next.transport.clone())
+                .with_accounts_path(reg_path.clone());
+            let ans = within(
+                "next turn uses Profile B",
+                web_next.ask(None, "다음 질문", Effort::Auto),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                ans.account.as_ref().unwrap().profile_id,
+                "Profile B",
+                "{scenario}: Profile A goes behind the healthy accounts"
+            );
+            // ... but A is never blocked: with no other account left it still runs on A.
+            AccountsRegistry::set_enabled_at(&reg_path, "Profile B", false).unwrap();
+            AccountsRegistry::set_enabled_at(&reg_path, "Profile C", false).unwrap();
+            let fake_last = Fake::new("multiOk");
+            let web_last = GeminiWeb::with_transport(fake_last.transport.clone())
                 .with_accounts_path(reg_path);
             let ans = within(
                 "next turn uses Profile A",
-                web_next.ask(None, "다음 질문", Effort::Auto),
+                web_last.ask(None, "다음 질문", Effort::Auto),
             )
             .await
             .unwrap();
