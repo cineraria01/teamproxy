@@ -25,7 +25,7 @@ use teamproxy_core::config::{
     atomic_config_update, get_config_path, get_quota_cache_path, get_server_state_path,
     load_config, load_or_create_config, now_ms, plan_oauth_import, pool_config_path,
     read_server_state, redact_log_line, AccountConfig, OAuthImportInput, PoolKind,
-    RemoteClientConfig, RemoteConfig, TeamProxyConfig,
+    RemoteClientConfig, RemoteConfig, ServerStateFile, TeamProxyConfig,
 };
 use teamproxy_core::gemini_mcp::accounts::{
     self as gemini_accounts, AccountPublicView, AccountsRegistry,
@@ -53,6 +53,7 @@ use teamproxy_core::providers::gateway::{
     join_gateway_upstream_url, resolve_account_base_url, GatewayPreset,
 };
 use teamproxy_core::providers::grok::{login_grok_device, read_grok_auth_file};
+use teamproxy_core::server_identity::{new_identity_nonce, verify_identity_proof, IDENTITY_PATH};
 use teamproxy_core::auto_update::applied_marker_path;
 use teamproxy_core::tls::build_http_client;
 use teamproxy_core::updater::{
@@ -1086,12 +1087,23 @@ fn shared_remote_client() -> Option<&'static reqwest::Client> {
 }
 
 fn pool_effective_port(config_path: &Path, cfg: &TeamProxyConfig) -> u16 {
-    if let Some(st) = read_server_state(config_path) {
-        if st.pid > 0 && is_process_alive(st.pid) && st.port > 0 {
-            return st.port;
-        }
+    legacy_effective_port(
+        read_server_state(config_path).as_ref(),
+        cfg,
+        &is_process_alive,
+    )
+}
+
+/// The 2.0.40 port rule: a `.server.json` whose PID is alive names the port, else the config's.
+fn legacy_effective_port(
+    state: Option<&ServerStateFile>,
+    cfg: &TeamProxyConfig,
+    is_alive: &(dyn Fn(u32) -> bool + Sync),
+) -> u16 {
+    match state {
+        Some(st) if st.pid > 0 && st.port > 0 && is_alive(st.pid) => st.port,
+        _ => cfg.effective_port(),
     }
-    cfg.effective_port()
 }
 
 #[derive(Debug, Clone)]
@@ -1101,8 +1113,131 @@ struct PoolControlEndpoint {
     is_remote: bool,
 }
 
-fn resolve_pool_endpoint(config_path: &Path, cfg: &TeamProxyConfig) -> PoolControlEndpoint {
-    pool_endpoint_for_port(cfg, pool_effective_port(config_path, cfg))
+/// What a local port proved before `proxy.apiKey` is attached to a request to it (#126/#127).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdentityCheck {
+    /// No proof asked: there is no `proxy.apiKey` to protect.
+    NotNeeded,
+    /// The server proved it holds this config's `proxy.apiKey`.
+    Proven,
+    /// It answered the challenge, but not with this config's key (an older key, or a forgery).
+    KeyMismatch,
+    /// No valid answer (closed port, 404, malformed): the key is not sent.
+    Unproven,
+}
+
+/// One resolution of a pool's local control target: done once per sync tick or action, never
+/// cached across them.
+#[derive(Debug, Clone)]
+struct LocalControl {
+    port: u16,
+    endpoint: PoolControlEndpoint,
+}
+
+/// Challenge the server on `127.0.0.1:port` (`GET /teamproxy/identity`, no key) and check that
+/// its answer proves `api_key` for this nonce and port. One loopback request, no process spawn.
+async fn prove_server_identity(
+    client: Option<&reqwest::Client>,
+    port: u16,
+    api_key: &str,
+) -> IdentityCheck {
+    let Some(client) = client else {
+        return IdentityCheck::Unproven;
+    };
+    let nonce = new_identity_nonce();
+    let url = format!("http://127.0.0.1:{port}{IDENTITY_PATH}?nonce={nonce}");
+    let body = match client.get(url).send().await {
+        Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.ok(),
+        _ => None,
+    };
+    let answer = body
+        .as_ref()
+        .and_then(|b| Some((b.get("lifecycleId")?.as_str()?, b.get("proof")?.as_str()?)));
+    match answer {
+        Some((lifecycle_id, proof))
+            if verify_identity_proof(api_key, &nonce, lifecycle_id, port, proof) =>
+        {
+            IdentityCheck::Proven
+        }
+        Some(_) => IdentityCheck::KeyMismatch,
+        None => IdentityCheck::Unproven,
+    }
+}
+
+/// The local control target of a pool and whether it may carry `proxy.apiKey`.
+///
+/// - remote-client pool, or no `proxy.apiKey`: unchanged 2.0.40 resolution (nothing to protect);
+/// - `.server.json` advertising `identityProof`: its port, key only after a valid proof — a 404,
+///   a wrong answer or a closed port never falls back to the PID rule;
+/// - `.server.json` without it (2.0.40 server) whose PID is alive: 2.0.40 rule, no extra cost;
+/// - no live `.server.json`: the config port, key only after a valid proof (#127).
+///
+/// `is_alive` is consulted only on the 2.0.40 paths; the proof path spawns no process.
+async fn resolve_local_control_with(
+    client: Option<&reqwest::Client>,
+    config_path: &Path,
+    cfg: &TeamProxyConfig,
+    is_alive: &(dyn Fn(u32) -> bool + Sync),
+) -> LocalControl {
+    let state = read_server_state(config_path);
+    let api_key = cfg.proxy.api_key.as_deref().filter(|k| !k.is_empty());
+    let Some(api_key) = api_key.filter(|_| !pool_endpoint_for_port(cfg, 0).is_remote) else {
+        let port = legacy_effective_port(state.as_ref(), cfg, is_alive);
+        return LocalControl {
+            port,
+            endpoint: pool_endpoint_for_port(cfg, port),
+        };
+    };
+    let (port, needs_proof) = match &state {
+        Some(st) if st.identity_proof.is_some() && st.port > 0 => (st.port, true),
+        Some(st) if st.pid > 0 && st.port > 0 && is_alive(st.pid) => (st.port, false),
+        _ => (cfg.effective_port(), true),
+    };
+    let mut endpoint = pool_endpoint_for_port(cfg, port);
+    if needs_proof && prove_server_identity(client, port, api_key).await != IdentityCheck::Proven {
+        endpoint.api_key = None;
+    }
+    LocalControl { port, endpoint }
+}
+
+async fn resolve_local_control(
+    client: Option<&reqwest::Client>,
+    config_path: &Path,
+    cfg: &TeamProxyConfig,
+) -> LocalControl {
+    resolve_local_control_with(client, config_path, cfg, &is_process_alive).await
+}
+
+/// Control endpoint for a one-off action (account/BYOK controls).
+async fn resolve_pool_endpoint(config_path: &Path, cfg: &TeamProxyConfig) -> PoolControlEndpoint {
+    let client = local_http_client(2000);
+    resolve_local_control(client.as_ref(), config_path, cfg)
+        .await
+        .endpoint
+}
+
+/// `server_start` outcome when the local port is open without a verified `.server.json`.
+fn port_taken_outcome(
+    pool: PoolKind,
+    port: u16,
+    identity: IdentityCheck,
+    answers: bool,
+) -> Result<String, String> {
+    let label = pool_display_label(pool);
+    if identity == IdentityCheck::KeyMismatch {
+        return Err(format!(
+            "포트 {port}의 서버가 이 설정의 프록시 키(proxy.apiKey)를 가진 {label} 서버가 아닙니다 — 키를 바꿨다면 그 서버를 재시작하세요."
+        ));
+    }
+    if answers {
+        Ok(format!(
+            "{label} 서버가 이미 포트 {port}에서 실행 중입니다."
+        ))
+    } else {
+        Err(format!(
+            "포트 {port}를 다른 프로세스가 쓰고 있어 {label} 서버를 시작할 수 없습니다."
+        ))
+    }
 }
 
 /// Control endpoint for an already-resolved local `port` (callers that also need the port use
@@ -2472,9 +2607,9 @@ async fn probe_single_pool(
         .ok()
         .flatten()
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-    let port = pool_effective_port(&cfg_path, &cfg);
-    let endpoint = pool_endpoint_for_port(&cfg, port);
     let local_c = shared_local_client();
+    // Once per tick and pool: the identity proof (if needed) gates the key for every request below.
+    let LocalControl { port, endpoint } = resolve_local_control(local_c, &cfg_path, &cfg).await;
     let remote_c = shared_remote_client();
     let http = if endpoint.is_remote { remote_c } else { local_c };
 
@@ -2871,24 +3006,24 @@ pub async fn server_start(pool: PoolKind) -> Result<String, String> {
     }
     if local.port_open {
         // Port taken without our state file: a pool server answers its status, anything else
-        // is a foreign process the new server could not bind next to.
+        // is a foreign process the new server could not bind next to. The key goes along only
+        // after the port proved it holds it (#127).
+        let client = local_http_client(600);
+        let api_key = cfg.proxy.api_key.clone().filter(|k| !k.is_empty());
+        let identity = match api_key.as_deref() {
+            Some(key) => prove_server_identity(client.as_ref(), port, key).await,
+            None => IdentityCheck::NotNeeded,
+        };
         let local_ep = PoolControlEndpoint {
             base_url: format!("http://127.0.0.1:{port}"),
-            api_key: cfg.proxy.api_key.clone(),
+            api_key: api_key.filter(|_| identity == IdentityCheck::Proven),
             is_remote: false,
         };
-        let answers = match local_http_client(600) {
+        let answers = match client {
             Some(client) => probe_pool_live(&client, &local_ep, false).await.is_some(),
             None => false,
         };
-        return if answers {
-            Ok(format!("{} 서버가 이미 포트 {port}에서 실행 중입니다.", pool_display_label(pool)))
-        } else {
-            Err(format!(
-                "포트 {port}를 다른 프로세스가 쓰고 있어 {} 서버를 시작할 수 없습니다.",
-                pool_display_label(pool)
-            ))
-        };
+        return port_taken_outcome(pool, port, identity, answers);
     }
 
     // Nothing runs: start it through the one shared rule — the owning OS service (installed and
@@ -3201,7 +3336,7 @@ pub async fn account_use(pool: PoolKind, n: usize, name: String) -> Result<Strin
     let cfg = load_config(&cfg_path)
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-    let ep = resolve_pool_endpoint(&cfg_path, &cfg);
+    let ep = resolve_pool_endpoint(&cfg_path, &cfg).await;
     let timeout = if ep.is_remote { 5000 } else { 2000 };
     let client = local_http_client(timeout).ok_or_else(|| "HTTP 클라이언트 생성 실패".to_string())?;
     let resp = apply_control_auth(
@@ -3291,7 +3426,7 @@ pub async fn account_use_auto(pool: PoolKind) -> Result<String, String> {
     let cfg = load_config(&cfg_path)
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-    let ep = resolve_pool_endpoint(&cfg_path, &cfg);
+    let ep = resolve_pool_endpoint(&cfg_path, &cfg).await;
     let timeout = if ep.is_remote { 5000 } else { 2000 };
     let client = local_http_client(timeout).ok_or_else(|| "HTTP 클라이언트 생성 실패".to_string())?;
     let resp = apply_control_auth(
@@ -3317,7 +3452,7 @@ pub async fn account_set_enabled(
     let cfg = load_config(&cfg_path)
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-    let ep = resolve_pool_endpoint(&cfg_path, &cfg);
+    let ep = resolve_pool_endpoint(&cfg_path, &cfg).await;
     let action = if enable { "enable" } else { "disable" };
     let verb = if enable { "켰습니다" } else { "껐습니다" };
     if post_account_action(
@@ -3355,7 +3490,7 @@ pub async fn account_set_priority(
     let cfg = load_config(&cfg_path)
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-    let ep = resolve_pool_endpoint(&cfg_path, &cfg);
+    let ep = resolve_pool_endpoint(&cfg_path, &cfg).await;
     let prio_val = match priority {
         Some(v) => json!(v),
         None => json!("auto"),
@@ -3443,7 +3578,7 @@ pub async fn account_remove(pool: PoolKind, n: usize, name: String) -> Result<St
     let cfg = load_config(&cfg_path)
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-    let ep = resolve_pool_endpoint(&cfg_path, &cfg);
+    let ep = resolve_pool_endpoint(&cfg_path, &cfg).await;
     if post_account_action(
         &ep,
         &format!("/teamproxy/accounts/{n}/remove"),
@@ -3472,7 +3607,7 @@ pub async fn reload_pool(pool: PoolKind) -> Result<String, String> {
     let cfg = load_config(&cfg_path)
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-    let ep = resolve_pool_endpoint(&cfg_path, &cfg);
+    let ep = resolve_pool_endpoint(&cfg_path, &cfg).await;
     let client = local_http_client(8000).ok_or_else(|| "HTTP 클라이언트 생성 실패".to_string())?;
     let resp = apply_control_auth(
         client.post(format!("{}/teamproxy/reload", ep.base_url)),
@@ -3566,8 +3701,8 @@ fn with_remote_byok_key_notice(msg: &str, is_remote: bool, data: &Value) -> Stri
 pub async fn byok_enable_auto(pool: PoolKind) -> Result<ByokActionOutcome, String> {
     let cfg_path = get_config_path(Some(pool));
     let cfg = load_or_create_config(&cfg_path, pool).map_err(|e| e.to_string())?;
-    let port = pool_effective_port(&cfg_path, &cfg);
-    let endpoint = pool_endpoint_for_port(&cfg, port);
+    let LocalControl { port, endpoint } =
+        resolve_local_control(local_http_client(2000).as_ref(), &cfg_path, &cfg).await;
 
     if let Some(client) = local_http_client(if endpoint.is_remote { 6000 } else { 2500 }) {
         if let Ok(resp) = apply_control_auth(
@@ -3648,7 +3783,7 @@ pub async fn byok_enable_auto(pool: PoolKind) -> Result<ByokActionOutcome, Strin
 pub async fn byok_disable_keep_key(pool: PoolKind) -> Result<String, String> {
     let cfg_path = get_config_path(Some(pool));
     let cfg = load_or_create_config(&cfg_path, pool).map_err(|e| e.to_string())?;
-    let endpoint = resolve_pool_endpoint(&cfg_path, &cfg);
+    let endpoint = resolve_pool_endpoint(&cfg_path, &cfg).await;
 
     if let Some(client) = local_http_client(if endpoint.is_remote { 6000 } else { 2500 }) {
         if let Ok(resp) = apply_control_auth(
@@ -3685,7 +3820,7 @@ pub async fn byok_disable_keep_key(pool: PoolKind) -> Result<String, String> {
 pub async fn byok_rotate(pool: PoolKind) -> Result<String, String> {
     let cfg_path = get_config_path(Some(pool));
     let cfg = load_or_create_config(&cfg_path, pool).map_err(|e| e.to_string())?;
-    let endpoint = resolve_pool_endpoint(&cfg_path, &cfg);
+    let endpoint = resolve_pool_endpoint(&cfg_path, &cfg).await;
 
     if let Some(client) = local_http_client(if endpoint.is_remote { 6000 } else { 2500 }) {
         if let Ok(resp) = apply_control_auth(
@@ -3739,7 +3874,7 @@ fn apply_byok_rotate(cfg: &mut TeamProxyConfig) -> String {
 pub async fn byok_set_allow_local(pool: PoolKind, allow: bool) -> Result<String, String> {
     let cfg_path = get_config_path(Some(pool));
     let existing_cfg = load_or_create_config(&cfg_path, pool).map_err(|e| e.to_string())?;
-    let endpoint = resolve_pool_endpoint(&cfg_path, &existing_cfg);
+    let endpoint = resolve_pool_endpoint(&cfg_path, &existing_cfg).await;
     if endpoint.is_remote {
         if let Some(client) = local_http_client(6000) {
             // The server only exposes this option through `/byok/enable`, which also switches
@@ -6226,7 +6361,7 @@ mod tests {
             token: "remote-tok-999".to_string(),
             extra: Default::default(),
         });
-        let ep = resolve_pool_endpoint(Path::new("/tmp/nonexistent-tp.json"), &cfg);
+        let ep = resolve_pool_endpoint(Path::new("/tmp/nonexistent-tp.json"), &cfg).await;
         assert!(ep.is_remote);
         assert_eq!(ep.base_url, format!("http://127.0.0.1:{port}"));
         assert_eq!(ep.api_key.as_deref(), Some("remote-tok-999"));
@@ -6237,6 +6372,410 @@ mod tests {
         assert_eq!(tp_json["accounts"].as_array().unwrap().len(), 1);
         assert_eq!(tp_json["accounts"][0]["name"], "lt-1 [cine]");
         srv.await.unwrap();
+    }
+
+    // ── Server identity before the proxy key (#126/#127) ────────────────────────────────────
+
+    const LOCAL_KEY: &str = "local-proxy-key-must-not-leak";
+    const LIVE_STATUS: &str = r#"{"pool":"claude","accounts":[]}"#;
+
+    type PortReply = dyn Fn(u16, &str) -> (&'static str, String) + Send + Sync;
+
+    /// Whatever holds a pool's port in a test: a loopback HTTP/1.1 listener that records every
+    /// request (lowercased, headers included) before answering it with `reply(port, path)`.
+    struct RecordingPort {
+        port: u16,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl RecordingPort {
+        async fn start(
+            reply: impl Fn(u16, &str) -> (&'static str, String) + Send + Sync + 'static,
+        ) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let reply: std::sync::Arc<PortReply> = std::sync::Arc::new(reply);
+            let task_seen = seen.clone();
+            let task = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let seen = task_seen.clone();
+                    let reply = reply.clone();
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match sock.read(&mut chunk).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&buf).to_lowercase();
+                        let path = text.split_whitespace().nth(1).unwrap_or("/").to_string();
+                        seen.lock().unwrap().push(text);
+                        let (status, body) = reply(port, &path);
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            Self { port, seen, task }
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+
+        fn identity_requests(&self) -> usize {
+            self.requests()
+                .iter()
+                .filter(|r| r.starts_with("get /teamproxy/identity?nonce="))
+                .count()
+        }
+
+        fn assert_never_saw_key(&self) {
+            let reqs = self.requests();
+            assert!(!reqs.is_empty(), "the port was never asked anything");
+            for r in reqs {
+                assert!(
+                    !r.contains(&LOCAL_KEY.to_lowercase()),
+                    "proxy key leaked: {r}"
+                );
+                assert!(
+                    !r.contains("x-api-key") && !r.contains("authorization:"),
+                    "credential sent: {r}"
+                );
+            }
+        }
+    }
+
+    impl Drop for RecordingPort {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    fn nonce_of(path: &str) -> &str {
+        path.split("nonce=").nth(1).unwrap_or("")
+    }
+
+    /// A 2.0.40-style answer to everything except the identity path: live status.
+    fn status_or(identity: (&'static str, String), path: &str) -> (&'static str, String) {
+        if path.starts_with("/teamproxy/identity") {
+            identity
+        } else {
+            ("200 OK", LIVE_STATUS.to_string())
+        }
+    }
+
+    fn identity_test_config(port: u16, key: Option<&str>) -> TeamProxyConfig {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.proxy.port = port;
+        cfg.proxy.api_key = key.map(str::to_string);
+        cfg
+    }
+
+    fn write_test_state(cfg_path: &Path, pid: u32, port: u16, identity_proof: Option<u8>) {
+        teamproxy_core::config::write_server_state(
+            cfg_path,
+            &ServerStateFile {
+                pid,
+                port,
+                provider: "anthropic".to_string(),
+                started_at: "2026-12-19T00:00:00Z".to_string(),
+                start_token: None,
+                lifecycle_id: Some("state-life".to_string()),
+                config_path: Some(cfg_path.to_string_lossy().to_string()),
+                supervision: None,
+                identity_proof,
+            },
+        )
+        .unwrap();
+    }
+
+    /// Counts the PID-liveness probes a resolution makes (macOS spawns `/bin/ps` for each).
+    struct AliveProbe {
+        calls: std::sync::atomic::AtomicUsize,
+        alive: bool,
+    }
+
+    impl AliveProbe {
+        fn new(alive: bool) -> Self {
+            Self {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                alive,
+            }
+        }
+        fn check(&self, _pid: u32) -> bool {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.alive
+        }
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// One 2-second sync tick of a local pool: resolve the endpoint, then probe it.
+    async fn sync_tick(
+        cfg_path: &Path,
+        cfg: &TeamProxyConfig,
+        probe: &AliveProbe,
+    ) -> (LocalControl, bool) {
+        let client = local_http_client(1500).unwrap();
+        let ctl =
+            resolve_local_control_with(Some(&client), cfg_path, cfg, &|pid| probe.check(pid)).await;
+        let live = probe_pool_live(&client, &ctl.endpoint, true)
+            .await
+            .is_some();
+        (ctl, live)
+    }
+
+    /// A port whose holder answers the challenge with 404 and everything else with live status.
+    async fn identity_404_port() -> RecordingPort {
+        RecordingPort::start(|_, path| status_or(("404 Not Found", "{}".to_string()), path)).await
+    }
+
+    fn identity_temp_cfg(tag: &str) -> (TempDirGuard, PathBuf) {
+        let dir = unique_temp_dir(tag);
+        let cfg_path = dir.join("teamclaude.json");
+        (TempDirGuard(dir), cfg_path)
+    }
+
+    /// What `port` proves for [`LOCAL_KEY`] on a fresh challenge.
+    async fn prove_local_key(port: u16) -> IdentityCheck {
+        prove_server_identity(local_http_client(1500).as_ref(), port, LOCAL_KEY).await
+    }
+
+    #[tokio::test]
+    async fn squatter_on_port_never_receives_api_key_when_state_advertises_proof() {
+        let (_dir, cfg_path) = identity_temp_cfg("id-squatter");
+        // The squatter answers the challenge with a forged proof and everything else with 200.
+        let squatter = RecordingPort::start(|_, path| {
+            let forged = json!({ "lifecycleId": "forged", "proof": "00".repeat(32) }).to_string();
+            status_or(("200 OK", forged), path)
+        })
+        .await;
+        // `.server.json` of a crashed proof-advertising server; its PID is reused (alive).
+        write_test_state(&cfg_path, std::process::id(), squatter.port, Some(1));
+        let cfg = identity_test_config(teamproxy_testkit::closed_port(), Some(LOCAL_KEY));
+
+        let alive = AliveProbe::new(true);
+        let (ctl, _) = sync_tick(&cfg_path, &cfg, &alive).await;
+        assert_eq!(ctl.port, squatter.port);
+        assert_eq!(ctl.endpoint.api_key, None);
+        assert_eq!(squatter.identity_requests(), 1);
+        squatter.assert_never_saw_key();
+        assert_eq!(
+            prove_local_key(squatter.port).await,
+            IdentityCheck::KeyMismatch
+        );
+    }
+
+    #[tokio::test]
+    async fn squatter_returning_404_does_not_downgrade_when_proof_advertised() {
+        let (_dir, cfg_path) = identity_temp_cfg("id-404");
+        let squatter = identity_404_port().await;
+        write_test_state(&cfg_path, std::process::id(), squatter.port, Some(1));
+        let cfg = identity_test_config(teamproxy_testkit::closed_port(), Some(LOCAL_KEY));
+
+        let (ctl, _) = sync_tick(&cfg_path, &cfg, &AliveProbe::new(true)).await;
+        assert_eq!(
+            ctl.endpoint.api_key, None,
+            "a 404 never falls back to the PID rule"
+        );
+        assert_eq!(squatter.identity_requests(), 1);
+        squatter.assert_never_saw_key();
+        assert_eq!(
+            prove_local_key(squatter.port).await,
+            IdentityCheck::Unproven
+        );
+    }
+
+    #[tokio::test]
+    async fn no_state_file_and_unproven_port_sends_no_api_key() {
+        let (_dir, cfg_path) = identity_temp_cfg("id-nostate");
+        let squatter = identity_404_port().await;
+        let cfg = identity_test_config(squatter.port, Some(LOCAL_KEY));
+
+        let (ctl, _) = sync_tick(&cfg_path, &cfg, &AliveProbe::new(true)).await;
+        assert_eq!(ctl.port, squatter.port);
+        assert_eq!(ctl.endpoint.api_key, None);
+        assert_eq!(squatter.identity_requests(), 1);
+        squatter.assert_never_saw_key();
+    }
+
+    /// A 2.0.40 `.server.json` whose PID is gone names no live server: the config port gets the
+    /// key only after a proof, exactly like a missing state file.
+    #[tokio::test]
+    async fn legacy_state_with_dead_pid_needs_proof_like_no_state() {
+        let (_dir, cfg_path) = identity_temp_cfg("id-legacy-dead");
+        let squatter = identity_404_port().await;
+        write_test_state(&cfg_path, 4_000_000, teamproxy_testkit::closed_port(), None);
+        let cfg = identity_test_config(squatter.port, Some(LOCAL_KEY));
+
+        let (ctl, _) = sync_tick(&cfg_path, &cfg, &AliveProbe::new(false)).await;
+        assert_eq!(ctl.port, squatter.port);
+        assert_eq!(ctl.endpoint.api_key, None);
+        squatter.assert_never_saw_key();
+    }
+
+    #[tokio::test]
+    async fn legacy_state_without_proof_flag_keeps_2_0_40_behavior() {
+        let (_dir, cfg_path) = identity_temp_cfg("id-legacy");
+        // A 2.0.40 server: `/teamproxy/*` (identity included) needs the key.
+        let old_server = RecordingPort::start(|_, path| {
+            if path.starts_with("/teamproxy/identity") {
+                ("401 Unauthorized", "{}".to_string())
+            } else {
+                ("200 OK", LIVE_STATUS.to_string())
+            }
+        })
+        .await;
+        write_test_state(&cfg_path, std::process::id(), old_server.port, None);
+        let cfg = identity_test_config(teamproxy_testkit::closed_port(), Some(LOCAL_KEY));
+
+        let alive = AliveProbe::new(true);
+        let (ctl, live) = sync_tick(&cfg_path, &cfg, &alive).await;
+        assert_eq!(ctl.port, old_server.port);
+        assert_eq!(ctl.endpoint.api_key.as_deref(), Some(LOCAL_KEY));
+        assert!(live);
+        // Same cost as 2.0.40: one PID probe, no extra challenge request.
+        assert_eq!(alive.calls(), 1);
+        assert_eq!(old_server.identity_requests(), 0);
+        assert!(old_server
+            .requests()
+            .iter()
+            .all(|r| r.contains(&format!("x-api-key: {}", LOCAL_KEY.to_lowercase()))));
+    }
+
+    #[tokio::test]
+    async fn two_sync_ticks_spawn_no_process_identity_check() {
+        let (_dir, cfg_path) = identity_temp_cfg("id-two-ticks");
+        // An honest new server: proves the key and answers status only with it.
+        let server = RecordingPort::start(|port, path| {
+            if path.starts_with("/teamproxy/identity") {
+                let proof = teamproxy_core::server_identity::identity_proof(
+                    LOCAL_KEY,
+                    nonce_of(path),
+                    "life-2",
+                    port,
+                );
+                (
+                    "200 OK",
+                    json!({ "lifecycleId": "life-2", "proof": proof }).to_string(),
+                )
+            } else {
+                ("200 OK", LIVE_STATUS.to_string())
+            }
+        })
+        .await;
+        write_test_state(&cfg_path, std::process::id(), server.port, Some(1));
+        let cfg = identity_test_config(teamproxy_testkit::closed_port(), Some(LOCAL_KEY));
+
+        let alive = AliveProbe::new(true);
+        for tick in 1..=2 {
+            let (ctl, live) = sync_tick(&cfg_path, &cfg, &alive).await;
+            assert_eq!(
+                ctl.endpoint.api_key.as_deref(),
+                Some(LOCAL_KEY),
+                "tick {tick}"
+            );
+            assert!(live, "tick {tick}");
+            // One fresh challenge per tick, never cached across ticks.
+            assert_eq!(server.identity_requests(), tick);
+        }
+        assert_eq!(alive.calls(), 0, "no PID/process probe on the proof path");
+        // The challenge itself never carries the key.
+        for r in server
+            .requests()
+            .iter()
+            .filter(|r| r.starts_with("get /teamproxy/identity"))
+        {
+            assert!(!r.contains("x-api-key"), "{r}");
+        }
+    }
+
+    /// A real current server (`.server.json` with `identityProof: 1`) proves itself and then gets
+    /// the key; a server still holding an older key fails the proof and is named as such.
+    #[tokio::test]
+    async fn new_app_with_new_server_proves_identity_then_sends_key_and_old_key_is_named() {
+        for (server_key, expect) in [
+            (LOCAL_KEY, IdentityCheck::Proven),
+            ("an-older-proxy-key-0000", IdentityCheck::KeyMismatch),
+        ] {
+            let (dir, cfg_path) = identity_temp_cfg("id-real");
+            let mut server_cfg = identity_test_config(0, Some(server_key));
+            server_cfg.proxy.host = Some("127.0.0.1".to_string());
+            server_cfg.proxy.allow_no_accounts = Some(true);
+            server_cfg.active_warmup = Some(false);
+            let byok_path = dir.0.join("teamproxy-byok.json");
+            server_cfg.shared_byok_config = Some(byok_path.to_string_lossy().to_string());
+            let proxy =
+                teamproxy_server::start_proxy_server(server_cfg, Some(cfg_path.clone()), true)
+                    .await
+                    .unwrap();
+            let app_cfg = identity_test_config(teamproxy_testkit::closed_port(), Some(LOCAL_KEY));
+
+            let alive = AliveProbe::new(true);
+            let (ctl, live) = sync_tick(&cfg_path, &app_cfg, &alive).await;
+            assert_eq!(ctl.port, proxy.port);
+            assert_eq!(alive.calls(), 0);
+            let identity = prove_local_key(proxy.port).await;
+            assert_eq!(identity, expect);
+            if expect == IdentityCheck::Proven {
+                assert_eq!(ctl.endpoint.api_key.as_deref(), Some(LOCAL_KEY));
+                assert!(live);
+            } else {
+                assert_eq!(ctl.endpoint.api_key, None);
+                assert!(!live, "without the key the server's status stays closed");
+                let msg = port_taken_outcome(PoolKind::Anthropic, proxy.port, identity, live)
+                    .unwrap_err();
+                assert!(msg.contains("이 설정의 프록시 키"), "{msg}");
+            }
+            proxy.shutdown(std::time::Duration::from_secs(2)).await;
+        }
+    }
+
+    #[test]
+    fn port_taken_outcome_keeps_running_and_foreign_messages() {
+        let ok =
+            port_taken_outcome(PoolKind::Anthropic, 3456, IdentityCheck::Proven, true).unwrap();
+        assert!(ok.contains("이미 포트 3456에서 실행 중"), "{ok}");
+        let foreign = port_taken_outcome(PoolKind::Anthropic, 3456, IdentityCheck::Unproven, false)
+            .unwrap_err();
+        assert!(foreign.contains("다른 프로세스"), "{foreign}");
+    }
+
+    #[tokio::test]
+    async fn remote_client_pool_skips_identity_check_and_uses_client_token() {
+        let (_dir, cfg_path) = identity_temp_cfg("id-remote");
+        let remote = identity_404_port().await;
+        let mut cfg = identity_test_config(teamproxy_testkit::closed_port(), Some(LOCAL_KEY));
+        cfg.client = Some(RemoteClientConfig {
+            url: format!("http://127.0.0.1:{}", remote.port),
+            token: "remote-tok-identity".to_string(),
+            extra: Default::default(),
+        });
+        let (ctl, live) = sync_tick(&cfg_path, &cfg, &AliveProbe::new(false)).await;
+        assert!(ctl.endpoint.is_remote && live);
+        assert_eq!(ctl.endpoint.api_key.as_deref(), Some("remote-tok-identity"));
+        assert_eq!(remote.identity_requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn empty_proxy_key_skips_identity_check_and_sends_no_key() {
+        let (_dir, cfg_path) = identity_temp_cfg("id-nokey");
+        let server = identity_404_port().await;
+        let cfg = identity_test_config(server.port, None);
+        let (ctl, live) = sync_tick(&cfg_path, &cfg, &AliveProbe::new(false)).await;
+        assert_eq!(ctl.endpoint.api_key, None);
+        assert!(live);
+        assert_eq!(server.identity_requests(), 0);
+        server.assert_never_saw_key();
     }
 
     fn temp_config_path_with_quota(tag: &str, quota_json: &Value) -> (PathBuf, PathBuf) {

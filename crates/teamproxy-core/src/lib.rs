@@ -14,6 +14,7 @@ pub mod gemini_mcp;
 pub mod lifecycle;
 pub mod metrics;
 pub mod providers;
+pub mod server_identity;
 pub mod sse;
 pub mod subscription;
 pub mod tls;

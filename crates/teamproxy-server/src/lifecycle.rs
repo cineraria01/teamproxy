@@ -1320,6 +1320,7 @@ mod tests {
                 lifecycle_id: None,
                 config_path: Some(cfg.to_string_lossy().to_string()),
                 supervision,
+                identity_proof: None,
             },
         )
         .unwrap();

@@ -832,6 +832,7 @@ mod tests {
             lifecycle_id: None,
             config_path: None,
             supervision: None,
+            identity_proof: None,
         }
     }
 

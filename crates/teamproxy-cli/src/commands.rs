@@ -1070,6 +1070,9 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
                 lifecycle_id: Some(relay_lifecycle_id(pid, remote_client)),
                 config_path: Some(config_path.to_string_lossy().to_string()),
                 supervision: Some(current_process_supervision(pool).to_server_supervision()),
+                // A relay holds no `proxy.apiKey` of its own and never answers the identity
+                // challenge; GUI/CLI talk to a relay with the remote `client.token`.
+                identity_proof: None,
             },
         );
         println!(
@@ -7315,6 +7318,7 @@ mod tests {
             lifecycle_id: lid,
             config_path: None,
             supervision: None,
+            identity_proof: None,
         };
         let c1 = mk_client("https://h:1", "tok1");
         let c2 = mk_client("https://h:2", "tok1");
@@ -7874,6 +7878,7 @@ mod tests {
                     lifecycle_id: None,
                     config_path: Some(config_path.to_string_lossy().to_string()),
                     supervision: Some(teamproxy_core::config::ServerSupervision::DaemonChild),
+                    identity_proof: None,
                 },
             )
             .unwrap();
