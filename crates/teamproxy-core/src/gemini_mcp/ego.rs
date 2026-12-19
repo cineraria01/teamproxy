@@ -1687,6 +1687,13 @@ pub(crate) mod fake {
             if pid == "Profile A" {
                 match scenario {
                     "multiPostSendFail429" => return Some(ok(429, String::new(), page_path)),
+                    "multiPostSend429DailyZero" => {
+                        return Some(ok_turn(
+                            429,
+                            String::new(),
+                            has_after_usage.then(usage_daily_zero_json),
+                        ));
+                    }
                     "multiPostSend429WithNormalUsage" => {
                         return Some(ok_turn(
                             429,
