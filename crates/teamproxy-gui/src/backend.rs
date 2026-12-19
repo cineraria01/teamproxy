@@ -1184,8 +1184,10 @@ enum IdentityCheck {
     Proven,
     /// It answered the challenge, but not with this config's key (an older key, or a forgery).
     KeyMismatch,
-    /// No valid answer (closed port, 404, malformed): the key is not sent.
+    /// No valid answer (404, malformed, another run): the key is not sent.
     Unproven,
+    /// Nothing answered on the port (closed, or no answer in time): the key is not sent.
+    Unreachable,
 }
 
 /// One resolution of a pool's local control target: done once per sync tick or action, never
@@ -1212,7 +1214,8 @@ async fn prove_server_identity(
     let url = format!("http://127.0.0.1:{port}{IDENTITY_PATH}?nonce={nonce}");
     let body = match client.get(url).send().await {
         Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.ok(),
-        _ => None,
+        Ok(_) => None,
+        Err(_) => return IdentityCheck::Unreachable,
     };
     // A teamproxy answer: a non-empty lifecycle id and a 32-byte hex proof. Anything else is not
     // a teamproxy server, so a failed check is only "another key" for that shape.
@@ -1240,8 +1243,9 @@ async fn prove_server_identity(
 /// The local control target of a pool and whether it may carry `proxy.apiKey`.
 ///
 /// - remote-client pool, or no `proxy.apiKey`: unchanged 2.0.40 resolution (nothing to protect);
-/// - `.server.json` advertising `identityProof`: its port, key only after a valid proof — a 404,
-///   a wrong answer or a closed port never falls back to the PID rule;
+/// - `.server.json` advertising `identityProof`: never the PID rule. Its port, key only after a
+///   valid proof from the run it names — a 404 or a wrong answer keeps the key back; only when
+///   nothing listens there any more (the run is gone) or it names no port does it count as absent;
 /// - `.server.json` without it (2.0.40 server) whose PID is alive: 2.0.40 rule, no extra cost;
 /// - no live `.server.json`: the config port, key only after a valid proof (#127).
 ///
@@ -1261,19 +1265,31 @@ async fn resolve_local_control_with(
             endpoint: pool_endpoint_for_port(cfg, port),
         };
     };
-    // (port, needs proof, the run the proof must come from)
-    let (port, needs_proof, expected_lifecycle) = match &state {
-        Some(st) if st.identity_proof.is_some() && st.port > 0 => {
-            (st.port, true, st.lifecycle_id.as_deref())
+    let cfg_port = cfg.effective_port();
+    match &state {
+        Some(st) if st.identity_proof.is_some() => {
+            if st.port > 0 {
+                let expected = st.lifecycle_id.as_deref();
+                let check = prove_server_identity(client, st.port, api_key, expected).await;
+                if check != IdentityCheck::Unreachable || st.port == cfg_port {
+                    return local_control(cfg, st.port, check);
+                }
+            }
         }
-        Some(st) if st.pid > 0 && st.port > 0 && is_alive(st.pid) => (st.port, false, None),
-        _ => (cfg.effective_port(), true, None),
-    };
+        Some(st) if st.pid > 0 && st.port > 0 && is_alive(st.pid) => {
+            return local_control(cfg, st.port, IdentityCheck::NotNeeded);
+        }
+        _ => {}
+    }
+    let check = prove_server_identity(client, cfg_port, api_key, None).await;
+    local_control(cfg, cfg_port, check)
+}
+
+/// The local control target on `port`; it carries `proxy.apiKey` only when `identity` is
+/// [`IdentityCheck::Proven`], or [`IdentityCheck::NotNeeded`] on the 2.0.40 PID-alive rule.
+fn local_control(cfg: &TeamProxyConfig, port: u16, identity: IdentityCheck) -> LocalControl {
     let mut endpoint = pool_endpoint_for_port(cfg, port);
-    if needs_proof
-        && prove_server_identity(client, port, api_key, expected_lifecycle).await
-            != IdentityCheck::Proven
-    {
+    if !matches!(identity, IdentityCheck::Proven | IdentityCheck::NotNeeded) {
         endpoint.api_key = None;
     }
     LocalControl { port, endpoint }
@@ -6650,6 +6666,48 @@ mod tests {
             ("200 OK", body.to_string())
         })
         .await
+    }
+
+    /// The run a proof-advertising `.server.json` names is gone (nothing listens on its port):
+    /// the state counts as absent, so the config port is used — still under proof.
+    #[tokio::test]
+    async fn proof_state_whose_server_is_gone_falls_back_to_config_port_under_proof() {
+        let (_dir, cfg_path) = identity_temp_cfg("id-gone");
+        let gone_port = teamproxy_testkit::closed_port();
+        write_test_state(&cfg_path, 4_000_000, gone_port, Some(1));
+        let alive = AliveProbe::new(false);
+
+        let server = honest_port("a-later-run").await;
+        let cfg = identity_test_config(server.port, Some(LOCAL_KEY));
+        let (ctl, live) = sync_tick(&cfg_path, &cfg, &alive).await;
+        assert_eq!(ctl.port, server.port);
+        assert_eq!(ctl.endpoint.api_key.as_deref(), Some(LOCAL_KEY));
+        assert!(live);
+
+        let squatter = identity_404_port().await;
+        let cfg = identity_test_config(squatter.port, Some(LOCAL_KEY));
+        let (ctl, _) = sync_tick(&cfg_path, &cfg, &alive).await;
+        assert_eq!(ctl.port, squatter.port);
+        assert_eq!(ctl.endpoint.api_key, None);
+        squatter.assert_never_saw_key();
+        assert_eq!(alive.calls(), 0, "the proof path never asks about the PID");
+    }
+
+    /// `identityProof` with no port never falls to the PID rule: the config port, under proof.
+    #[tokio::test]
+    async fn proof_state_with_zero_port_demands_proof_not_pid_rule() {
+        let (_dir, cfg_path) = identity_temp_cfg("id-zero-port");
+        write_test_state(&cfg_path, std::process::id(), 0, Some(1));
+        let squatter = identity_404_port().await;
+        let cfg = identity_test_config(squatter.port, Some(LOCAL_KEY));
+        let alive = AliveProbe::new(true);
+
+        let (ctl, _) = sync_tick(&cfg_path, &cfg, &alive).await;
+        assert_eq!(ctl.port, squatter.port);
+        assert_eq!(ctl.endpoint.api_key, None);
+        assert_eq!(squatter.identity_requests(), 1);
+        assert_eq!(alive.calls(), 0);
+        squatter.assert_never_saw_key();
     }
 
     /// A valid proof from a run other than the one `.server.json` names is not trusted.
