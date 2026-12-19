@@ -1,7 +1,7 @@
 #![cfg(target_os = "windows")]
 
 use crate::windows_render::{
-    cmd_can_start, cmd_env_value, collect_task_tree_pids, handover_server_cmd, server_cmd_program,
+    cmd_can_start, cmd_path_value, collect_task_tree_pids, handover_server_cmd, server_cmd_program,
     CmdHost, encode_powershell_encoded_command, encode_utf16le_bom,
     format_detached_powershell_command_line, format_task_user_from_env,
     has_active_staged_handover_in_dir, is_teamproxy_multicall_shim,
@@ -186,12 +186,13 @@ pub fn service_uninstall(label: &str) -> Result<()> {
     Ok(())
 }
 
-/// Environment value `key` recorded in the installed server `.cmd` of `label` (UTF-8, see `render_server_cmd`).
+/// Path value `key` recorded in the installed server `.cmd` of `label`, expanded as cmd reads it
+/// (UTF-8, see `render_server_cmd`); `None` when it is not an absolute path there.
 pub(crate) fn service_env_value(label: &str, key: &str) -> Option<String> {
     let path = local_app_data()
         .join("teamproxy")
         .join(format!("{label}-server.cmd"));
-    cmd_env_value(&String::from_utf8_lossy(&fs::read(path).ok()?), key)
+    cmd_path_value(&String::from_utf8_lossy(&fs::read(path).ok()?), key, &OsCmdHost)
 }
 
 /// State of the scheduled task from `Get-ScheduledTask` (locale-independent enum name, UTF-8 output).

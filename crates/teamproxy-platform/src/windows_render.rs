@@ -1854,6 +1854,38 @@ if exist \"%LOG%\" for %%F in (\"%LOG%\") do if %%~zF GTR 10485760 move /y \"%LO
         assert_eq!(e(r"%PATH:a=b%"), None);
     }
 
+    #[test]
+    fn service_config_path_value_is_expanded_like_cmd_and_only_absolute_paths_count() {
+        let host = FakeHost::with_files(&[]);
+        // What `service_config_path` read before: the relative text, so the service never owned
+        // the default config and `restart` took the daemon plan instead of rewriting the `.cmd`.
+        assert_eq!(
+            cmd_env_value(JS_804434E, "TEAMCLAUDE_CONFIG").as_deref(),
+            Some(r"%USERPROFILE%\.config\teamcodex.json")
+        );
+        // The JS installers' `%USERPROFILE%` config: the real path, so `restart` sees the service owns it.
+        assert_eq!(
+            cmd_path_value(JS_804434E, "TEAMCLAUDE_CONFIG", &host).as_deref(),
+            Some(r"C:\Users\ciner\.config\teamcodex.json")
+        );
+        // 2.0.41 doubled it: cmd reads the relative text `%USERPROFILE%\…`, which names no file, so
+        // the service counts as running the default config.
+        let broken_js = "set \"TEAMCLAUDE_CONFIG=%%USERPROFILE%%\\.config\\teamcodex.json\"\r\n";
+        assert_eq!(cmd_path_value(broken_js, "TEAMCLAUDE_CONFIG", &host), None);
+        // Today's rendered `.cmd` round-trips, a literal `%` included.
+        let mut config = codex_config();
+        config.env = vec![("TEAMCLAUDE_CONFIG".to_string(), r"C:\Users\홍길동\100%\%TEMP%\teamcodex.json".to_string())];
+        let rendered = render_server_cmd(&config).unwrap();
+        assert_eq!(
+            cmd_path_value(&rendered, "TEAMCLAUDE_CONFIG", &host).as_deref(),
+            Some(r"C:\Users\홍길동\100%\%TEMP%\teamcodex.json")
+        );
+        assert_eq!(cmd_path_value(RUST_2040, "TEAMCLAUDE_CONFIG", &host).as_deref(), Some(r"C:\Users\ciner\.config\teamcodex.json"));
+        assert_eq!(cmd_path_value(CHW2372_CODEX, "TEAMCLAUDE_CONFIG", &host), None);
+        assert_eq!(cmd_path_value("set \"LOG=\\\\srv\\share\\x.log\"\r\n", "LOG", &host).as_deref(), Some(r"\\srv\share\x.log"));
+        assert_eq!(cmd_path_value("set \"LOG=%UNSET%\\x.log\"\r\n", "LOG", &host), None);
+    }
+
     // Every `{label}-server.cmd` shape found in the repository history and on machines.
     // Each one-shot or broken shape is replaced by the config rendered; nothing of the old text is reused.
     const EXE: &str = r"C:\Users\ciner\AppData\Local\Programs\TeamProxy\teamproxy.exe";
