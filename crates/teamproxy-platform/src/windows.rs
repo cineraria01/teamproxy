@@ -2,7 +2,8 @@
 
 use crate::windows_render::{
     cmd_env_value, collect_task_tree_pids, encode_powershell_encoded_command, encode_utf16le_bom,
-    format_task_user_from_env, has_active_staged_handover_in_dir, is_teamproxy_multicall_shim,
+    format_detached_powershell_command_line, format_task_user_from_env,
+    has_active_staged_handover_in_dir, is_teamproxy_multicall_shim,
     parse_scheduled_service_membership, parse_task_state, parse_whoami_sid, parse_win_process,
     parse_win_process_table, render_detached_service_handover_ps, render_multicall_shim,
     render_server_cmd, render_server_vbs, render_task_xml, resolve_handover_log_path,
@@ -405,6 +406,126 @@ pub fn detect_current_scheduled_service(pool: &str) -> Option<String> {
     measured
 }
 
+/// Spawn a detached PowerShell `-EncodedCommand` helper via `CreateProcessW` with
+/// `bInheritHandles = 0` (`FALSE`).
+///
+/// Rust's `std::process::Command` sets `bInheritHandles = TRUE` whenever `Stdio::null()` is
+/// configured, which duplicates `cmd.exe`'s redirected `>> "%LOG%" 2>&1` handle (opened without
+/// `FILE_SHARE_WRITE`) into the child helper process. If the helper inherits that handle, `%LOG%`
+/// stays write-locked even after the old `cmd.exe` and server exit — blocking both the helper's
+/// own `AppendAllText($logPath, ...)` diagnostic log lines and an un-upgraded one-shot `.cmd`
+/// fallback's `>> "%LOG%"` redirection on `schtasks /Run`.
+fn spawn_detached_powershell_uninherited(program: &Path, encoded_command: &str) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: *mut std::ffi::c_void,
+        h_std_output: *mut std::ffi::c_void,
+        h_std_error: *mut std::ffi::c_void,
+    }
+
+    #[repr(C)]
+    struct ProcessInformation {
+        h_process: *mut std::ffi::c_void,
+        h_thread: *mut std::ffi::c_void,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *const std::ffi::c_void,
+            lp_thread_attributes: *const std::ffi::c_void,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *const std::ffi::c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *const StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> i32;
+        fn CloseHandle(object: *mut std::ffi::c_void) -> i32;
+    }
+
+    let cmd_line_str = format_detached_powershell_command_line(program, encoded_command)?;
+    let app_wide: Option<Vec<u16>> = program
+        .is_absolute()
+        .then(|| program.as_os_str().encode_wide().chain(std::iter::once(0)).collect());
+    let mut cmd_wide: Vec<u16> = OsStr::new(&cmd_line_str)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let si = StartupInfoW {
+        cb: std::mem::size_of::<StartupInfoW>() as u32,
+        lp_reserved: ptr::null_mut(),
+        lp_desktop: ptr::null_mut(),
+        lp_title: ptr::null_mut(),
+        dw_x: 0,
+        dw_y: 0,
+        dw_x_size: 0,
+        dw_y_size: 0,
+        dw_x_count_chars: 0,
+        dw_y_count_chars: 0,
+        dw_fill_attribute: 0,
+        dw_flags: 0,
+        w_show_window: 0,
+        cb_reserved2: 0,
+        lp_reserved2: ptr::null_mut(),
+        h_std_input: ptr::null_mut(),
+        h_std_output: ptr::null_mut(),
+        h_std_error: ptr::null_mut(),
+    };
+    let mut pi = ProcessInformation {
+        h_process: ptr::null_mut(),
+        h_thread: ptr::null_mut(),
+        dw_process_id: 0,
+        dw_thread_id: 0,
+    };
+
+    let ok = unsafe {
+        CreateProcessW(
+            app_wide.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+            cmd_wide.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            /* b_inherit_handles = */ 0,
+            CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+            ptr::null(),
+            ptr::null(),
+            &si,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    unsafe {
+        let _ = CloseHandle(pi.h_thread);
+        let _ = CloseHandle(pi.h_process);
+    }
+    Ok(())
+}
+
 pub fn hand_over_service_restart(fallback: &ServiceConfig) -> Result<()> {
     let dir = local_app_data().join("teamproxy");
     fs::create_dir_all(&dir)?;
@@ -427,16 +548,9 @@ pub fn hand_over_service_restart(fallback: &ServiceConfig) -> Result<()> {
         &log_path,
     );
     let encoded = encode_powershell_encoded_command(&ps_script);
-    let spawn_res = Command::new(system_powershell_exe())
-        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
-        .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-    if let Err(err) = spawn_res {
+    if let Err(err) = spawn_detached_powershell_uninherited(&system_powershell_exe(), &encoded) {
         let _ = fs::remove_file(&staged_path);
-        return Err(anyhow!(err).context(format!(
+        return Err(err.context(format!(
             "failed to spawn detached scheduled-task handover for {}",
             fallback.label
         )));

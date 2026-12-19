@@ -386,6 +386,29 @@ pub(crate) fn encode_powershell_encoded_command(script: &str) -> String {
     out
 }
 
+/// Format the `CreateProcessW` command line for a detached, zero-handle-inheritance PowerShell
+/// `-EncodedCommand` helper (`bInheritHandles = FALSE`).
+pub(crate) fn format_detached_powershell_command_line(
+    program: &Path,
+    encoded_command: &str,
+) -> Result<String> {
+    let prog = program.to_string_lossy();
+    reject_line_breaks(&prog, "powershell executable path")?;
+    if prog.trim().is_empty() || prog.contains('"') {
+        bail!("invalid powershell executable path: {prog:?}");
+    }
+    if encoded_command.is_empty()
+        || !encoded_command
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        bail!("invalid Base64 -EncodedCommand payload");
+    }
+    Ok(format!(
+        "\"{prog}\" -NoProfile -NonInteractive -EncodedCommand {encoded_command}"
+    ))
+}
+
 /// Scheduled task state as reported by `Get-ScheduledTask` (`[string]$t.State` is the English
 /// enum name on every display language, unlike the localized `schtasks /FO LIST` text).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2302,5 +2325,43 @@ set \"LOG=C:\\Users\\u\\AppData\\Local\\teamproxy\\logs\\gateway.log\"\r\n\
         let after_stop = windows_service_status("teamgateway", TaskState::Ready, active_after_stop);
         assert!(!after_stop.running);
         assert_eq!(after_stop.detail.as_deref(), Some("scheduled task Ready"));
+    }
+
+    #[test]
+    fn detached_powershell_command_line_quotes_program_and_validates_base64_payload() {
+        let encoded = encode_powershell_encoded_command("Write-Output 'ok'");
+        let cmd_line = format_detached_powershell_command_line(
+            Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            &encoded,
+        )
+        .unwrap();
+        assert_eq!(
+            cmd_line,
+            format!(
+                "\"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -EncodedCommand {encoded}"
+            )
+        );
+
+        for bad_prog in ["", "C:\\bad\"path\\powershell.exe", "C:\\bad\r\npath\\ps.exe"] {
+            assert!(
+                format_detached_powershell_command_line(Path::new(bad_prog), &encoded).is_err(),
+                "must reject unsafe program path: {bad_prog:?}"
+            );
+        }
+        for bad_enc in ["", "not base64!", "abc\"def", "abc\ndef"] {
+            assert!(
+                format_detached_powershell_command_line(
+                    Path::new("powershell.exe"),
+                    bad_enc
+                )
+                .is_err(),
+                "must reject non-base64 encoded command: {bad_enc:?}"
+            );
+        }
+        let win_src = include_str!("windows.rs");
+        assert!(
+            win_src.contains("CreateProcessW(") && win_src.contains("/* b_inherit_handles = */ 0"),
+            "detached handover spawn in windows.rs must pass bInheritHandles = 0 (FALSE) to CreateProcessW so redirected %LOG% handles never leak into the helper"
+        );
     }
 }
