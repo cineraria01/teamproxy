@@ -3644,3 +3644,87 @@ fn doctor_config_dir_reports_server_path_and_flags_unused_legacy_copy() {
     std::fs::remove_file(x.join("teamcodex.json")).unwrap();
     assert_eq!(snapshot_tree(home), before);
 }
+
+/// The `byok` checks of `doctor --json --config-dir <dir>` run like [`byok_location_cmd`], with
+/// `TEAMPROXY_BYOK_CONFIG=<env>` when given.
+fn doctor_byok_checks(home: &std::path::Path, dir: &std::path::Path, env: Option<&std::path::Path>) -> Vec<Value> {
+    let mut cmd = byok_location_cmd(home, &["doctor", "--json", "--config-dir", dir.to_str().unwrap()]);
+    if let Some(e) = env {
+        cmd.env("TEAMPROXY_BYOK_CONFIG", e);
+    }
+    let out = run_isolated(&mut cmd);
+    let j: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    j["checks"].as_array().unwrap().iter().filter(|c| c["area"] == "byok").cloned().collect()
+}
+
+/// audit atq9pwf 중간 1: a `TEAMPROXY_BYOK_CONFIG` in the shell does not reach the OS services
+/// teamproxy registers, so the file a service-run server opens (`~/.config` here) is never
+/// called an unused copy; doctor says instead that the file depends on how the server runs.
+#[test]
+fn doctor_with_shell_byok_env_never_calls_the_service_file_unused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let default_dir = home.join(".config");
+    let default_file = default_dir.join("teamproxy-byok.json");
+    let e_file = home.join("e").join("teamproxy-byok.json");
+    ready_shared_byok(&default_file);
+    ready_shared_byok(&e_file);
+    let mut claude = TeamProxyConfig::create_default(PoolKind::Anthropic);
+    claude.proxy.port = closed_port();
+    save_config_atomic(&default_dir.join("teamclaude.json"), &claude).unwrap();
+    std::fs::create_dir_all(home.join("empty-path")).unwrap();
+    let before = snapshot_tree(home);
+
+    let checks = doctor_byok_checks(home, &default_dir, Some(&e_file));
+    assert!(
+        !checks.iter().any(|c| c["message"].as_str().unwrap().contains("서버가 쓰지 않는")),
+        "the service server's own file must not be flagged unused: {checks:?}"
+    );
+    let (d_text, e_text) = (default_file.to_string_lossy().into_owned(), e_file.to_string_lossy().into_owned());
+    assert!(
+        checks.iter().any(|c| c["level"] == "info"
+            && ["TEAMPROXY_BYOK_CONFIG", d_text.as_str(), e_text.as_str()]
+                .iter()
+                .all(|n| c["message"].as_str().unwrap().contains(n))),
+        "info must name both files a server may open: {checks:?}"
+    );
+    assert_eq!(snapshot_tree(home), before, "doctor is read-only");
+}
+
+/// audit atq9pwf 낮음 12: when pools use different files, every one of them is checked, not
+/// only the first pool's.
+#[test]
+fn doctor_checks_every_pool_file_when_pools_disagree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let x = home.join("x");
+    let default_file = home.join(".config").join("teamproxy-byok.json");
+    let p_file = home.join("p").join("teamproxy-byok.json");
+    ready_shared_byok(&default_file);
+    let mut claude = TeamProxyConfig::create_default(PoolKind::Anthropic);
+    claude.proxy.port = closed_port();
+    save_config_atomic(&x.join("teamclaude.json"), &claude).unwrap();
+    let mut codex = TeamProxyConfig::create_default(PoolKind::Codex);
+    codex.proxy.port = closed_port();
+    codex.shared_byok_config = Some(p_file.to_string_lossy().into_owned());
+    save_config_atomic(&x.join("teamcodex.json"), &codex).unwrap();
+
+    // Codex's file P is missing: reported with its own path.
+    let checks = doctor_byok_checks(home, &x, None);
+    let p_text = p_file.to_string_lossy().into_owned();
+    assert!(
+        checks.iter().any(|c| c["level"] == "warn"
+            && c["message"].as_str().unwrap().contains("파일이 없습니다")
+            && c["message"].as_str().unwrap().contains(&p_text)),
+        "{checks:?}"
+    );
+    // Broken JSON in P is an error naming P.
+    std::fs::create_dir_all(p_file.parent().unwrap()).unwrap();
+    std::fs::write(&p_file, "{ broken").unwrap();
+    let checks = doctor_byok_checks(home, &x, None);
+    assert!(
+        checks.iter().any(|c| c["level"] == "error" && c["message"].as_str().unwrap().contains(&p_text)),
+        "{checks:?}"
+    );
+}

@@ -163,6 +163,11 @@ pub struct ByokLocationFacts {
     pub unused_copy: Option<PathBuf>,
     /// `TEAMPROXY_BYOK_CONFIG` in this process's environment.
     pub env_override: Option<PathBuf>,
+    /// With [`Self::env_override`] set: the file a pool server run without it (an OS service
+    /// teamproxy registers) opens, when that differs from the shell's answer.
+    pub service_file: Option<PathBuf>,
+    /// The other pools' files when they disagree (the first one is [`DoctorFacts::byok`]).
+    pub other_files: Vec<ByokFacts>,
 }
 
 /// A name looked up on PATH.
@@ -537,13 +542,21 @@ pub fn check_shared_byok_location(b: &ByokFacts, l: &ByokLocationFacts) -> Vec<C
         );
     }
     if let Some(ref env) = l.env_override {
+        let which = match l.service_file {
+            Some(ref service) => format!(
+                "실행 방식에 따라 풀 서버가 쓰는 파일이 다릅니다 (셸에서 띄운 서버: {}, 서비스로 뜬 서버: {}).",
+                env.display(),
+                service.display()
+            ),
+            None => "서비스로 뜬 풀 서버는 다른 파일을 쓸 수 있습니다.".to_string(),
+        };
         out.push(
             Check::new(
                 "byok",
                 None,
                 Level::Info,
                 format!(
-                    "이 셸에 TEAMPROXY_BYOK_CONFIG={}가 있습니다. teamproxy가 등록하는 OS 서비스에는 이 변수가 들어가지 않아, 서비스로 뜬 풀 서버는 다른 파일을 쓸 수 있습니다.",
+                    "이 셸에 TEAMPROXY_BYOK_CONFIG={}가 있습니다. teamproxy가 등록하는 OS 서비스에는 이 변수가 들어가지 않아, {which}",
                     env.display()
                 ),
             )
@@ -639,6 +652,9 @@ pub fn evaluate(f: &DoctorFacts) -> Vec<Check> {
         }
     }
     out.extend(check_shared_byok(&f.byok));
+    for other in &f.byok_location.other_files {
+        out.extend(check_shared_byok(other));
+    }
     out.extend(check_shared_byok_location(&f.byok, &f.byok_location));
     out.extend(check_paths(&f.multicall, &f.externals));
     out
@@ -770,16 +786,41 @@ fn gather_byok_location(cfg_dir: &Path) -> (PathBuf, ByokLocationFacts) {
             (per_pool.first().map(|(_, p)| p.clone()).unwrap_or_default(), per_pool)
         }
     };
-    let copy = cfg_dir.join(SHARED_BYOK_FILENAME);
-    let opens_copy = |p: &Path| p == copy || same_file(p, &copy);
-    let used = opens_copy(&path) || split.iter().any(|(_, p)| opens_copy(p));
-    let unused_copy = (copy.is_file() && !used).then_some(copy);
     let env_override = std::env::var(SHARED_BYOK_ENV_VAR)
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .map(|v| teamproxy_platform::expand_tilde(&v));
-    (path, ByokLocationFacts { split, unused_copy, env_override })
+    // The OS services teamproxy registers carry no `TEAMPROXY_BYOK_CONFIG`, so a pool whose
+    // config names no `sharedByokConfig` opens the rule's last step there: the default config
+    // dir's file. Doctor never assumes the shell's variable reaches the server.
+    let service_file = env_override.as_ref().and_then(|_| {
+        let configs: Vec<TeamProxyConfig> = PoolKind::ALL
+            .iter()
+            .filter_map(|&pool| load_config_readonly(&pool_config_path(cfg_dir, pool)).ok().flatten())
+            .collect();
+        let follows_env = configs.is_empty()
+            || configs
+                .iter()
+                .any(|c| c.shared_byok_config.as_deref().is_none_or(|s| s.trim().is_empty()));
+        follows_env
+            .then(|| teamproxy_platform::default_config_dir().join(SHARED_BYOK_FILENAME))
+            .filter(|f| *f != path)
+    });
+    let copy = cfg_dir.join(SHARED_BYOK_FILENAME);
+    let opens_copy = |p: &Path| p == copy || same_file(p, &copy);
+    let used = opens_copy(&path)
+        || split.iter().any(|(_, p)| opens_copy(p))
+        || service_file.as_deref().is_some_and(opens_copy);
+    let unused_copy = (copy.is_file() && !used).then_some(copy);
+    let mut other_paths: Vec<&PathBuf> = Vec::new();
+    for (_, p) in &split {
+        if *p != path && !other_paths.contains(&p) {
+            other_paths.push(p);
+        }
+    }
+    let other_files = other_paths.into_iter().map(|p| gather_byok(p)).collect();
+    (path, ByokLocationFacts { split, unused_copy, env_override, service_file, other_files })
 }
 
 fn gather_byok(path: &Path) -> ByokFacts {
