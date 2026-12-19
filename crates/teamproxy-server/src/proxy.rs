@@ -2072,7 +2072,8 @@ async fn admit_serve_request(
 /// Local `/teamproxy/*` admission (mirrors `admitLocalTeamproxy`): loopback `Host` only, no
 /// cross-site non-GET, and — whenever `proxy.apiKey` or `remote.token` is configured — one of
 /// them presented as `x-api-key` / `Authorization: Bearer` (constant-time). Only the static HUD
-/// shell (`GET /teamproxy/hud`) is open without a key. Returns the rejection response, if any.
+/// shell (`GET /teamproxy/hud`) and the identity challenge (`GET /teamproxy/identity`) are open
+/// without a key. Returns the rejection response, if any.
 fn admit_local_teamproxy(
     shared: &ServerShared,
     method: &Method,

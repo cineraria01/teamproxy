@@ -1207,9 +1207,26 @@ pub struct ServerStateFile {
     pub supervision: Option<ServerSupervision>,
     /// `Some(1)`: this server answers `GET /teamproxy/identity` (see `server_identity`), so a
     /// client must see a valid proof before sending it `proxy.apiKey`. Absent in pre-proof
-    /// servers and in remote-client relays; older readers ignore it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// servers and in remote-client relays; older readers ignore it. A value or shape a later
+    /// version may write reads as advertised (`Some(u8::MAX)`), never as a parse failure.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_identity_proof"
+    )]
     pub identity_proof: Option<u8>,
+}
+
+/// `identityProof`: `null` → not advertised; a `u8` number → that version; anything else (a
+/// later version's value or shape) → advertised (`u8::MAX`), the safe side for the client.
+fn deserialize_identity_proof<'de, D>(deserializer: D) -> std::result::Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match Value::deserialize(deserializer)? {
+        Value::Null => None,
+        v => Some(v.as_u64().and_then(|n| u8::try_from(n).ok()).unwrap_or(u8::MAX)),
+    })
 }
 
 pub fn write_server_state(config_path: &Path, state: &ServerStateFile) -> Result<()> {
@@ -1771,6 +1788,23 @@ mod tests {
     /// Compatibility rows of the identity proof (#126): a 2.0.40 reader (its `ServerStateFile`,
     /// copied verbatim from `v2.0.40`) parses a new state file and ignores `identityProof`; a new
     /// reader parses a 2.0.40 file as "no proof advertised"; `None` is never written.
+    #[test]
+    fn server_state_reads_unknown_identity_proof_forms_as_advertised() {
+        let with = |v: &str| {
+            format!(r#"{{"pid":7,"port":3456,"provider":"anthropic","startedAt":"t","identityProof":{v}}}"#)
+        };
+        // A later version writing another value or shape never makes the whole file unreadable,
+        // and anything present counts as "advertised" (the client then demands a proof).
+        for v in ["1", "2", "300", "-1", "1.5", "\"v2\"", "{\"v\":2}", "[1]", "true", "0"] {
+            let st: ServerStateFile =
+                parse_json_text(&with(v)).unwrap_or_else(|e| panic!("identityProof {v}: {e}"));
+            assert!(st.identity_proof.is_some(), "identityProof {v}");
+            assert_eq!((st.pid, st.port), (7, 3456));
+        }
+        assert_eq!(parse_json_text::<ServerStateFile>(&with("1")).unwrap().identity_proof, Some(1));
+        assert_eq!(parse_json_text::<ServerStateFile>(&with("null")).unwrap().identity_proof, None);
+    }
+
     #[test]
     fn server_state_identity_proof_field_is_optional_both_ways() {
         #[derive(Deserialize)]
