@@ -294,7 +294,7 @@ fn shared_byok_card<'a>(
         row![status_badge, basic_badge]
             .spacing(8)
             .align_y(Alignment::Center),
-        text("이 컴퓨터의 6개 풀이 함께 쓰는 설정입니다 (~/.config/teamproxy-byok.json). 마스터 키 또는 Basic Auth를 한 번 설정하면 재시작 없이 즉시 반영됩니다.")
+        text("이 컴퓨터의 6개 풀이 함께 쓰는 설정입니다 (풀 서버가 여는 파일: 풀 설정의 sharedByokConfig, 없으면 ~/.config/teamproxy-byok.json). 마스터 키 또는 Basic Auth를 한 번 설정하면 재시작 없이 즉시 반영됩니다.")
             .size(12)
             .color(p.text_muted),
     ]
