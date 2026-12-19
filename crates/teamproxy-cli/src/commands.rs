@@ -672,11 +672,11 @@ BYOK & 원격:
   self-update --auto on|off|status [--json]       자동 업데이트 켜기·끄기·조회 (GUI와 같은 설정)
 
 ChatGPT Dot 연동 (Codex · teamcodex 전용):
-  dot [status|on|off|prompt|subs|restart-tunnel|reset-owner] [--json]
-      체크(on)하면 일반 Codex 계정·API를 쓰지 않고 ChatGPT Dot(공식 Secure MCP Tunnel)으로 전환
-  dot setup [--tunnel-id <ID>] [--org-id <ORG>] [--api-key <키>|--api-key-stdin] [--clear-api-key] [--model <모델>] [--effort <강도>] [--auto-tunnel on|off] [--on|--off] [--json]
-      OpenAI Tunnel ID · 런타임 API 키(0600 격리 저장) · 기본 서브레인 모델·강도 설정
-  dot mcp-serve [--dot-dir <경로>]                tunnel-client가 띄우는 stdio MCP 서버 (직접 실행할 일 없음)
+  dot [status|on|off|check|prompt|subs|restart-tunnel|reset-owner] [--json]
+      체크(on)만 켜면 별도 터널/API 키 설정 없이 EGO 브라우저의 ChatGPT Dot으로 즉시 동작(일반 Codex 미사용)
+  dot setup [--mode ego|tunnel] [--model <모델>] [--effort <강도>] [--tunnel-id <ID>] [--org-id <ORG>] [--api-key <키>|--api-key-stdin] [--clear-api-key] [--on|--off] [--json]
+      기본 서브레인 모델·강도 및 고급 서버용 순수 Rust 내장 터널(외부 tunnel-client 불필요) 설정
+  dot mcp-serve [--dot-dir <경로>]                선택적 stdio MCP 서버 진입점
 
 Gemini 웹 MCP (Antigravity · teamagy 전용):
   gemini-mcp install|status|uninstall [--json]

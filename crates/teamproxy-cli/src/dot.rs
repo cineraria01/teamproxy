@@ -1,5 +1,5 @@
-//! CLI subcommands for `teamcodex dot …` (`status`, `on`, `off`, `setup`, `prompt`, `subs`,
-//! `restart-tunnel`, `reset-owner`, and the `tunnel-client` child entrypoint `mcp-serve`).
+//! CLI subcommands for `teamcodex dot …` (`status`, `on`, `off`, `check`, `setup`, `prompt`,
+//! `subs`, `restart-tunnel`, `reset-owner`, and the optional stdio entrypoint `mcp-serve`).
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
@@ -14,13 +14,14 @@ use crate::commands::{
 use crate::statusline::probe_running_server;
 use teamproxy_core::config::{load_or_create_config, redact_log_line, PoolKind, TeamProxyConfig};
 use teamproxy_core::dot_bridge::{
-    default_dot_dir, resolve_dot_dir, serve_mcp_io, BOOTSTRAP_PROMPT_KO, CHATGPT_CONNECTORS_URL,
-    PLATFORM_API_KEYS_URL, PLATFORM_TUNNELS_URL, TUNNEL_CLIENT_RELEASES_URL,
+    default_dot_dir, resolve_dot_dir, serve_mcp_io, DotTransportMode, BOOTSTRAP_PROMPT_KO,
+    CHATGPT_CONNECTORS_URL, CHATGPT_HOME_URL, PLATFORM_API_KEYS_URL, PLATFORM_TUNNELS_URL,
 };
+use teamproxy_core::gemini_mcp::EGO_INSTALL_URL;
 use teamproxy_core::tls::build_http_client;
 use teamproxy_server::dot_adapter::{DotConfigPatch, DotController, DotStatusSnapshot};
 
-/// Entry point for `teamproxy --pool codex dot mcp-serve [--dot-dir <dir>]` (invoked by `tunnel-client`).
+/// Optional stdio MCP entrypoint (`teamcodex dot mcp-serve [--dot-dir <dir>]`).
 pub async fn cmd_dot_mcp_serve(args: &[String]) -> i32 {
     let dot_dir = flag_value_before_sep(args, "--dot-dir")
         .map(|raw| teamproxy_platform::expand_tilde(&raw))
@@ -56,6 +57,9 @@ pub async fn cmd_dot(pool: PoolKind, config_path: &Path, args: &[String]) -> Res
         &[
             "--config",
             "--dot-dir",
+            "--mode",
+            "--transport",
+            "--ego-profile",
             "--tunnel-id",
             "--org-id",
             "--api-key",
@@ -134,6 +138,43 @@ pub async fn cmd_dot(pool: PoolKind, config_path: &Path, args: &[String]) -> Res
             }
             Ok(0)
         }
+        "check" | "probe" | "scan" => {
+            let res = probe_ego_live_or_local(config_path, &cfg, &dot_dir, allow_live_server).await;
+            match res {
+                Ok((snap, server_live)) => {
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "serverLive": server_live,
+                                "status": snap,
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "EGO 브라우저 ChatGPT Dot 연결 확인 완료: {} ({})",
+                            snap.ego_status
+                                .masked_email
+                                .as_deref()
+                                .unwrap_or("로그인 확인됨"),
+                            snap.ego_status.plan.as_deref().unwrap_or("활성")
+                        );
+                        print_status_summary(&snap);
+                    }
+                    Ok(0)
+                }
+                Err(e) => {
+                    let msg = redact_log_line(&e.to_string());
+                    if as_json {
+                        println!("{}", json_error_line("dot_ego_not_ready", &msg));
+                        Ok(1)
+                    } else {
+                        bail!("{msg}");
+                    }
+                }
+            }
+        }
         "setup" => {
             let patch = parse_setup_patch(args)?;
             let (snap, server_live) =
@@ -164,7 +205,7 @@ pub async fn cmd_dot(pool: PoolKind, config_path: &Path, args: &[String]) -> Res
                     }))?
                 );
             } else {
-                println!("# 개인 ChatGPT Dot 대화에 아래 프롬프트를 1회 붙여넣으세요 (7일마다 갱신):\n");
+                println!("# (고급 공식 터널 모드 전용) 개인 ChatGPT Dot 대화에 아래 프롬프트를 1회 붙여넣으세요:\n");
                 println!("{BOOTSTRAP_PROMPT_KO}");
             }
             Ok(0)
@@ -183,7 +224,7 @@ pub async fn cmd_dot(pool: PoolKind, config_path: &Path, args: &[String]) -> Res
                     }))?
                 );
             } else if snap.subscriptions.is_empty() {
-                println!("등록된 MCP Events 구독이 없습니다. `teamcodex dot prompt`의 프롬프트를 Dot 대화에 보내세요.");
+                println!("등록된 MCP Events 구독이 없습니다 (기본 EGO 브라우저 직결 모드에서는 구독 설정이 필요 없습니다).");
             } else {
                 println!(
                     "활성 구독: {}개 (전체 {}개)",
@@ -222,9 +263,9 @@ pub async fn cmd_dot(pool: PoolKind, config_path: &Path, args: &[String]) -> Res
                     }))?
                 );
             } else if live {
-                println!("실행 중인 teamcodex 서버에 tunnel-client 재시작을 요청했습니다.");
+                println!("실행 중인 teamcodex 서버의 순수 Rust 내장 터널 재연결을 요청했습니다.");
             } else {
-                println!("teamcodex 서버가 꺼져 있습니다 (`teamcodex server` 기동 시 자동 실행됩니다).");
+                println!("teamcodex 서버가 꺼져 있습니다 (`teamcodex server` 기동 시 자동 연결됩니다).");
             }
             Ok(0)
         }
@@ -252,7 +293,7 @@ pub async fn cmd_dot(pool: PoolKind, config_path: &Path, args: &[String]) -> Res
             Ok(0)
         }
         other => bail!(
-            "알 수 없는 `teamcodex dot` 하위 명령입니다: {other} (지원: status, on, off, setup, prompt, subs, restart-tunnel, reset-owner)"
+            "알 수 없는 `teamcodex dot` 하위 명령입니다: {other} (지원: status, on, off, check, setup, prompt, subs, restart-tunnel, reset-owner)"
         ),
     }
 }
@@ -264,6 +305,12 @@ fn parse_setup_patch(args: &[String]) -> Result<DotConfigPatch> {
     } else if has_flag_before_double_dash(args, "--off") {
         patch.enabled = Some(false);
     }
+    if let Some(raw_mode) =
+        flag_value_before_sep(args, "--mode").or_else(|| flag_value_before_sep(args, "--transport"))
+    {
+        patch.transport = Some(DotTransportMode::parse(&raw_mode)?);
+    }
+    patch.ego_profile_id = flag_value_before_sep(args, "--ego-profile");
     patch.tunnel_id = flag_value_before_sep(args, "--tunnel-id");
     patch.organization_id = flag_value_before_sep(args, "--org-id");
     patch.default_dot_model = flag_value_before_sep(args, "--model");
@@ -310,15 +357,14 @@ async fn live_server_call(
     path: &str,
     body: Option<Value>,
     allow_live_server: bool,
+    timeout_secs: u64,
 ) -> Option<Result<DotStatusSnapshot>> {
     if !allow_live_server {
         return None;
     }
     let (port, verified_pid, _) = probe_running_server(config_path, cfg).await?;
-    // Only talk to a server proven to belong to `config_path` (never an unrelated server holding
-    // the default port while `--config` points at another file).
     verified_pid?;
-    let client = build_http_client(Some(Duration::from_secs(5)), false).ok()?;
+    let client = build_http_client(Some(Duration::from_secs(timeout_secs)), false).ok()?;
     let url = format!("http://127.0.0.1:{port}{path}");
     let mut req = client
         .request(method, &url)
@@ -331,14 +377,12 @@ async fn live_server_call(
     }
     let resp = req.send().await.ok()?;
     let status = resp.status();
-    // Pre-upgrade running server that does not have `/teamproxy/dot/*` yet: fall back to direct disk write.
     if status == reqwest::StatusCode::NOT_FOUND {
         return None;
     }
     let val: Value = resp.json().await.ok()?;
     if status.is_success() {
-        let snap: DotStatusSnapshot =
-            serde_json::from_value(val.get("status")?.clone()).ok()?;
+        let snap: DotStatusSnapshot = serde_json::from_value(val.get("status")?.clone()).ok()?;
         Some(Ok(snap))
     } else {
         let msg = val
@@ -363,6 +407,7 @@ async fn fetch_or_local_status(
         "/teamproxy/dot/status",
         None,
         allow_live_server,
+        5,
     )
     .await
     {
@@ -370,6 +415,29 @@ async fn fetch_or_local_status(
     }
     let ctrl = DotController::for_dot_dir(dot_dir.to_path_buf());
     (ctrl.status_snapshot(), false)
+}
+
+async fn probe_ego_live_or_local(
+    config_path: &Path,
+    cfg: &TeamProxyConfig,
+    dot_dir: &Path,
+    allow_live_server: bool,
+) -> Result<(DotStatusSnapshot, bool)> {
+    if let Some(res) = live_server_call(
+        config_path,
+        cfg,
+        reqwest::Method::POST,
+        "/teamproxy/dot/ego/probe",
+        Some(json!({})),
+        allow_live_server,
+        50,
+    )
+    .await
+    {
+        return res.map(|s| (s, true));
+    }
+    let ctrl = DotController::for_dot_dir(dot_dir.to_path_buf());
+    Ok((ctrl.probe_ego().await?, false))
 }
 
 async fn toggle_live_or_local(
@@ -386,6 +454,7 @@ async fn toggle_live_or_local(
         "/teamproxy/dot/toggle",
         Some(json!({ "enabled": enabled })),
         allow_live_server,
+        5,
     )
     .await
     {
@@ -404,6 +473,8 @@ async fn patch_live_or_local(
 ) -> Result<(DotStatusSnapshot, bool)> {
     let body = json!({
         "enabled": patch.enabled,
+        "transport": patch.transport,
+        "egoProfileId": patch.ego_profile_id,
         "tunnelId": patch.tunnel_id,
         "organizationId": patch.organization_id,
         "apiKey": patch.api_key,
@@ -421,6 +492,7 @@ async fn patch_live_or_local(
         "/teamproxy/dot/config",
         Some(body),
         allow_live_server,
+        5,
     )
     .await
     {
@@ -444,6 +516,7 @@ async fn post_simple_live_or_local(
         path,
         Some(json!({})),
         allow_live_server,
+        5,
     )
     .await
     {
@@ -465,7 +538,8 @@ fn emit_dot_status(snap: &DotStatusSnapshot, server_live: bool, as_json: bool) {
             "serverLive": server_live,
             "status": snap,
             "urls": {
-                "tunnelClientReleases": TUNNEL_CLIENT_RELEASES_URL,
+                "egoInstall": EGO_INSTALL_URL,
+                "chatgptHome": CHATGPT_HOME_URL,
                 "platformTunnels": PLATFORM_TUNNELS_URL,
                 "platformApiKeys": PLATFORM_API_KEYS_URL,
                 "chatgptConnectors": CHATGPT_CONNECTORS_URL,
@@ -486,46 +560,85 @@ fn emit_dot_status(snap: &DotStatusSnapshot, server_live: bool, as_json: bool) {
 }
 
 fn print_status_summary(snap: &DotStatusSnapshot) {
-    println!(
-        "  연동 준비 상태: {}",
-        if snap.ready {
-            "준비 완료"
-        } else {
-            snap.not_ready_reason_ko
-                .as_deref()
-                .unwrap_or("설정 또는 구독 대기 중")
+    match snap.transport {
+        DotTransportMode::Ego => {
+            println!("  연결 방식: EGO 브라우저 직결 (무설정 · 터널/API 키/프롬프트 불필요)");
+            println!(
+                "  연동 준비 상태: {}",
+                if snap.ready {
+                    "준비 완료 (체크 즉시 Dot으로 동작)"
+                } else {
+                    snap.not_ready_reason_ko
+                        .as_deref()
+                        .unwrap_or("EGO 브라우저 확인 대기")
+                }
+            );
+            let ego_desc = match (&snap.ego_path, snap.ego_status.ready) {
+                (Some(_), true) => format!(
+                    "연결 확인됨 · {} ({} · 프로필: {})",
+                    snap.ego_status.masked_email.as_deref().unwrap_or("ChatGPT"),
+                    snap.ego_status.plan.as_deref().unwrap_or("활성"),
+                    snap.ego_status.profile_name.as_deref().unwrap_or("기본"),
+                ),
+                (Some(path), false) => {
+                    format!("설치됨 ({path}) · 첫 요청 또는 `teamcodex dot check` 시 자동 연결")
+                }
+                (None, _) => "미설치 (`ego-browser` 설치 후 ChatGPT 로그인 필요)".to_string(),
+            };
+            println!("  EGO ChatGPT Dot: {ego_desc}");
+            if let Some(ref err) = snap.ego_status.last_error {
+                println!("  최근 EGO 오류: {err}");
+            }
         }
-    );
-    println!(
-        "  Tunnel ID: {} · 런타임 API 키: {}",
-        snap.tunnel_id.as_deref().unwrap_or("(미설정)"),
-        if snap.has_api_key { "저장됨 (0600)" } else { "(미설정)" }
-    );
-    println!(
-        "  tunnel-client: {} · 실행 상태: {}",
-        snap.tunnel_client_path.as_deref().unwrap_or("(미설치)"),
-        match snap.tunnel_pid {
-            Some(pid) => format!("실행 중 (PID {pid})"),
-            None => "대기/중지".to_string(),
+        DotTransportMode::Tunnel => {
+            println!(
+                "  연결 방식: 공식 Secure MCP Tunnel (100% 순수 Rust 내장 · 외부 tunnel-client 설치 불필요)"
+            );
+            println!(
+                "  연동 준비 상태: {}",
+                if snap.ready {
+                    "준비 완료"
+                } else {
+                    snap.not_ready_reason_ko
+                        .as_deref()
+                        .unwrap_or("설정 또는 구독 대기 중")
+                }
+            );
+            println!(
+                "  Tunnel ID: {} · 런타임 API 키: {}",
+                snap.tunnel_id.as_deref().unwrap_or("(미설정)"),
+                if snap.has_api_key {
+                    "저장됨 (0600)"
+                } else {
+                    "(미설정)"
+                }
+            );
+            println!(
+                "  순수 Rust 내장 터널: {} (처리 명령 {}건)",
+                if snap.tunnel_connected {
+                    "연결됨"
+                } else if snap.tunnel_running {
+                    "연결 중"
+                } else {
+                    "대기/중지"
+                },
+                snap.tunnel_handled_commands
+            );
+            if let Some(ref err) = snap.tunnel_last_error {
+                println!("  터널 최근 오류: {err}");
+            }
+            println!(
+                "  활성 이벤트 구독: {}개 · 갱신 기한: {}",
+                snap.active_subscriptions,
+                snap.subscription_refresh_before
+                    .as_deref()
+                    .unwrap_or("(없음)")
+            );
         }
-    );
-    if let Some(ref err) = snap.tunnel_last_error {
-        println!("  터널 최근 오류: {err}");
     }
     println!(
-        "  활성 이벤트 구독: {}개 · 갱신 기한: {}",
-        snap.active_subscriptions,
-        snap.subscription_refresh_before
-            .as_deref()
-            .unwrap_or("(없음)")
-    );
-    println!(
-        "  기본 서브레인: {} (강도: {}) · 소유자 핀: {}",
-        snap.default_dot_model,
-        snap.default_effort,
-        snap.owner_subject_prefix
-            .as_deref()
-            .unwrap_or("(첫 응답 시 자동 고정)")
+        "  기본 서브레인: {} (강도: {})",
+        snap.default_dot_model, snap.default_effort
     );
     println!("  상태 폴더: {}", snap.dot_dir);
 }
@@ -540,7 +653,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cli_dot_rejects_non_codex_pools_and_manages_codex_dot_toggle_and_setup() {
+    async fn cli_dot_defaults_to_zero_setup_ego_and_supports_embedded_tunnel_mode() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg_path = tmp.path().join("codex.json");
         let dot_dir = tmp.path().join("codex.dot");
@@ -557,7 +670,18 @@ mod tests {
             1
         );
 
-        // Setup + toggle ON + toggle OFF on Codex pool.
+        // Zero-setup `teamcodex dot on` enables `DotTransportMode::Ego` with zero tunnel settings.
+        assert_eq!(
+            cmd_dot(PoolKind::Codex, &cfg_path, &s(&["on", "--dot-dir", &dir_str, "--json"]))
+                .await
+                .unwrap(),
+            0
+        );
+        let default_cfg = load_dot_config(&dot_dir).unwrap();
+        assert!(default_cfg.enabled);
+        assert_eq!(default_cfg.transport, DotTransportMode::Ego);
+
+        // Switching to headless embedded tunnel mode works too.
         let code = cmd_dot(
             PoolKind::Codex,
             &cfg_path,
@@ -565,6 +689,8 @@ mod tests {
                 "setup",
                 "--dot-dir",
                 &dir_str,
+                "--mode",
+                "tunnel",
                 "--tunnel-id",
                 "tunnel_cli_01",
                 "--api-key",
@@ -583,6 +709,7 @@ mod tests {
         assert!(is_dot_enabled_in(&dot_dir));
         assert!(has_runtime_api_key(&dot_dir));
         let loaded = load_dot_config(&dot_dir).unwrap();
+        assert_eq!(loaded.transport, DotTransportMode::Tunnel);
         assert_eq!(loaded.tunnel_id.as_deref(), Some("tunnel_cli_01"));
         assert_eq!(loaded.default_dot_model, "gpt-6.1-terra");
         assert_eq!(loaded.default_effort, "max");

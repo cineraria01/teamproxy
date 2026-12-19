@@ -6433,6 +6433,14 @@ async fn codex_dot_post_control(
     path: &'static str,
     payload: Value,
 ) -> Option<Result<teamproxy_server::dot_adapter::DotStatusSnapshot, String>> {
+    codex_dot_post_control_timeout(path, payload, 3000).await
+}
+
+async fn codex_dot_post_control_timeout(
+    path: &'static str,
+    payload: Value,
+    timeout_ms: u64,
+) -> Option<Result<teamproxy_server::dot_adapter::DotStatusSnapshot, String>> {
     let (cfg_path, cfg, _) = codex_dot_dir_from_disk();
     if cfg.client.is_some() {
         return None;
@@ -6441,7 +6449,7 @@ async fn codex_dot_post_control(
     if ctrl.endpoint.is_remote {
         return None;
     }
-    let client = local_http_client(3000)?;
+    let client = local_http_client(timeout_ms)?;
     let resp = apply_control_auth(
         client.post(format!("{}{path}", ctrl.endpoint.base_url)),
         ctrl.endpoint.api_key.as_deref(),
@@ -6493,6 +6501,8 @@ pub async fn codex_dot_save_config(
 ) -> Result<teamproxy_server::dot_adapter::DotStatusSnapshot, String> {
     let payload = json!({
         "enabled": patch.enabled,
+        "transport": patch.transport,
+        "egoProfileId": patch.ego_profile_id,
         "tunnelId": patch.tunnel_id,
         "organizationId": patch.organization_id,
         "apiKey": patch.api_key,
@@ -6516,11 +6526,25 @@ pub async fn codex_dot_save_config(
     .map_err(|e| format!("Dot 설정 저장 작업 실패: {e}"))?
 }
 
+pub async fn codex_dot_probe_ego(
+) -> Result<teamproxy_server::dot_adapter::DotStatusSnapshot, String> {
+    if let Some(res) =
+        codex_dot_post_control_timeout("/teamproxy/dot/ego/probe", json!({}), 50_000).await
+    {
+        return res;
+    }
+    let (_, _, dot_dir) = codex_dot_dir_from_disk();
+    let ctrl = teamproxy_server::dot_adapter::DotController::for_dot_dir(dot_dir);
+    ctrl.probe_ego()
+        .await
+        .map_err(|e| redact_log_line(&e.to_string()))
+}
+
 pub async fn codex_dot_restart_tunnel() -> Result<teamproxy_server::dot_adapter::DotStatusSnapshot, String> {
     if let Some(res) = codex_dot_post_control("/teamproxy/dot/tunnel/restart", json!({})).await {
         return res;
     }
-    Err("로컬 teamcodex 서버가 실행 중일 때만 터널을 재시작할 수 있습니다. 먼저 「서버 시작」을 누르세요.".to_string())
+    Err("로컬 teamcodex 서버가 실행 중일 때만 내장 터널을 재연결할 수 있습니다. 먼저 「서버 시작」을 누르세요.".to_string())
 }
 
 pub async fn codex_dot_reset_owner() -> Result<teamproxy_server::dot_adapter::DotStatusSnapshot, String> {

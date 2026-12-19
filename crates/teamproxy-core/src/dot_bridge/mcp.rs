@@ -297,6 +297,10 @@ impl DotMcpServer {
             Ok(v) => v,
             Err(_) => return Some(rpc_error(Value::Null, -32700, "Parse error", None)),
         };
+        self.handle_value(&msg).await
+    }
+
+    pub async fn handle_value(&self, msg: &Value) -> Option<Value> {
         let Some(obj) = msg.as_object() else {
             return Some(rpc_error(
                 Value::Null,

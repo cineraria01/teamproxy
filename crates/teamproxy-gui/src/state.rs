@@ -1045,6 +1045,9 @@ pub struct CodexDotUi {
     pub cached_enabled: bool,
     pub reading: bool,
     pub saving: bool,
+    pub probing_ego: bool,
+    pub show_advanced_tunnel: bool,
+    pub transport_input: teamproxy_core::dot_bridge::DotTransportMode,
     pub seq: u64,
     pub sync_in_flight: bool,
     pub tunnel_id_input: String,
@@ -1065,6 +1068,9 @@ impl Default for CodexDotUi {
             cached_enabled: false,
             reading: false,
             saving: false,
+            probing_ego: false,
+            show_advanced_tunnel: false,
+            transport_input: teamproxy_core::dot_bridge::DotTransportMode::Ego,
             seq: 0,
             sync_in_flight: false,
             tunnel_id_input: String::new(),
@@ -1087,6 +1093,10 @@ impl CodexDotUi {
             .map_or(self.cached_enabled, |s| s.enabled)
     }
 
+    pub fn selected_transport(&self) -> teamproxy_core::dot_bridge::DotTransportMode {
+        self.transport_input
+    }
+
     pub fn selected_model(&self) -> &str {
         if self.model_input.is_empty() {
             teamproxy_core::dot_bridge::DEFAULT_DOT_MODEL
@@ -1104,7 +1114,7 @@ impl CodexDotUi {
     }
 
     pub fn begin_read(&mut self) -> Option<u64> {
-        if self.reading || self.saving {
+        if self.reading || self.saving || self.probing_ego {
             return None;
         }
         self.seq = self.seq.saturating_add(1);
@@ -1126,6 +1136,10 @@ impl CodexDotUi {
         clear_clean_edits: bool,
     ) {
         self.cached_enabled = snap.enabled;
+        self.transport_input = snap.transport;
+        if snap.transport == teamproxy_core::dot_bridge::DotTransportMode::Tunnel {
+            self.show_advanced_tunnel = true;
+        }
         if clear_clean_edits || !self.tunnel_id_dirty {
             self.tunnel_id_input = snap.tunnel_id.clone().unwrap_or_default();
             self.tunnel_id_dirty = false;
@@ -1380,6 +1394,10 @@ pub enum Message {
     CodexDotStatusLoaded(u64, Box<teamproxy_server::dot_adapter::DotStatusSnapshot>),
     CodexDotEnabledSynced(bool),
     CodexDotToggle(bool),
+    CodexDotProbeEgo,
+    CodexDotProbeFinished(Result<teamproxy_server::dot_adapter::DotStatusSnapshot, String>),
+    CodexDotToggleAdvanced,
+    CodexDotTransportSelected(teamproxy_core::dot_bridge::DotTransportMode),
     CodexDotTunnelIdChanged(String),
     CodexDotOrgIdChanged(String),
     CodexDotApiKeyChanged(String),
@@ -4101,6 +4119,67 @@ impl AppState {
                     Message::CodexDotWriteFinished(res, notice)
                 })
             }
+            Message::CodexDotProbeEgo => {
+                if self.codex_dot.probing_ego || self.codex_dot.saving {
+                    return Task::none();
+                }
+                self.codex_dot.probing_ego = true;
+                self.codex_dot.reading = false;
+                self.codex_dot.seq = self.codex_dot.seq.saturating_add(1);
+                Task::perform(backend::codex_dot_probe_ego(), Message::CodexDotProbeFinished)
+            }
+            Message::CodexDotProbeFinished(result) => {
+                self.codex_dot.probing_ego = false;
+                match result {
+                    Ok(snap) => {
+                        let summary = format!(
+                            "EGO ChatGPT Dot 연결 확인 완료 ({} · {})",
+                            snap.ego_status
+                                .masked_email
+                                .as_deref()
+                                .unwrap_or("로그인 확인됨"),
+                            snap.ego_status.plan.as_deref().unwrap_or("활성"),
+                        );
+                        self.codex_dot.install_snapshot(snap, false);
+                        self.push_toast(summary, false);
+                    }
+                    Err(err) => {
+                        self.push_toast(err, true);
+                    }
+                }
+                Task::none()
+            }
+            Message::CodexDotToggleAdvanced => {
+                self.codex_dot.show_advanced_tunnel = !self.codex_dot.show_advanced_tunnel;
+                Task::none()
+            }
+            Message::CodexDotTransportSelected(mode) => {
+                self.codex_dot.transport_input = mode;
+                if mode == teamproxy_core::dot_bridge::DotTransportMode::Tunnel {
+                    self.codex_dot.show_advanced_tunnel = true;
+                }
+                if self.codex_dot.saving {
+                    return Task::none();
+                }
+                self.codex_dot.saving = true;
+                self.codex_dot.reading = false;
+                self.codex_dot.seq = self.codex_dot.seq.saturating_add(1);
+                let patch = teamproxy_server::dot_adapter::DotConfigPatch {
+                    transport: Some(mode),
+                    ..Default::default()
+                };
+                let notice = match mode {
+                    teamproxy_core::dot_bridge::DotTransportMode::Ego => {
+                        "EGO 브라우저 직결(무설정) 모드로 전환했습니다."
+                    }
+                    teamproxy_core::dot_bridge::DotTransportMode::Tunnel => {
+                        "순수 Rust 내장 터널(서버용) 모드로 전환했습니다."
+                    }
+                };
+                Task::perform(backend::codex_dot_save_config(patch), move |res| {
+                    Message::CodexDotWriteFinished(res, notice)
+                })
+            }
             Message::CodexDotTunnelIdChanged(val) => {
                 self.codex_dot.tunnel_id_input = val;
                 self.codex_dot.tunnel_id_dirty = true;
@@ -4121,16 +4200,42 @@ impl AppState {
                     Some(&self.codex_dot.effort_input),
                     teamproxy_core::dot_bridge::DEFAULT_DOT_EFFORT,
                 );
-                self.codex_dot.model_input = model;
+                self.codex_dot.model_input = model.clone();
                 self.codex_dot.model_dirty = true;
-                self.codex_dot.effort_input = clamped;
+                self.codex_dot.effort_input = clamped.clone();
                 self.codex_dot.effort_dirty = true;
-                Task::none()
+                if self.codex_dot.status.is_none() || self.codex_dot.saving {
+                    return Task::none();
+                }
+                self.codex_dot.saving = true;
+                self.codex_dot.reading = false;
+                self.codex_dot.seq = self.codex_dot.seq.saturating_add(1);
+                let patch = teamproxy_server::dot_adapter::DotConfigPatch {
+                    default_dot_model: Some(model),
+                    default_effort: Some(clamped),
+                    ..Default::default()
+                };
+                Task::perform(backend::codex_dot_save_config(patch), |res| {
+                    Message::CodexDotWriteFinished(res, "기본 서브레인 모델을 변경했습니다.")
+                })
             }
             Message::CodexDotEffortSelected(eff) => {
-                self.codex_dot.effort_input = eff;
+                self.codex_dot.effort_input = eff.clone();
                 self.codex_dot.effort_dirty = true;
-                Task::none()
+                if self.codex_dot.status.is_none() || self.codex_dot.saving {
+                    return Task::none();
+                }
+                self.codex_dot.saving = true;
+                self.codex_dot.reading = false;
+                self.codex_dot.seq = self.codex_dot.seq.saturating_add(1);
+                let patch = teamproxy_server::dot_adapter::DotConfigPatch {
+                    default_dot_model: Some(self.codex_dot.selected_model().to_string()),
+                    default_effort: Some(eff),
+                    ..Default::default()
+                };
+                Task::perform(backend::codex_dot_save_config(patch), |res| {
+                    Message::CodexDotWriteFinished(res, "기본 추론 강도를 변경했습니다.")
+                })
             }
             Message::CodexDotSaveConfig => {
                 if self.codex_dot.saving {
@@ -4141,6 +4246,8 @@ impl AppState {
                 self.codex_dot.seq = self.codex_dot.seq.saturating_add(1);
                 let patch = teamproxy_server::dot_adapter::DotConfigPatch {
                     enabled: None,
+                    transport: Some(self.codex_dot.selected_transport()),
+                    ego_profile_id: None,
                     tunnel_id: Some(self.codex_dot.tunnel_id_input.clone()),
                     organization_id: Some(self.codex_dot.org_id_input.clone()),
                     api_key: (!self.codex_dot.api_key_input.trim().is_empty())
@@ -4179,7 +4286,7 @@ impl AppState {
                 self.codex_dot.reading = false;
                 self.codex_dot.seq = self.codex_dot.seq.saturating_add(1);
                 Task::perform(backend::codex_dot_restart_tunnel(), |res| {
-                    Message::CodexDotWriteFinished(res, "tunnel-client 재시작을 요청했습니다.")
+                    Message::CodexDotWriteFinished(res, "순수 Rust 내장 터널 재연결을 요청했습니다.")
                 })
             }
             Message::CodexDotResetOwner => {

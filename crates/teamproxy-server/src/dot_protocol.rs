@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 
 use teamproxy_core::config::now_ms;
 use teamproxy_core::dot_bridge::{
-    resolve_dot_spec, DotBridgeConfig, DotToolCall, DotToolSchema, DotTurnReply, ResolvedDotSpec,
-    TurnSubmission,
+    resolve_dot_spec, DotBridgeConfig, DotToolCall, DotToolSchema, DotTransportMode, DotTurnReply,
+    ResolvedDotSpec, TurnSubmission,
 };
 
 const MAX_INLINE_PROMPT_CHARS: usize = 42_000;
@@ -285,6 +285,7 @@ fn middle_truncate(text: &str, max_chars: usize) -> String {
 }
 
 fn build_dot_prompt(
+    transport: DotTransportMode,
     spec: &ResolvedDotSpec,
     system_text: &str,
     turns: &[String],
@@ -296,34 +297,78 @@ fn build_dot_prompt(
             "[TeamCodex -> ChatGPT Dot Turn]\nSub-lane spec: model={}, reasoning_effort={}, task_name={}, fork_turns=\"{}\"",
             spec.dot_model, spec.reasoning_effort, spec.task_name, spec.fork_turns
         ),
-        "SESSION ISOLATION: Use ONLY the instructions, conversation, and tool outputs in THIS turn (or gjc_context for this seq). Ignore unrelated earlier Dot chat topics.".to_string(),
+        match transport {
+            DotTransportMode::Ego => "SESSION ISOLATION: Answer ONLY the instructions, conversation, and tool outputs inside THIS message. Ignore unrelated earlier topics in the Dot chat room.".to_string(),
+            DotTransportMode::Tunnel => "SESSION ISOLATION: Use ONLY the instructions, conversation, and tool outputs in THIS turn (or gjc_context for this seq). Ignore unrelated earlier Dot chat topics.".to_string(),
+        },
     ];
 
     if !tools.is_empty() && tool_choice != "none" {
-        let mut catalog = vec![
-            "HOST TOOLS AVAILABLE (mode=\"tools\"): When you need local file reads, edits/patches, or shell commands, answer via `gjc_send(reply_to=<seq>, tool_calls=[{\"name\": \"...\", \"arguments\": {...}}])` and immediately call `gjc_receive(after_seq=<returned_seq>, wait_seconds=20)` to continue with the host tool output in the same run.".to_string(),
-        ];
-        for t in tools.iter().take(32) {
-            let short_desc: String = t.description.chars().take(140).collect();
-            catalog.push(format!("- {}: {}", t.name, short_desc));
+        match transport {
+            DotTransportMode::Ego => {
+                let mut catalog = vec![
+                    "HOST TOOLS AVAILABLE (local TeamCodex client tools):\n\
+                     - When you need one or more local host tools (file reads, `apply_patch` edits, shell commands, etc.), emit a fenced block in this EXACT format:\n\
+                     ```teamproxy-tool-calls\n\
+                     {\"tool_calls\":[{\"name\":\"<tool_name>\",\"arguments\":{...}}]}\n\
+                     ```\n\
+                     - Do NOT run local host tools inside your cloud container; output the `teamproxy-tool-calls` block so the local TeamCodex client runs them and returns `[tool_output ...]` on the next turn.\n\
+                     - When no host tool call is needed, answer directly in plain text without a `teamproxy-tool-calls` block."
+                        .to_string(),
+                ];
+                for t in tools.iter().take(32) {
+                    let short_desc: String = t.description.chars().take(160).collect();
+                    let schema_compact = serde_json::to_string(&t.parameters)
+                        .unwrap_or_else(|_| "{}".to_string());
+                    let short_schema = middle_truncate(&schema_compact, 600);
+                    catalog.push(format!(
+                        "- {} — {}\n  parameters: {}",
+                        t.name, short_desc, short_schema
+                    ));
+                }
+                if tools.len() > 32 {
+                    catalog.push(format!("... (+{} more tools)", tools.len() - 32));
+                }
+                if tool_choice != "auto" {
+                    catalog.push(format!("Requested tool_choice: {tool_choice}"));
+                }
+                header.push(catalog.join("\n"));
+            }
+            DotTransportMode::Tunnel => {
+                let mut catalog = vec![
+                    "HOST TOOLS AVAILABLE (mode=\"tools\"): When you need local file reads, edits/patches, or shell commands, answer via `gjc_send(reply_to=<seq>, tool_calls=[{\"name\": \"...\", \"arguments\": {...}}])` and immediately call `gjc_receive(after_seq=<returned_seq>, wait_seconds=20)` to continue with the host tool output in the same run.".to_string(),
+                ];
+                for t in tools.iter().take(32) {
+                    let short_desc: String = t.description.chars().take(140).collect();
+                    catalog.push(format!("- {}: {}", t.name, short_desc));
+                }
+                if tools.len() > 32 {
+                    catalog.push(format!(
+                        "... (+{} more tools; inspect full schemas via gjc_context(seq=<seq>, part=\"tools\"))",
+                        tools.len() - 32
+                    ));
+                }
+                if tool_choice != "auto" {
+                    catalog.push(format!("Requested tool_choice: {tool_choice}"));
+                }
+                header.push(catalog.join("\n"));
+            }
         }
-        if tools.len() > 32 {
-            catalog.push(format!(
-                "... (+{} more tools; inspect full schemas via gjc_context(seq=<seq>, part=\"tools\"))",
-                tools.len() - 32
-            ));
-        }
-        if tool_choice != "auto" {
-            catalog.push(format!("Requested tool_choice: {tool_choice}"));
-        }
-        header.push(catalog.join("\n"));
     }
 
     if !system_text.trim().is_empty() {
-        let sys_excerpt = middle_truncate(system_text.trim(), 4_000);
-        header.push(format!(
-            "[System Instructions (full text in gjc_context part=\"system\")]\n{sys_excerpt}"
-        ));
+        let sys_cap = match transport {
+            DotTransportMode::Ego => 8_000,
+            DotTransportMode::Tunnel => 4_000,
+        };
+        let sys_excerpt = middle_truncate(system_text.trim(), sys_cap);
+        let label = match transport {
+            DotTransportMode::Ego => "[System Instructions]",
+            DotTransportMode::Tunnel => {
+                "[System Instructions (full text in gjc_context part=\"system\")]"
+            }
+        };
+        header.push(format!("{label}\n{sys_excerpt}"));
     }
 
     let prefix = header.join("\n\n");
@@ -342,10 +387,16 @@ fn build_dot_prompt(
     selected_rev.reverse();
     let skipped = turns.len().saturating_sub(selected_rev.len());
     let conv_block = if skipped > 0 {
-        format!(
-            "...[{skipped} earlier items omitted; full history in gjc_context(seq=<seq>, part=\"messages\")]...\n\n{}",
-            selected_rev.join("\n\n")
-        )
+        match transport {
+            DotTransportMode::Ego => format!(
+                "...[{skipped} earlier items omitted]...\n\n{}",
+                selected_rev.join("\n\n")
+            ),
+            DotTransportMode::Tunnel => format!(
+                "...[{skipped} earlier items omitted; full history in gjc_context(seq=<seq>, part=\"messages\")]...\n\n{}",
+                selected_rev.join("\n\n")
+            ),
+        }
     } else {
         selected_rev.join("\n\n")
     };
@@ -484,7 +535,14 @@ pub fn parse_responses_request(
     let mode = if tools.is_empty() { "agent" } else { "tools" }.to_string();
     let system_text = system_parts.join("\n\n");
     let full_messages_text = turns.join("\n\n");
-    let prompt_text = build_dot_prompt(&spec, &system_text, &turns, &tools, &tool_choice);
+    let prompt_text = build_dot_prompt(
+        cfg.transport,
+        &spec,
+        &system_text,
+        &turns,
+        &tools,
+        &tool_choice,
+    );
     let estimated_input_tokens = ((prompt_text.len() / 4) as u64).max(1);
 
     Ok(ParsedDotRequest {
@@ -616,7 +674,14 @@ pub fn parse_chat_completions_request(
     let mode = if tools.is_empty() { "agent" } else { "tools" }.to_string();
     let system_text = system_parts.join("\n\n");
     let full_messages_text = turns.join("\n\n");
-    let prompt_text = build_dot_prompt(&spec, &system_text, &turns, &tools, &tool_choice);
+    let prompt_text = build_dot_prompt(
+        cfg.transport,
+        &spec,
+        &system_text,
+        &turns,
+        &tools,
+        &tool_choice,
+    );
     let estimated_input_tokens = ((prompt_text.len() / 4) as u64).max(1);
 
     Ok(ParsedDotRequest {

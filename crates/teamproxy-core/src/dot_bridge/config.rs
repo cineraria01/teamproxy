@@ -46,6 +46,36 @@ fn default_turn_timeout_secs() -> u64 {
     DEFAULT_TURN_TIMEOUT_SECS
 }
 
+/// How `teamcodex` reaches the user's personal ChatGPT Dot when Dot mode is checked ON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DotTransportMode {
+    /// Zero-setup default: talks directly to the user's signed-in `ego-browser` ChatGPT Dot page
+    /// (`https://chatgpt.com/dots/<id>`) without Tunnel ID, API key, Connectors, or `tunnel-client`.
+    #[default]
+    Ego,
+    /// Headless / server option: pure-Rust built-in OpenAI Secure MCP Tunnel poller (`GET /poll` +
+    /// `POST /response` -> in-memory `DotMcpServer`), requiring zero external `tunnel-client` install.
+    Tunnel,
+}
+
+impl DotTransportMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ego => "ego",
+            Self::Tunnel => "tunnel",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ego" | "browser" | "web" => Ok(Self::Ego),
+            "tunnel" | "mcp" => Ok(Self::Tunnel),
+            other => bail!("알 수 없는 Dot 연결 모드입니다: {other} (지원: ego, tunnel)"),
+        }
+    }
+}
+
 /// On-disk settings for `teamcodex`'s ChatGPT Dot mode (`<dot_dir>/config.json`).
 ///
 /// When `enabled` is `true`, `teamcodex` stops using Codex OAuth accounts/upstreams and routes all
@@ -55,6 +85,10 @@ fn default_turn_timeout_secs() -> u64 {
 pub struct DotBridgeConfig {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
+    pub transport: DotTransportMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ego_profile_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -82,6 +116,8 @@ impl Default for DotBridgeConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            transport: DotTransportMode::Ego,
+            ego_profile_id: None,
             tunnel_id: None,
             organization_id: None,
             control_plane_base_url: None,
@@ -98,6 +134,7 @@ impl Default for DotBridgeConfig {
 
 impl DotBridgeConfig {
     pub fn normalized(mut self) -> Self {
+        self.ego_profile_id = clean_opt_token(self.ego_profile_id.as_deref());
         self.tunnel_id = clean_opt_token(self.tunnel_id.as_deref());
         self.organization_id = clean_opt_token(self.organization_id.as_deref());
         self.control_plane_base_url = clean_opt_token(self.control_plane_base_url.as_deref());
@@ -280,9 +317,14 @@ pub fn clear_runtime_api_key(dot_dir: &Path) -> Result<bool> {
 
 /// Whether a non-empty `<dot_dir>/runtime.key` is configured (never returns the secret).
 pub fn has_runtime_api_key(dot_dir: &Path) -> bool {
-    fs::read_to_string(runtime_api_key_path(dot_dir))
-        .ok()
-        .is_some_and(|s| !s.trim().is_empty())
+    read_runtime_api_key(dot_dir).is_some()
+}
+
+/// Read the trimmed `<dot_dir>/runtime.key` for the built-in Rust tunnel poller (never logged).
+pub fn read_runtime_api_key(dot_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(runtime_api_key_path(dot_dir)).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 fn yaml_double_quote(raw: &str) -> String {

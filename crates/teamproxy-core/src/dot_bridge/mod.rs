@@ -1,22 +1,31 @@
-//! ChatGPT Dot ("Dotjjonku") bridge core for `teamcodex` over OpenAI's official Secure MCP Tunnel.
-//!
-//! When enabled (`config.json` `enabled: true`), `teamcodex` stops using Codex OAuth accounts and
-//! routes all Codex CLI (`/codex/responses`) and BYOK (`/byok/v1/*`) traffic exclusively through
-//! the user's personal ChatGPT Dot conversation via `tunnel-client` + Standard Webhooks MCP Events.
+//! ChatGPT Dot bridge core for `teamcodex`:
+//! - **Default (`DotTransportMode::Ego`)**: zero-setup in-browser bridge talking directly to the
+//!   user's signed-in EGO browser ChatGPT Dot page (`https://chatgpt.com/dots/<id>`), requiring no
+//!   Tunnel ID, API key, Connectors setup, bootstrap prompt, or `tunnel-client` binary.
+//! - **Headless (`DotTransportMode::Tunnel`)**: pure-Rust built-in OpenAI Secure MCP Tunnel client
+//!   (`tunnel_poller.rs`) + Standard Webhooks MCP Events (`gjc.message.created`), also requiring
+//!   zero external `tunnel-client` installation.
 
 pub mod config;
+pub mod ego_dot;
 pub mod events;
 pub mod mcp;
 pub mod redact;
 pub mod spec;
 pub mod spool;
+pub mod tunnel_poller;
 
 pub use config::{
     clear_runtime_api_key, default_dot_dir, dot_config_path, has_runtime_api_key,
-    is_dot_enabled_in, load_dot_config, render_tunnel_yaml, resolve_dot_dir,
+    is_dot_enabled_in, load_dot_config, read_runtime_api_key, render_tunnel_yaml, resolve_dot_dir,
     runtime_api_key_path, save_dot_config, save_runtime_api_key, set_dot_enabled, spool_dir,
-    tunnel_yaml_path, validate_identifier, DotBridgeConfig, DEFAULT_CONTROL_PLANE_URL,
-    DEFAULT_TUNNEL_HEALTH_PORT, DEFAULT_TURN_TIMEOUT_SECS, DOT_DIR_ENV,
+    tunnel_yaml_path, validate_identifier, DotBridgeConfig, DotTransportMode,
+    DEFAULT_CONTROL_PLANE_URL, DEFAULT_TUNNEL_HEALTH_PORT, DEFAULT_TURN_TIMEOUT_SECS, DOT_DIR_ENV,
+};
+pub use ego_dot::{
+    ego_status_path, execute_ego_dot_turn, execute_ego_dot_turn_with_bin, load_ego_dot_status,
+    parse_ego_dot_reply, probe_ego_dot, probe_ego_dot_with_bin, save_ego_dot_status, EgoDotStatus,
+    CHATGPT_HOME_URL, DOT_EGO_SPACE_NAME,
 };
 pub use events::{
     events_catalog_json, iso_utc_from_ms, sign_standard_webhook, DeliveryOutcome,
@@ -32,6 +41,9 @@ pub use spec::{
 pub use spool::{
     BridgeSpool, DotToolCall, DotToolSchema, DotTurnReply, SpoolHealthSummary, SubmittedTurn,
     TurnSubmission,
+};
+pub use tunnel_poller::{
+    parse_response_timeout, run_embedded_tunnel, EmbeddedTunnelConfig, EmbeddedTunnelStatus,
 };
 
 pub const TUNNEL_CLIENT_RELEASES_URL: &str =
