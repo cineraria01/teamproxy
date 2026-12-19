@@ -1285,12 +1285,13 @@ async fn resolve_local_control_with(
     local_control(cfg, cfg_port, check)
 }
 
-/// The local control target on `port`; it carries `proxy.apiKey` only when `identity` is
-/// [`IdentityCheck::Proven`], or [`IdentityCheck::NotNeeded`] on the 2.0.40 PID-alive rule.
+/// The local control target on `port` — the only place `proxy.apiKey` is attached: when
+/// `identity` is [`IdentityCheck::Proven`], or [`IdentityCheck::NotNeeded`] on the 2.0.40
+/// PID-alive rule.
 fn local_control(cfg: &TeamProxyConfig, port: u16, identity: IdentityCheck) -> LocalControl {
     let mut endpoint = pool_endpoint_for_port(cfg, port);
-    if !matches!(identity, IdentityCheck::Proven | IdentityCheck::NotNeeded) {
-        endpoint.api_key = None;
+    if matches!(identity, IdentityCheck::Proven | IdentityCheck::NotNeeded) {
+        endpoint.api_key = cfg.proxy.api_key.clone().filter(|k| !k.is_empty());
     }
     LocalControl { port, endpoint }
 }
@@ -1335,8 +1336,8 @@ fn port_taken_outcome(
     }
 }
 
-/// Control endpoint for an already-resolved local `port` (callers that also need the port use
-/// this so `.server.json` is read and its PID probed only once).
+/// Control endpoint for `port`: a remote-client pool's URL and token, or the local port with no
+/// key — `proxy.apiKey` is attached only by [`local_control`] after the identity check.
 fn pool_endpoint_for_port(cfg: &TeamProxyConfig, port: u16) -> PoolControlEndpoint {
     if let Some(ref client) = cfg.client {
         let url = client.url.trim().trim_end_matches('/');
@@ -1350,7 +1351,7 @@ fn pool_endpoint_for_port(cfg: &TeamProxyConfig, port: u16) -> PoolControlEndpoi
     }
     PoolControlEndpoint {
         base_url: format!("http://127.0.0.1:{port}"),
-        api_key: cfg.proxy.api_key.clone(),
+        api_key: None,
         is_remote: false,
     }
 }
@@ -2697,7 +2698,17 @@ async fn probe_single_pool(
     now: i64,
     shared: Option<&SharedByokConfig>,
 ) -> (PoolOverview, Option<PoolDetailSnapshot>) {
-    let cfg_path = get_config_path(Some(pool));
+    probe_single_pool_at(pool, &get_config_path(Some(pool)), detailed, now, shared).await
+}
+
+async fn probe_single_pool_at(
+    pool: PoolKind,
+    cfg_path: &Path,
+    detailed: bool,
+    now: i64,
+    shared: Option<&SharedByokConfig>,
+) -> (PoolOverview, Option<PoolDetailSnapshot>) {
+    let cfg_path = cfg_path.to_path_buf();
     let cfg = load_config(&cfg_path)
         .ok()
         .flatten()
@@ -3431,11 +3442,19 @@ fn saved_suffix(outcome: SyncOutcome) -> &'static str {
 // ── Account Operations ───────────────────────────────────────────────────
 
 pub async fn account_use(pool: PoolKind, n: usize, name: String) -> Result<String, String> {
-    let cfg_path = get_config_path(Some(pool));
-    let cfg = load_config(&cfg_path)
+    account_use_at(&get_config_path(Some(pool)), pool, n, name).await
+}
+
+async fn account_use_at(
+    cfg_path: &Path,
+    pool: PoolKind,
+    n: usize,
+    name: String,
+) -> Result<String, String> {
+    let cfg = load_config(cfg_path)
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-    let ep = resolve_pool_endpoint(&cfg_path, &cfg).await;
+    let ep = resolve_pool_endpoint(cfg_path, &cfg).await;
     let timeout = if ep.is_remote { 5000 } else { 2000 };
     let client = local_http_client(timeout).ok_or_else(|| "HTTP 클라이언트 생성 실패".to_string())?;
     let resp = apply_control_auth(
@@ -6666,6 +6685,70 @@ mod tests {
             ("200 OK", body.to_string())
         })
         .await
+    }
+
+    /// Only the identity check attaches `proxy.apiKey`: the endpoint builder never does.
+    #[test]
+    fn pool_endpoint_for_port_never_attaches_local_proxy_key() {
+        let cfg = identity_test_config(3456, Some(LOCAL_KEY));
+        let ep = pool_endpoint_for_port(&cfg, 3456);
+        assert!(!ep.is_remote);
+        assert_eq!(ep.api_key, None);
+    }
+
+    /// Save a pool config with [`LOCAL_KEY`] on `port` at `cfg_path`.
+    fn save_identity_config(cfg_path: &Path, port: u16) {
+        let cfg = identity_test_config(port, Some(LOCAL_KEY));
+        teamproxy_core::config::save_config_atomic(cfg_path, &cfg).unwrap();
+    }
+
+    /// Requests `port` received whose text contains every one of `needles`.
+    fn requests_with(port: &RecordingPort, needles: &[&str]) -> usize {
+        let reqs = port.requests();
+        reqs.iter()
+            .filter(|r| needles.iter().all(|n| r.contains(n)))
+            .count()
+    }
+
+    /// The real 2-second sync entry (`probe_single_pool`) sends the key only to a proven server.
+    #[tokio::test]
+    async fn probe_single_pool_sends_key_only_after_proof() {
+        let (_dir, cfg_path) = identity_temp_cfg("id-probe-pool");
+        let squatter = identity_404_port().await;
+        save_identity_config(&cfg_path, squatter.port);
+        let (overview, detail) =
+            probe_single_pool_at(PoolKind::Anthropic, &cfg_path, true, now_ms(), None).await;
+        assert_eq!(overview.port, squatter.port);
+        assert!(detail.is_some());
+        squatter.assert_never_saw_key();
+
+        let server = honest_port(STATE_LIFE).await;
+        write_test_state(&cfg_path, std::process::id(), server.port, Some(1));
+        let (overview, _) =
+            probe_single_pool_at(PoolKind::Anthropic, &cfg_path, true, now_ms(), None).await;
+        assert!(overview.running);
+        let key_header = format!("x-api-key: {}", LOCAL_KEY.to_lowercase());
+        let keyed = requests_with(&server, &[&key_header]);
+        assert!(keyed >= 1, "{:?}", server.requests());
+    }
+
+    /// A control action (`account_use`) sends the key only to a proven server.
+    #[tokio::test]
+    async fn account_use_control_sends_key_only_after_proof() {
+        let use_path = "/teamproxy/accounts/1/use";
+        let (_dir, cfg_path) = identity_temp_cfg("id-account-use");
+        let squatter = identity_404_port().await;
+        save_identity_config(&cfg_path, squatter.port);
+        let _ = account_use_at(&cfg_path, PoolKind::Anthropic, 1, "a".to_string()).await;
+        assert_eq!(requests_with(&squatter, &[use_path]), 1);
+        squatter.assert_never_saw_key();
+
+        let server = honest_port(STATE_LIFE).await;
+        write_test_state(&cfg_path, std::process::id(), server.port, Some(1));
+        let used = account_use_at(&cfg_path, PoolKind::Anthropic, 1, "a".to_string()).await;
+        assert!(used.is_ok(), "{used:?}");
+        let key_header = format!("x-api-key: {}", LOCAL_KEY.to_lowercase());
+        assert_eq!(requests_with(&server, &[use_path, &key_header]), 1);
     }
 
     /// The run a proof-advertising `.server.json` names is gone (nothing listens on its port):
