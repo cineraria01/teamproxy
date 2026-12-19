@@ -3728,3 +3728,39 @@ fn doctor_checks_every_pool_file_when_pools_disagree() {
         "{checks:?}"
     );
 }
+
+/// audit atq9pwf 낮음 11: install reports (and prepares) the file the *installed* pool's server
+/// opens — its own config, or a default config when it has none — never another pool's
+/// `sharedByokConfig`, whose key would get a 401 from this pool.
+#[test]
+fn install_reports_the_installed_pools_own_server_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let x = home.join("x");
+    let default_file = home.join(".config").join("teamproxy-byok.json");
+    let p_file = home.join("p").join("teamproxy-byok.json");
+    let mut codex = TeamProxyConfig::create_default(PoolKind::Codex);
+    codex.shared_byok_config = Some(p_file.to_string_lossy().into_owned());
+    save_config_atomic(&x.join("teamcodex.json"), &codex).unwrap();
+
+    let out = run_isolated(&mut byok_location_cmd(
+        home,
+        &[
+            "install",
+            "--no-clis",
+            "--pools",
+            "claude",
+            "--bin-dir",
+            home.join("bin").to_str().unwrap(),
+            "--config-dir",
+            x.to_str().unwrap(),
+            "--json",
+        ],
+    ));
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    // claude has no config in X: its server starts from a default config → the default file.
+    assert_eq!(j["sharedByok"]["path"], default_file.to_string_lossy().as_ref(), "{j}");
+    assert!(default_file.exists());
+    assert!(!p_file.exists(), "codex's file is not install's to create");
+}
