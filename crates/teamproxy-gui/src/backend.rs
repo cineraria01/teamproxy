@@ -1197,11 +1197,13 @@ struct LocalControl {
 }
 
 /// Challenge the server on `127.0.0.1:port` (`GET /teamproxy/identity`, no key) and check that
-/// its answer proves `api_key` for this nonce and port. One loopback request, no process spawn.
+/// its answer proves `api_key` for this nonce and port — and, when `.server.json` names the run
+/// (`expected_lifecycle`), that it is that run. One loopback request, no process spawn.
 async fn prove_server_identity(
     client: Option<&reqwest::Client>,
     port: u16,
     api_key: &str,
+    expected_lifecycle: Option<&str>,
 ) -> IdentityCheck {
     let Some(client) = client else {
         return IdentityCheck::Unproven;
@@ -1222,15 +1224,17 @@ async fn prove_server_identity(
                 && proof.len() == 64
                 && proof.bytes().all(|c| c.is_ascii_hexdigit())
         });
-    match answer {
-        Some((lifecycle_id, proof))
-            if verify_identity_proof(api_key, &nonce, lifecycle_id, port, proof) =>
-        {
-            IdentityCheck::Proven
-        }
-        Some(_) => IdentityCheck::KeyMismatch,
-        None => IdentityCheck::Unproven,
+    let Some((lifecycle_id, proof)) = answer else {
+        return IdentityCheck::Unproven;
+    };
+    if !verify_identity_proof(api_key, &nonce, lifecycle_id, port, proof) {
+        return IdentityCheck::KeyMismatch;
     }
+    // Our key, but not the run `.server.json` advertises: not the server the state names.
+    if expected_lifecycle.is_some_and(|expected| expected != lifecycle_id) {
+        return IdentityCheck::Unproven;
+    }
+    IdentityCheck::Proven
 }
 
 /// The local control target of a pool and whether it may carry `proxy.apiKey`.
@@ -1257,13 +1261,19 @@ async fn resolve_local_control_with(
             endpoint: pool_endpoint_for_port(cfg, port),
         };
     };
-    let (port, needs_proof) = match &state {
-        Some(st) if st.identity_proof.is_some() && st.port > 0 => (st.port, true),
-        Some(st) if st.pid > 0 && st.port > 0 && is_alive(st.pid) => (st.port, false),
-        _ => (cfg.effective_port(), true),
+    // (port, needs proof, the run the proof must come from)
+    let (port, needs_proof, expected_lifecycle) = match &state {
+        Some(st) if st.identity_proof.is_some() && st.port > 0 => {
+            (st.port, true, st.lifecycle_id.as_deref())
+        }
+        Some(st) if st.pid > 0 && st.port > 0 && is_alive(st.pid) => (st.port, false, None),
+        _ => (cfg.effective_port(), true, None),
     };
     let mut endpoint = pool_endpoint_for_port(cfg, port);
-    if needs_proof && prove_server_identity(client, port, api_key).await != IdentityCheck::Proven {
+    if needs_proof
+        && prove_server_identity(client, port, api_key, expected_lifecycle).await
+            != IdentityCheck::Proven
+    {
         endpoint.api_key = None;
     }
     LocalControl { port, endpoint }
@@ -3084,7 +3094,7 @@ pub async fn server_start(pool: PoolKind) -> Result<String, String> {
         let client = local_http_client(600);
         let api_key = cfg.proxy.api_key.clone().filter(|k| !k.is_empty());
         let identity = match api_key.as_deref() {
-            Some(key) => prove_server_identity(client.as_ref(), port, key).await,
+            Some(key) => prove_server_identity(client.as_ref(), port, key, None).await,
             None => IdentityCheck::NotNeeded,
         };
         let local_ep = PoolControlEndpoint {
@@ -6569,7 +6579,7 @@ mod tests {
                 provider: "anthropic".to_string(),
                 started_at: "2026-12-19T00:00:00Z".to_string(),
                 start_token: None,
-                lifecycle_id: Some("state-life".to_string()),
+                lifecycle_id: Some(STATE_LIFE.to_string()),
                 config_path: Some(cfg_path.to_string_lossy().to_string()),
                 supervision: None,
                 identity_proof,
@@ -6620,6 +6630,43 @@ mod tests {
         RecordingPort::start(|_, path| status_or(("404 Not Found", "{}".to_string()), path)).await
     }
 
+    /// The lifecycle id [`write_test_state`] records.
+    const STATE_LIFE: &str = "state-life";
+
+    /// An honest current server of run `lifecycle_id`: proves [`LOCAL_KEY`] for its port.
+    async fn honest_port(lifecycle_id: &'static str) -> RecordingPort {
+        RecordingPort::start(move |port, path| {
+            if !path.starts_with("/teamproxy/identity") {
+                return ("200 OK", LIVE_STATUS.to_string());
+            }
+            let nonce = nonce_of(path);
+            let proof = teamproxy_core::server_identity::identity_proof(
+                LOCAL_KEY,
+                nonce,
+                lifecycle_id,
+                port,
+            );
+            let body = json!({ "lifecycleId": lifecycle_id, "proof": proof });
+            ("200 OK", body.to_string())
+        })
+        .await
+    }
+
+    /// A valid proof from a run other than the one `.server.json` names is not trusted.
+    #[tokio::test]
+    async fn proof_from_another_run_than_state_file_is_not_trusted() {
+        let (_dir, cfg_path) = identity_temp_cfg("id-other-run");
+        let server = honest_port("another-run").await;
+        write_test_state(&cfg_path, std::process::id(), server.port, Some(1));
+        let cfg = identity_test_config(teamproxy_testkit::closed_port(), Some(LOCAL_KEY));
+
+        let (ctl, _) = sync_tick(&cfg_path, &cfg, &AliveProbe::new(true)).await;
+        assert_eq!(ctl.port, server.port);
+        assert_eq!(ctl.endpoint.api_key, None);
+        assert_eq!(server.identity_requests(), 1);
+        server.assert_never_saw_key();
+    }
+
     fn identity_temp_cfg(tag: &str) -> (TempDirGuard, PathBuf) {
         let dir = unique_temp_dir(tag);
         let cfg_path = dir.join("teamclaude.json");
@@ -6628,7 +6675,7 @@ mod tests {
 
     /// What `port` proves for [`LOCAL_KEY`] on a fresh challenge.
     async fn prove_local_key(port: u16) -> IdentityCheck {
-        prove_server_identity(local_http_client(1500).as_ref(), port, LOCAL_KEY).await
+        prove_server_identity(local_http_client(1500).as_ref(), port, LOCAL_KEY, None).await
     }
 
     #[tokio::test]
@@ -6736,24 +6783,8 @@ mod tests {
     #[tokio::test]
     async fn two_sync_ticks_spawn_no_process_identity_check() {
         let (_dir, cfg_path) = identity_temp_cfg("id-two-ticks");
-        // An honest new server: proves the key and answers status only with it.
-        let server = RecordingPort::start(|port, path| {
-            if path.starts_with("/teamproxy/identity") {
-                let proof = teamproxy_core::server_identity::identity_proof(
-                    LOCAL_KEY,
-                    nonce_of(path),
-                    "life-2",
-                    port,
-                );
-                (
-                    "200 OK",
-                    json!({ "lifecycleId": "life-2", "proof": proof }).to_string(),
-                )
-            } else {
-                ("200 OK", LIVE_STATUS.to_string())
-            }
-        })
-        .await;
+        // An honest new server: the run `.server.json` names, proving the key.
+        let server = honest_port(STATE_LIFE).await;
         write_test_state(&cfg_path, std::process::id(), server.port, Some(1));
         let cfg = identity_test_config(teamproxy_testkit::closed_port(), Some(LOCAL_KEY));
 
