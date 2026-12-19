@@ -740,6 +740,7 @@ impl AccountsRegistry {
                         }
                     }
                     if let Some(u) = account.usage.as_mut() {
+                        u.carry_unresolved_limit_from(prev);
                         u.settle_unresolved_limit(check_now);
                     }
                 }
@@ -863,6 +864,7 @@ impl AccountsRegistry {
                 update.usage.quota_limited_scope = prev_quota.1;
                 update.usage.quota_recorded_at_ms = prev_quota.2;
             }
+            update.usage.carry_unresolved_limit_from(prev);
             update.usage.settle_unresolved_limit(checked_ms);
             acc.usage = Some(update.usage);
             if let Some((status, reason)) = update.health {

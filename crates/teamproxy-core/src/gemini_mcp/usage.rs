@@ -1022,11 +1022,15 @@ impl AccountUsage {
             self.quota_limited_scope = prev.quota_limited_scope;
             self.quota_recorded_at_ms = prev.quota_recorded_at_ms;
         }
-        // The unresolved-limit mark is not a measurement: a fresh reading never carries one, so
-        // keep the previous mark unless this snapshot sets its own (newer) one.
+    }
+
+    /// Keep `stored`'s unresolved-limit mark unless this update sets its own (newer) one. The
+    /// mark is not a measurement, so only the registry copy on disk (never a turn-start
+    /// snapshot, which may predate a user toggle) is carried over.
+    pub fn carry_unresolved_limit_from(&mut self, stored: &AccountUsage) {
         if self.unresolved_limit_at_ms.is_none() {
-            self.unresolved_limit_at_ms = prev.unresolved_limit_at_ms;
-            self.unresolved_limit_signal = prev.unresolved_limit_signal.clone();
+            self.unresolved_limit_at_ms = stored.unresolved_limit_at_ms;
+            self.unresolved_limit_signal = stored.unresolved_limit_signal.clone();
         }
     }
 
