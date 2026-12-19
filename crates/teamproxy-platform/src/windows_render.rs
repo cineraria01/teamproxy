@@ -202,6 +202,12 @@ pub(crate) fn server_cmd_program(cmd: &str, host: &dyn CmdHost) -> Option<PathBu
     (!program.is_empty()).then(|| PathBuf::from(program))
 }
 
+/// cmd can start `program`: a real file, not spelled with the `\\?\` verbatim prefix (cmd answers
+/// "The system cannot find the path specified." for that — measured with 2.0.40's `.cmd`).
+pub(crate) fn cmd_can_start(program: &Path, host: &dyn CmdHost) -> bool {
+    !program.to_string_lossy().starts_with(r"\\?\") && host.is_file(program)
+}
+
 /// The `LOG` path of `cmd` as cmd expands it, or `fallback` when it has none or it cannot be known
 /// (a variable form like `%LOCALAPPDATA%\…` is never taken as a literal, relative path).
 pub(crate) fn resolve_handover_log_path(cmd: &str, fallback: &Path, host: &dyn CmdHost) -> PathBuf {
@@ -232,7 +238,7 @@ pub(crate) fn plan_server_cmd(
     config: &ServiceConfig,
     host: &dyn CmdHost,
 ) -> ServerCmdPlan {
-    let runs_a_file = |cmd: &str| server_cmd_program(cmd, host).is_some_and(|p| host.is_file(&p));
+    let runs_a_file = |cmd: &str| server_cmd_program(cmd, host).is_some_and(|p| cmd_can_start(&p, host));
     if let Some(old) = existing {
         if server_exec_line(old).is_none() {
             return ServerCmdPlan::Leave(Some(
@@ -1851,6 +1857,10 @@ if exist \"%LOG%\" for %%F in (\"%LOG%\") do if %%~zF GTR 10485760 move /y \"%LO
     const RUST_209: &str = "@echo off\r\nsetlocal\r\nset \"TEAMCLAUDE_CONFIG=C:\\Users\\ciner\\.config\\teamcodex.json\"\r\nset \"TEAMCLAUDE_PROVIDER=codex\"\r\nset \"LOG=C:\\Users\\ciner\\AppData\\Local\\teamproxy\\logs\\codex.log\"\r\nif exist \"%LOG%\" for %%F in (\"%LOG%\") do if %%~zF GTR 10485760 move /y \"%LOG%\" \"%LOG%.1\" >nul\r\n\"C:\\Users\\ciner\\AppData\\Local\\Programs\\TeamProxy\\teamproxy.exe\" \"codex\" \"server\" \"--config\" \"C:\\Users\\ciner\\.config\\teamcodex.json\" >> \"%LOG%\" 2>&1 & call exit /b %%ERRORLEVEL%%\r\n";
     /// Rust a1fb588 / d6144d2 … 2.0.40: `chcp 65001`, `setlocal EnableExtensions DisableDelayedExpansion`, `%` doubled.
     const RUST_2040: &str = "@echo off\r\nchcp 65001 >nul 2>nul\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\nset \"TEAMCLAUDE_CONFIG=C:\\Users\\ciner\\.config\\teamcodex.json\"\r\nset \"TEAMCLAUDE_PROVIDER=codex\"\r\nset \"LOG=C:\\Users\\ciner\\AppData\\Local\\teamproxy\\logs\\codex.log\"\r\nif exist \"%LOG%\" for %%F in (\"%LOG%\") do if %%~zF GTR 10485760 move /y \"%LOG%\" \"%LOG%.1\" >nul\r\n\"C:\\Users\\ciner\\AppData\\Local\\Programs\\TeamProxy\\teamproxy.exe\" \"codex\" \"server\" \"--config\" \"C:\\Users\\ciner\\.config\\teamcodex.json\" >> \"%LOG%\" 2>&1 & call exit /b %%ERRORLEVEL%%\r\n";
+    /// What the released 2.0.40 `install --service` wrote on hyeongsu (2026-12-19): the program keeps the
+    /// `\\?\` verbatim prefix, which cmd cannot start ("The system cannot find the path specified.").
+    const RUST_2040_VERBATIM: &str = "@echo off\r\nchcp 65001 >nul 2>nul\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\nset \"TEAMCLAUDE_CONFIG=C:\\Users\\ciner\\.config\\teamcodex.json\"\r\nset \"TEAMCLAUDE_PROVIDER=codex\"\r\nset \"LOG=C:\\Users\\ciner\\AppData\\Local\\teamproxy\\logs\\codex.log\"\r\nif exist \"%LOG%\" for %%F in (\"%LOG%\") do if %%~zF GTR 10485760 move /y \"%LOG%\" \"%LOG%.1\" >nul\r\n\"\\\\?\\C:\\Users\\ciner\\AppData\\Local\\Programs\\TeamProxy\\teamproxy.exe\" \"codex\" \"server\" \"--config\" \"C:\\Users\\ciner\\.config\\teamcodex.json\" >> \"%LOG%\" 2>&1 & call exit /b %%ERRORLEVEL%%\r\n";
+    const VERBATIM_EXE: &str = r"\\?\C:\Users\ciner\AppData\Local\Programs\TeamProxy\teamproxy.exe";
     /// Measured on chw2372 (`teamcodex-server.cmd`, also teamagy·teamclaude): LF endings, no final
     /// newline, `%LOCALAPPDATA%`, unquoted `codex server`, `exit /b %ERRORLEVEL%`.
     const CHW2372_CODEX: &str = "@echo off\nsetlocal\nset \"LOG=%LOCALAPPDATA%\\teamproxy\\logs\\teamcodex.log\"\nif not exist \"%LOCALAPPDATA%\\teamproxy\\logs\" mkdir \"%LOCALAPPDATA%\\teamproxy\\logs\"\nif exist \"%LOG%\" for %%F in (\"%LOG%\") do if %%~zF GTR 10485760 move /y \"%LOG%\" \"%LOG%.1\" >nul\n\"%LOCALAPPDATA%\\Programs\\TeamProxy\\teamproxy.exe\" codex server >> \"%LOG%\" 2>&1\nexit /b %ERRORLEVEL%";
@@ -1892,11 +1902,15 @@ if exist \"%LOG%\" for %%F in (\"%LOG%\") do if %%~zF GTR 10485760 move /y \"%LO
             ("rust-2.0.0", RUST_200, EXE, codex_log),
             ("rust-2.0.9", RUST_209, EXE, codex_log),
             ("rust-2.0.40", RUST_2040, EXE, codex_log),
+            ("rust-2.0.40-verbatim", RUST_2040_VERBATIM, VERBATIM_EXE, codex_log),
             ("chw2372-codex", CHW2372_CODEX, EXE, teamcodex_log),
             ("chw2372-agy", CHW2372_AGY, EXE, r"C:\Users\ciner\AppData\Local\teamproxy\logs\teamagy.log"),
             ("broken-2.0.41", BROKEN_2041, r"%LOCALAPPDATA%\Programs\TeamProxy\teamproxy.exe", r"%LOCALAPPDATA%\teamproxy\logs\teamcodex.log"),
         ];
-        let host = FakeHost::with_files(&[EXE, node]);
+        let host = FakeHost::with_files(&[EXE, node, VERBATIM_EXE]);
+        // Even where the file exists, cmd cannot start a `\\?\` program.
+        assert!(!cmd_can_start(Path::new(VERBATIM_EXE), &host));
+        assert!(cmd_can_start(Path::new(EXE), &host));
         let config = codex_config();
         let rendered = render_server_cmd(&config).unwrap();
         // 2.0.0 had no LOG variable: the fallback is the config's log.
@@ -1927,6 +1941,16 @@ if exist \"%LOG%\" for %%F in (\"%LOG%\") do if %%~zF GTR 10485760 move /y \"%LO
         assert_eq!(handover_server_cmd(Some(&rendered), &config, &host).unwrap(), (rendered.clone(), None));
         // No `.cmd` at all: the rendered one.
         assert_eq!(plan_server_cmd(None, &config, &host), ServerCmdPlan::Write(rendered.clone()));
+        // A supervised loop cmd cannot start (`\\?\` program) is replaced, not kept.
+        let mut verbatim = config.clone();
+        verbatim.program = PathBuf::from(VERBATIM_EXE);
+        let supervised_verbatim = render_server_cmd(&verbatim).unwrap();
+        assert_eq!(
+            plan_server_cmd(Some(&supervised_verbatim), &config, &host),
+            ServerCmdPlan::Write(rendered.clone())
+        );
+        // And a config naming a `\\?\` program is never written.
+        assert!(matches!(plan_server_cmd(None, &verbatim, &host), ServerCmdPlan::Leave(Some(_))));
     }
 
     #[test]

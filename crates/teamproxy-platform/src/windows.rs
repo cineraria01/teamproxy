@@ -1,7 +1,8 @@
 #![cfg(target_os = "windows")]
 
 use crate::windows_render::{
-    cmd_env_value, collect_task_tree_pids, handover_server_cmd, server_cmd_program, CmdHost, encode_powershell_encoded_command, encode_utf16le_bom,
+    cmd_can_start, cmd_env_value, collect_task_tree_pids, handover_server_cmd, server_cmd_program,
+    CmdHost, encode_powershell_encoded_command, encode_utf16le_bom,
     format_detached_powershell_command_line, format_task_user_from_env,
     has_active_staged_handover_in_dir, is_teamproxy_multicall_shim,
     parse_scheduled_service_membership, parse_task_state, parse_whoami_sid, parse_win_process,
@@ -373,9 +374,9 @@ pub fn service_definition_problem(label: &str) -> Option<String> {
         .join(format!("{label}-server.cmd"));
     let cmd = String::from_utf8_lossy(&fs::read(&cmd_path).ok()?).into_owned();
     match server_cmd_program(&cmd, &OsCmdHost) {
-        Some(program) if program.is_file() => None,
+        Some(program) if cmd_can_start(&program, &OsCmdHost) => None,
         Some(program) => Some(format!(
-            "{} runs '{}', which is not a file",
+            "{} runs '{}', which cmd cannot start (not a file, or a \\\\?\\ path)",
             cmd_path.display(),
             program.display()
         )),
