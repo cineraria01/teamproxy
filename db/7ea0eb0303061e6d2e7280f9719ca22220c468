@@ -1,0 +1,9 @@
+Lane: tp-three-fixes-1219
+Coord: t1grk
+Worked-on: hyeongsu-wsl claude-opus-5-5/high
+Audit: 2 pass 높음 0 중간 0 낮음 12
+Merged-by: mini-m6-4
+Verified-on: pro-m5 (추측)
+Bounced: 0
+PR: #152
+Landed: 2026-12-19T02:02:24Z
