@@ -276,6 +276,19 @@ impl GeminiWebAccount {
         }
     }
 
+    /// Whether a post-send quota error without a reset time is still unresolved at `now_ms`.
+    pub fn has_unresolved_limit_at(&self, now_ms: i64) -> bool {
+        self.usage
+            .as_ref()
+            .is_some_and(|u| u.has_unresolved_limit(now_ms))
+    }
+
+    fn clear_unresolved_limit(&mut self) {
+        if let Some(u) = self.usage.as_mut() {
+            u.clear_unresolved_limit();
+        }
+    }
+
     pub fn account_ref(&self) -> AccountRef {
         AccountRef {
             n: self.priority,
@@ -511,6 +524,16 @@ impl AccountsRegistry {
         out
     }
 
+    /// Order in which auto-selection tries enabled accounts at `now_ms`: ascending `priority`,
+    /// except that accounts still carrying an unresolved post-send limit
+    /// ([`GeminiWebAccount::has_unresolved_limit_at`]) go after all the others (keeping their
+    /// own priority order). Never writes `priority`/`enabled`.
+    pub fn auto_select_order_at(&self, now_ms: i64) -> Vec<&GeminiWebAccount> {
+        let mut out = self.enabled_in_order();
+        out.sort_by_key(|a| a.has_unresolved_limit_at(now_ms));
+        out
+    }
+
     /// Deduplicated union of models offered by all currently enabled accounts, preserving
     /// priority order and backfilling missing `english_title`, `title`, or `mode_category` from
     /// later enabled accounts that carry the same model id.
@@ -556,10 +579,13 @@ impl AccountsRegistry {
             return Err(account_not_found(selector));
         };
         self.accounts[idx].enabled = enabled;
+        // An explicit user toggle is the user's say-so to try this account again in its slot.
+        self.accounts[idx].clear_unresolved_limit();
         Ok(self.accounts[idx].clone())
     }
 
     /// Move the selected account to `new_priority` (`1..=len`) and renumber all accounts densely.
+    /// The explicit change also drops that account's unresolved-limit mark.
     pub fn set_priority(
         &mut self,
         selector: &str,
@@ -575,7 +601,8 @@ impl AccountsRegistry {
                 self.accounts.len()
             )));
         }
-        let item = self.accounts.remove(idx);
+        let mut item = self.accounts.remove(idx);
+        item.clear_unresolved_limit();
         self.accounts.insert(new_priority - 1, item);
         for (i, acc) in self.accounts.iter_mut().enumerate() {
             acc.priority = i + 1;
@@ -704,6 +731,9 @@ impl AccountsRegistry {
                             }
                         }
                     }
+                    if let Some(u) = account.usage.as_mut() {
+                        u.settle_unresolved_limit(check_now);
+                    }
                 }
                 kept.push((old.priority, account));
             } else {
@@ -825,6 +855,7 @@ impl AccountsRegistry {
                 update.usage.quota_limited_scope = prev_quota.1;
                 update.usage.quota_recorded_at_ms = prev_quota.2;
             }
+            update.usage.settle_unresolved_limit(checked_ms);
             acc.usage = Some(update.usage);
             if let Some((status, reason)) = update.health {
                 if !(protect_prev_quota
@@ -946,6 +977,34 @@ impl AccountsRegistry {
             return;
         }
         reg.update_health(profile_id, status, reason, crate::config::now_ms());
+        let _ = write_unlocked(path, &reg);
+    }
+
+    /// Best-effort: a turn on `profile_id` succeeded, so drop the unresolved-limit mark it carried
+    /// when the turn started (`seen_at_ms`). A newer mark set meanwhile stays. Never creates the
+    /// file when absent.
+    pub fn clear_unresolved_limit_after_success_at(path: &Path, profile_id: &str, seen_at_ms: i64) {
+        if std::fs::symlink_metadata(path).is_err() || refuse_symlinks(path).is_err() {
+            return;
+        }
+        let Ok(_lock) = acquire_lock(path) else {
+            return;
+        };
+        let Ok(Some(mut reg)) = Self::read(path) else {
+            return;
+        };
+        let Some(usage) = reg
+            .accounts
+            .iter_mut()
+            .find(|a| a.profile_id == profile_id)
+            .and_then(|a| a.usage.as_mut())
+        else {
+            return;
+        };
+        if !usage.unresolved_limit_at_ms.is_some_and(|at| at <= seen_at_ms) {
+            return;
+        }
+        usage.clear_unresolved_limit();
         let _ = write_unlocked(path, &reg);
     }
 

@@ -2882,6 +2882,8 @@ fn sample_account_usage(now: i64) -> AccountUsage {
         quota_limited_until_ms: None,
         quota_limited_scope: None,
         quota_recorded_at_ms: None,
+        unresolved_limit_at_ms: None,
+        unresolved_limit_signal: None,
     }
 }
 

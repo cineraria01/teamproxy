@@ -1442,6 +1442,16 @@ pub(crate) mod fake {
         })
     }
 
+    /// Windows far from exhausted and no locked modes, but zero daily credits left.
+    fn usage_daily_zero_json() -> Value {
+        json!({
+            "queryStatus": 200,
+            "queryBody": usage_query_body(0.05, "45600", 0.12, "0"),
+            "vxStatus": 200,
+            "vxBody": vxubxb_normal_body(),
+        })
+    }
+
     fn usage_exhausted_json() -> Value {
         json!({
             "queryStatus": 200,
@@ -1587,6 +1597,7 @@ pub(crate) mod fake {
                 }),
                 ("multiUsageExhaustedA", "Profile A") => usage_exhausted_json(),
                 ("multiUsageLockedAgentA", "Profile A") => usage_locked_agent_json(),
+                ("multiPostSendQuotaDailyZero", "Profile A") => usage_daily_zero_json(),
                 _ => usage_normal_json(),
             };
             return Some(json!({"kind": "usage", "usage": usage}));
@@ -1707,6 +1718,13 @@ pub(crate) mod fake {
                             200,
                             format!("[{}]", json!({"errors":[{"code":1037}]})),
                             has_after_usage.then(usage_after_turn_json),
+                        ));
+                    }
+                    "multiPostSendQuotaDailyZero" => {
+                        return Some(ok_turn(
+                            200,
+                            format!("[{}]", json!({"errors":[{"code":1037}]})),
+                            has_after_usage.then(usage_daily_zero_json),
                         ));
                     }
                     "multiPostSendQuota1173" => {

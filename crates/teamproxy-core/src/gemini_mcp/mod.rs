@@ -29,6 +29,9 @@ pub mod stream;
 pub mod usage;
 pub mod web;
 
+#[cfg(test)]
+mod selection_tests;
+
 pub use accounts::{
     AccountHealth, AccountMode, AccountModelSummary, AccountPublicView, AccountRef,
     AccountsRegistry, GeminiWebAccount,

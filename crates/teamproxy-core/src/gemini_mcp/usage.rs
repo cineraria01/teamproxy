@@ -246,6 +246,82 @@ pub struct AccountUsage {
     pub quota_limited_scope: Option<QuotaScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_recorded_at_ms: Option<i64>,
+    /// When a post-send quota error without any reset time was seen on this account. While set
+    /// (and not yet recovered, see [`Self::has_unresolved_limit`]) auto-selection tries the
+    /// account only after the healthy ones. Never blocks pre-send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unresolved_limit_at_ms: Option<i64>,
+    /// The cause found in the same EGO run's usage reading when the mark was set.
+    #[serde(
+        default,
+        deserialize_with = "de_unresolved_signal",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unresolved_limit_signal: Option<UnresolvedLimitSignal>,
+}
+
+/// Cause of a post-send quota error that carried no reset time, read from the same run's usage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnresolvedLimitSignal {
+    /// `BOUNDED_CAP_DAILY` read `0` left.
+    DailyZero,
+    /// The 5-hour window was used up.
+    FiveHour,
+    /// The weekly window was used up.
+    Weekly,
+    /// This `VxUbXb` mode category was disabled for the account's host.
+    Mode(String),
+    /// None of the above was measured in that run.
+    Unknown,
+}
+
+/// A signal written by a newer build that this one does not know reads as `Unknown`, so the
+/// registry never fails to load over it.
+fn de_unresolved_signal<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<UnresolvedLimitSignal>, D::Error> {
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    Ok(raw.map(|v| serde_json::from_value(v).unwrap_or(UnresolvedLimitSignal::Unknown)))
+}
+
+fn mode_host_matches(m: &DisabledModeInfo, account_mode: AccountMode) -> bool {
+    match account_mode {
+        AccountMode::Agent => m.hosts.iter().any(|h| h == "agent"),
+        AccountMode::Chat => m.hosts.is_empty() || m.hosts.iter().any(|h| h == "chat"),
+    }
+}
+
+impl UnresolvedLimitSignal {
+    /// The cause read from one run's own usage: `query_ok` / `mode_quota_ok` say which parts of
+    /// `fresh` were measured in that run (the rest may be older values and is ignored).
+    pub fn from_same_run(
+        fresh: &AccountUsage,
+        query_ok: bool,
+        mode_quota_ok: bool,
+        account_mode: AccountMode,
+    ) -> Self {
+        let used_up = |w: &Option<UsageWindow>| w.as_ref().is_some_and(|w| w.percent_used.is_exhausted());
+        if query_ok && used_up(&fresh.five_hour) {
+            return Self::FiveHour;
+        }
+        if query_ok && used_up(&fresh.weekly) {
+            return Self::Weekly;
+        }
+        if mode_quota_ok {
+            if let Some(m) = fresh
+                .disabled_modes
+                .iter()
+                .find(|m| mode_host_matches(m, account_mode))
+            {
+                return Self::Mode(m.mode_category.clone());
+            }
+        }
+        if query_ok && fresh.daily_remaining == Some(0) {
+            return Self::DailyZero;
+        }
+        Self::Unknown
+    }
 }
 
 /// Parsed output of `UsagePageQuery`.
@@ -741,6 +817,55 @@ impl AccountUsage {
         self.quota_recorded_at_ms = None;
     }
 
+    /// Mark a post-send quota error that carried no reset time, observed at `at_ms`.
+    pub fn mark_unresolved_limit(&mut self, signal: UnresolvedLimitSignal, at_ms: i64) {
+        self.unresolved_limit_at_ms = Some(at_ms);
+        self.unresolved_limit_signal = Some(signal);
+    }
+
+    /// Drop the unresolved-limit mark (successful turn, user toggle/priority change, or a
+    /// measured recovery).
+    pub fn clear_unresolved_limit(&mut self) {
+        self.unresolved_limit_at_ms = None;
+        self.unresolved_limit_signal = None;
+    }
+
+    /// Whether a reading taken after the mark (`at < fetched_at <= now_ms`) shows the marked
+    /// signal recovered: daily credits above zero, that window no longer used up, or that mode no
+    /// longer disabled. An `Unknown` cause never recovers by measurement.
+    fn unresolved_limit_recovered(&self, at_ms: i64, now_ms: i64) -> bool {
+        if self.fetched_at_ms <= at_ms || self.fetched_at_ms > now_ms {
+            return false;
+        }
+        let not_used_up = |w: &Option<UsageWindow>| w.as_ref().is_some_and(|w| !w.percent_used.is_exhausted());
+        match self
+            .unresolved_limit_signal
+            .as_ref()
+            .unwrap_or(&UnresolvedLimitSignal::Unknown)
+        {
+            UnresolvedLimitSignal::DailyZero => self.daily_remaining.is_some_and(|n| n > 0),
+            UnresolvedLimitSignal::FiveHour => not_used_up(&self.five_hour),
+            UnresolvedLimitSignal::Weekly => not_used_up(&self.weekly),
+            UnresolvedLimitSignal::Mode(cat) => {
+                !self.disabled_modes.iter().any(|m| &m.mode_category == cat)
+            }
+            UnresolvedLimitSignal::Unknown => false,
+        }
+    }
+
+    /// Whether this account still carries an unresolved post-send limit at `now_ms`.
+    pub fn has_unresolved_limit(&self, now_ms: i64) -> bool {
+        self.unresolved_limit_at_ms
+            .is_some_and(|at| !self.unresolved_limit_recovered(at, now_ms))
+    }
+
+    /// Drop the mark once a later reading shows its signal recovered.
+    pub fn settle_unresolved_limit(&mut self, now_ms: i64) {
+        if self.unresolved_limit_at_ms.is_some() && !self.has_unresolved_limit(now_ms) {
+            self.clear_unresolved_limit();
+        }
+    }
+
     /// Best known future reset timestamp derived strictly from observed exhaustion signals for
     /// `scope` at `now_ms`:
     /// 1. host-matching `disabled_modes` with future `refill_at_ms` (earliest),
@@ -813,11 +938,7 @@ impl AccountUsage {
 
         let requested_level = effort.web_level().map(|(name, _)| name);
         for m in &self.disabled_modes {
-            let host_match = match account_mode {
-                AccountMode::Agent => m.hosts.iter().any(|h| h == "agent"),
-                AccountMode::Chat => m.hosts.is_empty() || m.hosts.iter().any(|h| h == "chat"),
-            };
-            if !host_match {
+            if !mode_host_matches(m, account_mode) {
                 continue;
             }
             let Some(reset_ts) = m
@@ -900,6 +1021,12 @@ impl AccountUsage {
             self.quota_limited_until_ms = prev.quota_limited_until_ms;
             self.quota_limited_scope = prev.quota_limited_scope;
             self.quota_recorded_at_ms = prev.quota_recorded_at_ms;
+        }
+        // The unresolved-limit mark is not a measurement: a fresh reading never carries one, so
+        // keep the previous mark unless this snapshot sets its own (newer) one.
+        if self.unresolved_limit_at_ms.is_none() {
+            self.unresolved_limit_at_ms = prev.unresolved_limit_at_ms;
+            self.unresolved_limit_signal = prev.unresolved_limit_signal.clone();
         }
     }
 
