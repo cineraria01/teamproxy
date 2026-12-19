@@ -17,7 +17,7 @@ use sha2::Digest as _;
 
 use super::error::GeminiError;
 use super::protocol::{WebModel, AGENT_PATH, CHAT_PATH};
-use super::usage::AccountUsage;
+use super::usage::{format_unresolved_limit_ko, AccountUsage};
 
 /// Environment variable that replaces the Gemini web accounts registry path.
 pub const ACCOUNTS_ENV: &str = "TEAMPROXY_GEMINI_WEB_ACCOUNTS";
@@ -273,6 +273,10 @@ impl GeminiWebAccount {
             models: self.models.clone(),
             last_checked_ms: self.last_checked_ms,
             usage: self.usage.clone(),
+            auto_select_note: self
+                .usage
+                .as_ref()
+                .and_then(|u| format_unresolved_limit_ko(u, crate::config::now_ms())),
         }
     }
 
@@ -320,6 +324,10 @@ pub struct AccountPublicView {
     pub last_checked_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<AccountUsage>,
+    /// Korean notice while auto-selection tries this account after the healthy ones
+    /// ([`format_unresolved_limit_ko`]); absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_select_note: Option<String>,
 }
 
 /// Compact account reference attached to `gemini_models` and `gemini_task_*` results.
