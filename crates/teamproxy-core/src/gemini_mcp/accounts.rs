@@ -624,6 +624,7 @@ impl AccountsRegistry {
     /// - for failed/non-ready profiles, preserves prior `masked_email`, `email_sha256`, `models`
     ///   (and `mode` when the scan could not verify a signed-in page), while updating metadata,
     ///   health status, reason and timestamp,
+    /// - carries over no usage once the profile is signed in as another account,
     /// - appends newly discovered profiles at the end with `enabled = true`,
     /// - drops stale profiles missing from a non-empty scan,
     /// - normalizes priorities to `1..=n`.
@@ -678,6 +679,10 @@ impl AccountsRegistry {
             account.profile_id = id;
             if let Some(old) = existing.get(&account.profile_id) {
                 account.enabled = old.enabled;
+                // Signed in as someone else now: the old account's limits are not theirs.
+                let other_account = !account.email_sha256.trim().is_empty()
+                    && !old.email_sha256.trim().is_empty()
+                    && account.email_sha256.trim() != old.email_sha256.trim();
                 if account.status != AccountHealth::Ready {
                     let was_unverified = account.email_sha256.trim().is_empty();
                     if account.masked_email.trim().is_empty() {
@@ -691,7 +696,7 @@ impl AccountsRegistry {
                         account.models = old.models.clone();
                     }
                 }
-                if let Some(prev) = old.usage.as_ref() {
+                if let Some(prev) = old.usage.as_ref().filter(|_| !other_account) {
                     let prev_fetched = prev.fetched_at_ms;
                     let prev_quota_ts = prev.quota_recorded_at_ms.unwrap_or(old.last_checked_ms);
                     let check_now = crate::config::now_ms().max(account.last_checked_ms);
@@ -1829,6 +1834,63 @@ mod tests {
     }
 
     #[test]
+    fn a_rescan_signed_in_as_another_account_inherits_nothing_from_the_old_one() {
+        use super::super::protocol::Effort;
+        use super::super::usage::{ParsedUsagePage, UnresolvedLimitSignal, UsagePct, UsageWindow};
+
+        let now = crate::config::now_ms();
+        let mut old_usage = AccountUsage::default();
+        old_usage.apply_query_ok(
+            ParsedUsagePage {
+                five_hour: None,
+                weekly: Some(UsageWindow {
+                    percent_used: UsagePct::FULL,
+                    remaining_credits: Some(0),
+                    reset_at_ms: Some(now + 5 * 86_400_000),
+                }),
+                daily_remaining: Some(3),
+                subscription_tier: None,
+            },
+            now - 60_000,
+        );
+        old_usage.mark_unresolved_limit(UnresolvedLimitSignal::Unknown, now - 50_000);
+        let mut old = account("Profile A", "알파", AccountMode::Agent, 1, false);
+        old.email_sha256 = hash_email("first.owner@example.com");
+        old.usage = Some(old_usage.clone());
+
+        let rescan = |email: &str, status: AccountHealth| {
+            let mut fresh = account("Profile A", "알파", AccountMode::Agent, 1, true);
+            fresh.email_sha256 = hash_email(email);
+            fresh.status = status;
+            let mut failed = AccountUsage::default();
+            failed.apply_query_err("사용량을 읽지 못함(응답 없음)".into());
+            fresh.usage = Some(failed);
+            let mut reg = AccountsRegistry { version: 1, accounts: vec![old.clone()] };
+            reg.merge_scan_with_meta(vec![ScannedAccount {
+                account: fresh,
+                started_at_ms: Some(now - 1_000),
+                query_ok: false,
+                mode_quota_ok: false,
+            }]);
+            reg.accounts.remove(0)
+        };
+
+        for status in [AccountHealth::Ready, AccountHealth::Error] {
+            let other = rescan("second.owner@example.com", status);
+            let u = other.usage.as_ref().unwrap();
+            assert_eq!(u.weekly, None, "another account's weekly limit is not carried over");
+            assert_eq!(u.active_pre_send_limit(AccountMode::Agent, None, Effort::Auto, now), None);
+            assert!(!other.has_unresolved_limit_at(now), "nor its pushed-back mark");
+            assert!(!other.enabled, "the profile's own on/off choice stays");
+        }
+
+        // The same account keeps its last measurements, as before.
+        let same = rescan("first.owner@example.com", AccountHealth::Ready);
+        assert_eq!(same.usage.as_ref().unwrap().weekly, old_usage.weekly);
+        assert!(same.has_unresolved_limit_at(now));
+    }
+
+    #[test]
     fn usage_persists_privately_and_merge_scan_preserves_measurements_on_failure() {
         use super::super::usage::{ParsedUsagePage, UsagePct, UsageWindow};
 
@@ -1891,6 +1953,7 @@ mod tests {
         let mut failed_usage = AccountUsage::default();
         failed_usage.apply_query_err("사용량을 읽지 못함(웹 쿼리 오류)".into());
         let mut a_err_scan = account("Profile A", "알파", AccountMode::Agent, 1, true);
+        a_err_scan.email_sha256 = a.email_sha256.clone();
         a_err_scan.usage = Some(failed_usage.clone());
         let mut b_none_scan = account("Profile B", "베타", AccountMode::Chat, 2, true);
         b_none_scan.status = AccountHealth::NeedsLogin;
