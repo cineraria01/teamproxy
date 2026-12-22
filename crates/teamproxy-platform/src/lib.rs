@@ -3172,8 +3172,34 @@ fn acquire_self_update_locks(
     Ok(guards)
 }
 
+/// Finish what a Windows swap cut short between its two renames left undone (process killed, power
+/// loss): a program that is missing while `<name>.old` / `<name>.old-*` still holds its original
+/// gets the newest of those back (a rename keeps the file's own time). The caller holds the
+/// folder's update lock, so no swap is between those renames now.
+fn restore_windows_originals_in(dir: &Path) {
+    for name in windows_desktop_file_names(true, true) {
+        let program = dir.join(name);
+        if program.symlink_metadata().is_ok() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let original = entries
+            .flatten()
+            .filter(|e| {
+                let file = e.file_name();
+                let file = file.to_string_lossy();
+                file.starts_with(&format!("{name}.old")) && is_self_update_leftover(&file)
+            })
+            .filter(|e| e.metadata().is_ok_and(|m| m.is_file()))
+            .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
+        if let Some(original) = original {
+            let _ = std::fs::rename(original.path(), &program);
+        }
+    }
+}
+
 /// Remove swap leftovers in `dir` at least `min_age` old (younger ones may belong to an update
-/// running right now in another process). Acquires the directory's exclusive self-update lock
+/// running right now in another process), after [`restore_windows_originals_in`]. Acquires the directory's exclusive self-update lock
 /// first; if another process holds the lock, returns quietly without touching anything.
 /// Creation timestamp embedded in the leftover filename takes precedence over `mtime` so
 /// hard-linked/copied backups of old binaries stay protected for the full `min_age`.
@@ -3193,6 +3219,7 @@ fn cleanup_self_update_leftovers_in_with_extra(
     let Ok(LockAcquireOutcome::Acquired(_lock)) = try_acquire_self_update_lock(dir) else {
         return;
     };
+    restore_windows_originals_in(dir);
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let now = std::time::SystemTime::now();
     let now_secs = now
@@ -5609,7 +5636,7 @@ mod self_update_tests {
     #[test]
     fn leftover_cleanup_removes_only_old_enough_leftovers() {
         let dir = fresh_dir("cleanup");
-        let keep = ["teamproxy", "teamproxy.old", "notes.txt"];
+        let keep = ["teamproxy", "teamproxy.exe", "teamproxy.old", "notes.txt"];
         for name in keep {
             write(&dir.0.join(name), b"keep");
         }
@@ -5618,7 +5645,7 @@ mod self_update_tests {
         write(&dir.0.join(".TeamProxy.app.stage-beef").join("Contents").join("Info.plist"), b"plist");
         // Young leftovers may belong to an update running right now: kept.
         cleanup_self_update_leftovers_in(&dir.0, Duration::from_secs(3600));
-        assert_eq!(listing(&dir.0).len(), 6);
+        assert_eq!(listing(&dir.0).len(), 7);
         cleanup_self_update_leftovers_in(&dir.0, Duration::ZERO);
         let mut expected: Vec<String> = keep.iter().map(|s| s.to_string()).collect();
         expected.sort();
@@ -5627,6 +5654,36 @@ mod self_update_tests {
         cleanup_self_update_leftovers_in(&dir.0.join("missing"), Duration::ZERO);
         // The public entry point never panics (it scans the test binary's own folder).
         cleanup_old_update_files();
+    }
+
+    /// A Windows swap killed between its two renames leaves no `teamproxy.exe`, only the `.old`
+    /// originals: the cleanup puts the newest one back instead of deleting the last copy.
+    #[test]
+    fn leftover_cleanup_restores_the_original_of_a_swap_cut_short() {
+        let dir = fresh_dir("cleanup-restore");
+        let cli = dir.0.join(WINDOWS_CLI_NAME);
+        let gui = dir.0.join(WINDOWS_GUI_NAME);
+        let aged = |name: &str, body: &[u8], secs_ago: u64| {
+            let path = dir.0.join(name);
+            write(&path, body);
+            let at = std::time::SystemTime::now() - Duration::from_secs(secs_ago);
+            std::fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(at).unwrap();
+        };
+        // An earlier `.old` was still locked, so the interrupted swap moved its original beside it.
+        aged("teamproxy.exe.old", b"older cli", 9000);
+        aged("teamproxy.exe.old-1700000000-00ff", b"last cli", 5000);
+        write(&gui, b"new gui");
+        aged("teamproxy-gui.exe.old", b"old gui", 9000);
+
+        cleanup_self_update_leftovers_in(&dir.0, Duration::from_secs(600));
+        assert_eq!(std::fs::read(&cli).unwrap(), b"last cli");
+        assert_eq!(std::fs::read(&gui).unwrap(), b"new gui", "a finished swap is left as it is");
+        assert_eq!(listing(&dir.0), [WINDOWS_GUI_NAME, WINDOWS_CLI_NAME]);
+
+        // Even one too young to delete is put back: with the folder's lock held no swap is running.
+        std::fs::rename(&cli, dir.0.join("teamproxy.exe.old")).unwrap();
+        cleanup_self_update_leftovers_in(&dir.0, Duration::from_secs(1 << 40));
+        assert_eq!(std::fs::read(&cli).unwrap(), b"last cli");
     }
 
     #[test]
