@@ -477,10 +477,16 @@ fn service_config_in(
 
 /// `127.0.0.1:<port>` accepts a TCP connection (a pool server and a relay both listen there).
 pub async fn port_accepts_tcp(port: u16) -> bool {
-    matches!(
-        tokio::time::timeout(PORT_CONNECT_TIMEOUT, tokio::net::TcpStream::connect(("127.0.0.1", port))).await,
-        Ok(Ok(_))
-    )
+    match tokio::time::timeout(PORT_CONNECT_TIMEOUT, tokio::net::TcpStream::connect(("127.0.0.1", port))).await {
+        Ok(Ok(stream)) => reached_a_listener(&stream),
+        _ => false,
+    }
+}
+
+/// `false` for a socket connected to itself: the OS may pick the very port being asked about as the
+/// connection's own local port, and TCP then "connects" though nothing listens there.
+fn reached_a_listener(stream: &tokio::net::TcpStream) -> bool {
+    stream.local_addr().ok() != stream.peer_addr().ok()
 }
 
 /// What the OS says about the local server of a config.
@@ -1529,6 +1535,21 @@ mod tests {
     /// How many times the lifecycle finds a late-recording child's port open before the child
     /// records `.server.json`: more ready polls than a sub-second ready wait allows.
     const LATE_RECORD_PROBES: usize = 8;
+
+    /// A port nobody listens on is closed even when the probe's own socket got that very port.
+    #[tokio::test]
+    async fn a_socket_connected_to_itself_is_not_an_open_port() {
+        let own = tokio::net::TcpSocket::new_v4().unwrap();
+        own.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = own.local_addr().unwrap();
+        // An OS that refuses such a connection outright has nothing to tell apart.
+        if let Ok(stream) = within("the connection to itself", own.connect(addr)).await {
+            assert_eq!(stream.peer_addr().unwrap(), addr);
+            assert!(!reached_a_listener(&stream));
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(port_accepts_tcp(listener.local_addr().unwrap().port()).await);
+    }
 
     /// Ports held for [`listen`]: nobody else can take one between the test learning its number
     /// and the fake OS's server listening on it.
