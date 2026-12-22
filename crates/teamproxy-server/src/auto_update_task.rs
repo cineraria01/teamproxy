@@ -35,7 +35,7 @@ use teamproxy_core::auto_update::{
 };
 use teamproxy_core::config::{acquire_config_lock, redact_log_line, PoolKind};
 use teamproxy_core::updater::{
-    is_newer_version, perform_self_update_in, unsupported_install_message, ReleaseSourceConfig, SelfUpdateOutcome,
+    is_newer_version, perform_self_update_in, ReleaseSourceConfig, SelfUpdateOutcome,
     UpdateEvent, UpdateResult, CURRENT_VERSION,
 };
 use teamproxy_platform::SelfUpdateTarget;
@@ -159,7 +159,7 @@ pub fn announce_checker_at(
     pid: u32,
     start_token_of: impl Fn(u32) -> Option<String>,
 ) -> Result<bool> {
-    if gate.disabled_by_env || unsupported_install_message(&gate.target).is_some() {
+    if gate.disabled_by_env || !gate.install_supported() {
         return Ok(false);
     }
     let start_token = start_token_of(pid).context("프로세스 시작 시각을 읽지 못했습니다")?;
@@ -440,7 +440,7 @@ fn jitter() -> Duration {
 fn ignore_event(_: UpdateEvent) {}
 
 /// Start the periodic headless self-update check for this pool server, or `None` for an install
-/// that can never be replaced (dev build, temp folder, …). A setting that is off does not prevent
+/// that can never be replaced (dev build, temp folder, macOS standalone CLI, …). A setting that is off does not prevent
 /// the loop: every tick asks the gate, so `--auto on` counts at the next one.
 pub fn spawn_headless_auto_update(pool: PoolKind) -> Option<tokio::task::JoinHandle<()>> {
     // Resolved before any swap: afterwards the running image's path may name the replaced file.
@@ -550,6 +550,11 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn supported() -> SelfUpdateTarget {
+        SelfUpdateTarget::LinuxStaticCli { bin_path: "/opt/tp/teamproxy".into(), arch: "x64".into() }
+    }
+
+    /// A macOS CLI outside any `.app`: no release archive exists for it.
+    fn no_release_archive() -> SelfUpdateTarget {
         SelfUpdateTarget::UnixCliBinary { bin_path: "/opt/tp/teamproxy".into(), arch: "arm64".into() }
     }
 
@@ -734,7 +739,7 @@ mod tests {
 
         // A process that would not check even with the setting on is not a checker.
         let env = AutoUpdateGate { disabled_by_env: true, ..gate.clone() };
-        let no_archive = AutoUpdateGate { target: supported(), ..gate };
+        let no_archive = AutoUpdateGate { target: no_release_archive(), ..gate };
         for never in [env, no_archive] {
             assert!(!announce_checker_at(&p.state, &never, "grok", 13, running).unwrap());
         }
@@ -750,6 +755,16 @@ mod tests {
         let target = teamproxy_platform::inspect_self_update_target();
         assert!(matches!(target, SelfUpdateTarget::Unsupported(_)), "{target:?}");
         p.gate.target = target;
+        assert!(spawn_headless_auto_update_with(PoolKind::Agy, p).is_none());
+    }
+
+    /// Its checks could only fail, and their backoff would hold up the `.app` of the same machine.
+    #[tokio::test]
+    async fn auto_update_task_never_runs_for_an_install_without_a_release_archive() {
+        let (_dir, mut p) = paths();
+        p.gate.target = no_release_archive();
+        assert_eq!(tick(&p).await, (CheckRun::Disabled, 0));
+        assert!(!p.state.exists(), "the machine's shared schedule is untouched");
         assert!(spawn_headless_auto_update_with(PoolKind::Agy, p).is_none());
     }
 

@@ -165,7 +165,7 @@ pub enum AutoUpdateDecision {
     Off,
     /// This process runs with [`DISABLE_AUTO_UPDATE_ENV`].
     DisabledByEnv,
-    /// This install cannot be replaced in place (dev build, temp folder, …).
+    /// This install cannot be replaced in place (dev build, temp folder, macOS standalone CLI, …).
     Unsupported,
 }
 
@@ -198,9 +198,10 @@ impl AutoUpdateGate {
         }
     }
 
-    /// An install the updater may replace: only such a process keeps an update schedule at all.
+    /// An install the updater has a release archive for: only such a process keeps an update
+    /// schedule at all (any other would only fail, and back the machine's shared schedule off).
     pub fn install_supported(&self) -> bool {
-        !matches!(self.target, SelfUpdateTarget::Unsupported(_))
+        crate::updater::unsupported_install_message(&self.target).is_none()
     }
 }
 
@@ -224,6 +225,10 @@ mod gate_tests {
         assert_eq!(env.decide(), AutoUpdateDecision::DisabledByEnv);
         let dev = AutoUpdateGate { target: SelfUpdateTarget::Unsupported(UnsupportedInstallReason::DevBuild), ..gate };
         assert_eq!(dev.decide(), AutoUpdateDecision::Unsupported);
+        // A standalone macOS CLI has no release archive: it must not keep the machine-wide schedule.
+        let mac_cli = SelfUpdateTarget::UnixCliBinary { bin_path: "/usr/local/bin/teamproxy".into(), arch: "arm64".into() };
+        let mac_cli = AutoUpdateGate { target: mac_cli, disabled_by_env: false, prefs: env.prefs.clone() };
+        assert_eq!((mac_cli.install_supported(), mac_cli.decide()), (false, AutoUpdateDecision::Unsupported));
 
         // Off wins over the other reasons: the answer always tells what the stored setting is.
         set_auto_update_enabled_at(&env.prefs, false).unwrap();
