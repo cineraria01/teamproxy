@@ -55,7 +55,7 @@ pub use usage::{
 pub use web::{
     connect_check, refresh_ego_usage, scan_ego_accounts, AccountUsageOutcome, GeminiWeb,
     ModelsResult, ScanResult, ThreadKind, TurnAnswer, TurnError, TurnRequest, UsageRefreshResult,
-    TASK_TIMEOUT,
+    MAYBE_SENT_NOTE, TASK_TIMEOUT,
 };
 
 /// Where the EGO browser is installed from (shown when `ego-browser` is not found).

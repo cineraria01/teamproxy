@@ -10,8 +10,8 @@ use serde_json::Value;
 use teamproxy_testkit::within;
 
 use super::accounts::{
-    default_accounts_path, hash_email, mask_email, AccountHealth, AccountMode, AccountUsageUpdate,
-    AccountsRegistry, GeminiWebAccount,
+    default_accounts_path, hash_email, mask_email, AccountHealth, AccountMode, AccountModelSummary,
+    AccountUsageUpdate, AccountsRegistry, GeminiWebAccount,
 };
 use super::ego::fake::Fake;
 use super::protocol::Effort;
@@ -227,6 +227,91 @@ async fn post_send_quota_without_reset_moves_account_behind_healthy_ones() {
             identity(&path),
             before,
             "{scenario}: priority/enabled/accounts untouched"
+        );
+    }
+}
+
+fn model(id: &str, category: &str) -> AccountModelSummary {
+    AccountModelSummary {
+        id: id.to_string(),
+        title: id.to_string(),
+        english_title: None,
+        mode_category: Some(category.to_string()),
+    }
+}
+
+#[tokio::test]
+async fn a_locked_mode_behind_a_quota_error_blocks_only_that_mode() {
+    for scenario in ["multiPostSendQuota1037ProLocked", "multiPostSendQuota1037ProLockedAgentHost"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = seed(dir.path());
+        let mut reg = read(&path);
+        reg.accounts[0].models = vec![
+            model("m-agent", "MODE_CATEGORY_PRO"),
+            model("m-shared", "MODE_CATEGORY_FAST"),
+        ];
+        AccountsRegistry::write(&path, &reg).unwrap();
+
+        let limited = Fake::new(scenario);
+        let err = within(
+            "pro turn hits the limit",
+            web(&limited, &path).ask(Some("m-agent"), "질문", Effort::Auto),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), "quota_exhausted");
+        assert!(err.to_string().contains("한도 도달 · "), "the refill time is shown: {err}");
+        let usage = read(&path).accounts[0].usage.clone().unwrap();
+        assert_eq!(usage.quota_limited_until_ms, None, "no account-wide block from one mode's lock");
+        assert_eq!(mark_at(&path, "Profile A"), None, "the mode check alone holds that mode back");
+
+        // The other mode and the web default still go to the same account.
+        for other in [Some("m-shared"), None] {
+            let ok = Fake::new("multiOk");
+            let answer = within("other mode", web(&ok, &path).ask(other, "질문", Effort::Auto))
+                .await
+                .unwrap();
+            assert_eq!(answer.account.unwrap().profile_id, "Profile A", "{other:?}");
+            // That turn read normal usage: put the lock back for the next check.
+            let mut reg = read(&path);
+            reg.accounts[0].usage = Some(usage.clone());
+            AccountsRegistry::write(&path, &reg).unwrap();
+        }
+
+        // The locked mode itself is refused before anything is sent.
+        let locked = Fake::new("multiOk");
+        let err = within(
+            "locked mode",
+            web(&locked, &path).ask_with_account(Some("Profile A"), Some("m-agent"), "질문", Effort::Auto),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), "agent_quota_exhausted");
+        assert!(locked.records().is_empty(), "nothing sent");
+    }
+}
+
+#[tokio::test]
+async fn a_locked_mode_that_does_not_cover_the_failed_request_only_moves_the_account_back() {
+    // The web default hit a limit while only one mode is reported locked: Ultra for the agent
+    // (3 hours), or Pro for the plain chat only (a day).
+    for (scenario, kind, refilled_after) in [
+        ("multiPostSendQuota1173", "agent_quota_exhausted", 4 * HOUR_MS),
+        ("multiPostSendQuota1037ProLockedChatHost", "quota_exhausted", 25 * HOUR_MS),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = seed(dir.path());
+        assert_eq!(auto_turn(scenario, &path).await.unwrap_err(), kind);
+        let usage = read(&path).accounts[0].usage.clone().unwrap();
+        assert_eq!(usage.quota_limited_until_ms, None, "{scenario}");
+        let now = crate::config::now_ms();
+        assert_eq!(usage.active_pre_send_limit(AccountMode::Agent, None, Effort::Auto, now), None);
+        assert_eq!(order(&path, now), ids(&["Profile B", "Profile C", "Profile A"]), "{scenario}");
+        // Once the reported refill time has passed it is back in its slot without a new reading.
+        assert_eq!(
+            order(&path, now + refilled_after),
+            ids(&["Profile A", "Profile B", "Profile C"]),
+            "{scenario}"
         );
     }
 }

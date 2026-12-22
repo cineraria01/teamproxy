@@ -322,6 +322,16 @@ impl UnresolvedLimitSignal {
         }
         Self::Unknown
     }
+
+    /// [`Self::from_same_run`] when the per-mode check already holds the asked mode back: only a
+    /// cause that concerns the whole account is left to mark.
+    pub fn account_wide_from_same_run(fresh: &AccountUsage, query_ok: bool) -> Option<Self> {
+        // The host is irrelevant: no mode is looked at.
+        match Self::from_same_run(fresh, query_ok, false, AccountMode::Chat) {
+            Self::Unknown => None,
+            signal => Some(signal),
+        }
+    }
 }
 
 /// Parsed output of `UsagePageQuery`.
@@ -832,8 +842,20 @@ impl AccountUsage {
 
     /// Whether a reading taken after the mark (`at < fetched_at <= now_ms`) shows the marked
     /// signal recovered: daily credits above zero, that window no longer used up, or that mode no
-    /// longer disabled. An `Unknown` cause never recovers by measurement.
+    /// longer disabled. A locked mode also recovers once its reported refill time has passed. An
+    /// `Unknown` cause never recovers by measurement.
     fn unresolved_limit_recovered(&self, at_ms: i64, now_ms: i64) -> bool {
+        if let Some(UnresolvedLimitSignal::Mode(cat)) = &self.unresolved_limit_signal {
+            let refilled = self
+                .disabled_modes
+                .iter()
+                .filter(|m| &m.mode_category == cat)
+                .filter_map(|m| m.refill_at_ms.or(self.refill_at_ms))
+                .any(|t| at_ms < t && t <= now_ms);
+            if refilled {
+                return true;
+            }
+        }
         if self.fetched_at_ms <= at_ms || self.fetched_at_ms > now_ms {
             return false;
         }
@@ -904,6 +926,35 @@ impl AccountUsage {
             (Some(t), None) | (None, Some(t)) => Some(t),
             (None, None) => None,
         }
+    }
+
+    /// Category of the locked mode that refills at `reset_at_ms`.
+    pub fn locked_mode_with_reset(&self, reset_at_ms: Option<i64>) -> Option<String> {
+        reset_at_ms?;
+        self.disabled_modes
+            .iter()
+            .find(|m| m.refill_at_ms.or(self.refill_at_ms) == reset_at_ms)
+            .map(|m| m.mode_category.clone())
+    }
+
+    /// The future time until which the whole account is used up: a 100% 5-hour / weekly window,
+    /// or the spent budget (the last of them). `None` when at most single modes are locked —
+    /// those hold back only their own mode ([`Self::active_pre_send_limit`]).
+    pub fn account_reset_at_ms(&self, now_ms: i64) -> Option<i64> {
+        let used_up = |w: &Option<UsageWindow>| {
+            w.as_ref()
+                .filter(|w| w.percent_used.is_exhausted())
+                .and_then(|w| w.reset_at_ms)
+        };
+        // With modes locked and budget left, `refill_at_ms` is about those modes.
+        let budget = self
+            .refill_at_ms
+            .filter(|_| self.budget_warning == BudgetWarningLevel::Exhausted || self.disabled_modes.is_empty());
+        [used_up(&self.five_hour), used_up(&self.weekly), budget]
+            .into_iter()
+            .flatten()
+            .filter(|&t| t > now_ms)
+            .max()
     }
 
     /// Check whether this account is currently known to be quota-limited before sending a turn.

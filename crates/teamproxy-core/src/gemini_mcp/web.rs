@@ -14,7 +14,7 @@ use super::accounts::{
     AccountsRegistry, GeminiWebAccount,
 };
 use super::ego::{
-    EgoTransport, RawUsageResult, RunGate, UploadRequest, UsageFetchSpec, WebMethod, WebRequest,
+    EgoTransport, RawUsageResult, RunGate, SendFailure, UploadRequest, UsageFetchSpec, WebMethod, WebRequest,
     WebResponse, SPACE_NAME, UPLOAD_TIMEOUT, USAGE_TIMEOUT,
 };
 use super::error::GeminiError;
@@ -56,6 +56,8 @@ pub const TASK_TIMEOUT: Duration = Duration::from_secs(
 );
 /// Largest prompt accepted (characters).
 pub const MAX_PROMPT_CHARS: usize = 100_000;
+/// Added to a failure that came once the question may already have been sent.
+pub const MAYBE_SENT_NOTE: &str = "질문은 이미 Gemini 웹에 전송됐을 수 있습니다 — 다시 보내기 전에 Gemini 웹에서 그 대화를 확인하세요.";
 const DEFAULT_LOCALE: &str = "en";
 const DEFAULT_TIMEZONE: &str = "UTC";
 
@@ -120,6 +122,9 @@ pub struct TurnError {
     pub error: GeminiError,
     pub mode: Option<AccountMode>,
     pub account: Option<AccountRef>,
+    /// The question may already have reached Gemini web (it was on its way when this failed), so
+    /// asking again could ask it twice. `false` = it was not sent, or the web refused it.
+    pub maybe_sent: bool,
 }
 
 impl TurnError {
@@ -128,6 +133,7 @@ impl TurnError {
             error,
             mode: None,
             account: None,
+            maybe_sent: false,
         })
     }
 
@@ -140,7 +146,23 @@ impl TurnError {
             error,
             mode: Some(mode),
             account,
+            maybe_sent: false,
         })
+    }
+
+    fn maybe_sent(mut self: Box<Self>, maybe_sent: bool) -> Box<Self> {
+        self.maybe_sent = maybe_sent;
+        self
+    }
+
+    /// The error in Korean, saying so when the question may already have been sent.
+    pub fn message(&self) -> String {
+        // A web confirmation already says that the question is there and was not sent again.
+        if self.maybe_sent && self.error != GeminiError::ActionRequired {
+            format!("{} {MAYBE_SENT_NOTE}", self.error)
+        } else {
+            self.error.to_string()
+        }
     }
 }
 
@@ -196,6 +218,14 @@ struct TurnThreadCtx<'a> {
 struct Visit {
     page: PageContext,
     mode: AccountMode,
+}
+
+/// What one turn asked for, as the per-mode quota check sees it.
+#[derive(Clone, Copy)]
+struct AskedMode<'a> {
+    mode: AccountMode,
+    category: Option<&'a str>,
+    effort: Effort,
 }
 
 /// Everything verified before `executeSubscription` is sent.
@@ -314,6 +344,33 @@ fn account_disabled_err(acc: &GeminiWebAccount) -> GeminiError {
     ))
 }
 
+/// Whether `profile_id` is still registered and on in the registry at `path`, read right now.
+fn check_account_still_on(path: &std::path::Path, profile_id: &str) -> Result<(), GeminiError> {
+    let registry =
+        AccountsRegistry::read(path).map_err(|e| GeminiError::NeedsUser(e.to_string()))?;
+    match registry
+        .as_ref()
+        .and_then(|r| r.accounts.iter().find(|a| a.profile_id == profile_id))
+    {
+        Some(acc) if acc.enabled => Ok(()),
+        Some(acc) => Err(account_disabled_err(acc)),
+        None => Err(account_not_found_err(profile_id)),
+    }
+}
+
+/// The web answered by refusing the question (limit, overload, sign-in, extra check): unlike a
+/// cut-off or a server error, it was not taken up.
+fn is_refusal(err: &GeminiError) -> bool {
+    matches!(
+        err,
+        GeminiError::RateLimited
+            | GeminiError::QuotaExhausted { .. }
+            | GeminiError::Overloaded { .. }
+            | GeminiError::SessionExpired
+            | GeminiError::Blocked
+    )
+}
+
 fn no_enabled_account_err() -> GeminiError {
     GeminiError::NoUsableAccount(
         "켜져 있는 Gemini 웹 계정이 없습니다. 계정을 켠 뒤 다시 시도하세요.".to_string(),
@@ -333,6 +390,8 @@ fn is_pre_send_failover_error(err: &GeminiError, include_model_not_found: bool) 
         | GeminiError::ProfileMismatch
         | GeminiError::NeedsUser(_)
         | GeminiError::AgentUnavailable
+        | GeminiError::AccountDisabled(_)
+        | GeminiError::AccountNotFound(_)
         | GeminiError::Blocked => true,
         GeminiError::ModelNotFound { .. } => include_model_not_found,
         _ => false,
@@ -371,6 +430,8 @@ fn short_failure_reason(err: &GeminiError) -> String {
         GeminiError::ProfileMismatch => "프로필 불일치".to_string(),
         GeminiError::AgentUnavailable => "웹 에이전트 사용 불가".to_string(),
         GeminiError::Blocked => "차단됨".to_string(),
+        GeminiError::AccountDisabled(_) => "계정이 꺼짐".to_string(),
+        GeminiError::AccountNotFound(_) => "계정이 등록 목록에 없음".to_string(),
         GeminiError::ModelNotFound { .. } => "요청 모델 없음".to_string(),
         GeminiError::NeedsUser(m) if m == UNVERIFIED_ACCOUNT_EMAIL => "이메일 미확인".to_string(),
         GeminiError::NeedsUser(m) if is_login_needs_user(m) => "로그인 필요".to_string(),
@@ -820,7 +881,8 @@ impl GeminiWeb {
 
     /// Ask `gate` (the ON/OFF switch) right before every browser run of every call — after any
     /// wait for another run — so turning the switch off stops even a call already under way
-    /// before its next request is sent ([`GeminiError::Disabled`]).
+    /// before its next browser run ([`GeminiError::Disabled`]). A run already started finishes:
+    /// the turn's answer and the read-only usage reads right after it in that same run.
     pub fn with_gate(mut self, gate: RunGate) -> Self {
         self.transport = self.transport.gate(Some(gate));
         self
@@ -1176,7 +1238,13 @@ impl GeminiWeb {
         if acc.email_sha256.trim().is_empty() {
             return Err(unverified_account_err());
         }
-        let t = self.transport_for_account(acc, None);
+        // The registry was read before waiting for the browser (up to a whole other turn): an
+        // account turned off since then is not asked.
+        let account_gate = self.accounts_path.clone().map(|path| {
+            let profile_id = acc.profile_id.clone();
+            RunGate::with_error(move || check_account_still_on(&path, &profile_id))
+        });
+        let t = self.transport_for_account(acc, None).account_gate(account_gate);
         let visit = self.visit_mode(&t, acc.mode, Some(&acc.email_sha256)).await?;
         let chosen = match requested_model {
             Some(m) => {
@@ -1222,7 +1290,7 @@ impl GeminiWeb {
         prompt: &str,
         effort: Effort,
         continuation: Option<&ThreadContinuation>,
-    ) -> Result<WebResponse, GeminiError> {
+    ) -> Result<WebResponse, SendFailure> {
         let locale = Self::locale(&prepared.visit.page).to_string();
         let tz = timezone();
         let spec = TurnSpec {
@@ -1340,11 +1408,12 @@ impl GeminiWeb {
     fn finalize_post_send_error(
         &self,
         error: GeminiError,
-        mode: AccountMode,
+        asked: AskedMode<'_>,
         mut account: Option<AccountRef>,
         prev_usage: Option<&AccountUsage>,
         raw_usage: Option<&RawUsageResult>,
     ) -> Box<TurnError> {
+        let mode = asked.mode;
         let now = crate::config::now_ms();
         match error {
             GeminiError::QuotaExhausted {
@@ -1367,17 +1436,40 @@ impl GeminiWeb {
                     }
                     None => (prev_usage.cloned().unwrap_or_default(), false, false),
                 };
-                let resolved_reset = reset_at_ms
-                    .filter(|&t| t > now)
-                    .or_else(|| usage.resolve_reset_at_ms(scope, now));
-                if let Some(ts) = resolved_reset {
+                let stated_reset = reset_at_ms.filter(|&t| t > now);
+                let mut resolved_reset =
+                    stated_reset.or_else(|| usage.resolve_reset_at_ms(scope, now));
+                if let Some(ts) = stated_reset.or_else(|| usage.account_reset_at_ms(now)) {
                     usage.record_quota_hit_at(scope, Some(ts), now);
                 } else {
+                    // At most single modes are locked: never block the whole account for them.
                     usage.clear_quota_hit();
-                    usage.mark_unresolved_limit(
-                        UnresolvedLimitSignal::from_same_run(&usage, query_ok, mode_quota_ok, mode),
-                        now,
-                    );
+                    let held =
+                        usage.active_pre_send_limit(mode, asked.category, asked.effort, now);
+                    let signal = match held {
+                        // The per-mode check already holds this very request back until then.
+                        Some((_, mode_reset)) => {
+                            resolved_reset = resolved_reset.or(mode_reset);
+                            UnresolvedLimitSignal::account_wide_from_same_run(&usage, query_ok)
+                        }
+                        None => Some(
+                            match UnresolvedLimitSignal::from_same_run(
+                                &usage,
+                                query_ok,
+                                mode_quota_ok,
+                                mode,
+                            ) {
+                                // The reset time came from a lock on the other host.
+                                UnresolvedLimitSignal::Unknown => usage
+                                    .locked_mode_with_reset(resolved_reset)
+                                    .map_or(UnresolvedLimitSignal::Unknown, UnresolvedLimitSignal::Mode),
+                                signal => signal,
+                            },
+                        ),
+                    };
+                    if let Some(signal) = signal {
+                        usage.mark_unresolved_limit(signal, now);
+                    }
                 }
                 let reason = format_quota_reached_ko(scope, resolved_reset, now);
                 if let Some(acc) = account.as_mut() {
@@ -1504,6 +1596,43 @@ impl GeminiWeb {
         }
     }
 
+    /// Pair the conversation key with the thread `continuation` points at, unless the pair on disk
+    /// changed since `expected_thread` was read. Returns a note when it was not saved.
+    fn persist_thread(
+        &self,
+        prepared: &PreparedTurn,
+        safe_conversation_key: Option<&str>,
+        expected_thread: Option<&RelayThreadState>,
+        continuation: Option<ThreadContinuation>,
+    ) -> Option<String> {
+        let state_dir = self.relay_state_dir.as_ref()?;
+        let safe_key = safe_conversation_key?;
+        let cont = continuation?;
+        let now = crate::config::now_ms();
+        let page_sha = prepared.visit.page.email_sha256.trim();
+        let next_thread = RelayThreadState {
+            account_profile_id: prepared.account.as_ref().map(|a| a.profile_id.clone()),
+            account_email_sha256: (!page_sha.is_empty()).then(|| page_sha.to_string()),
+            conversation_id: cont.conversation_id,
+            parent_request_id: cont.parent_request_id,
+            parent_response_id: cont.parent_response_id,
+            updated_at_ms: now,
+        };
+        match relay::save_session_thread_if_unchanged(
+            state_dir,
+            safe_key,
+            expected_thread,
+            Some(next_thread),
+            now,
+        ) {
+            Ok((_, true)) => None,
+            Ok((_, false)) => Some(
+                "응답 중 대화가 초기화되거나 변경되어 이전 대화 짝을 덮어쓰지 않았습니다".to_string(),
+            ),
+            Err(err) => Some(format!("다음 턴 이어 쓰기 저장 실패({err})")),
+        }
+    }
+
     /// Sends `executeSubscription`. Never retries or fails over a fresh turn, and never retries
     /// post-send errors except a single fresh-thread fallback on the same account/prepared turn
     /// when Gemini reports that a continued conversation no longer exists.
@@ -1515,6 +1644,11 @@ impl GeminiWeb {
         ctx: TurnThreadCtx<'_>,
     ) -> Result<TurnAnswer, Box<TurnError>> {
         let mode = prepared.visit.mode;
+        let asked = AskedMode {
+            mode,
+            category: prepared.chosen.as_ref().and_then(|m| m.mode_category),
+            effort,
+        };
         let mut account = prepared.account.clone();
         let prev_usage = prepared.prev_usage.clone();
         let mut active_continuation = ctx.continuation;
@@ -1522,6 +1656,8 @@ impl GeminiWeb {
         let mut thread_reason = ctx.initial_reason;
         let safe_conversation_key = ctx.safe_conversation_key;
         let mut retried_fresh = false;
+        // An earlier send of this question that ended in an ambiguous internal error.
+        let mut sent_before = false;
 
         let (decoded, used_continuation, post_turn_usage) = loop {
             let was_continued = active_continuation.is_some();
@@ -1530,7 +1666,10 @@ impl GeminiWeb {
                 .await
             {
                 Ok(resp) => resp,
-                Err(error) => return Err(TurnError::with_context(error, mode, account)),
+                Err(SendFailure { error, maybe_sent }) => {
+                    return Err(TurnError::with_context(error, mode, account)
+                        .maybe_sent(maybe_sent || sent_before));
+                }
             };
             let raw_usage = resp.usage.take();
 
@@ -1553,20 +1692,26 @@ impl GeminiWeb {
             let raw_body = match ok_body(resp) {
                 Ok(b) => b,
                 Err(error) => {
-                    return Err(self.finalize_post_send_error(
-                        error,
-                        mode,
-                        account,
-                        prev_usage.as_ref(),
-                        raw_usage.as_ref(),
-                    ));
+                    let maybe_sent = sent_before || !is_refusal(&error);
+                    return Err(self
+                        .finalize_post_send_error(
+                            error,
+                            asked,
+                            account,
+                            prev_usage.as_ref(),
+                            raw_usage.as_ref(),
+                        )
+                        .maybe_sent(maybe_sent));
                 }
             };
 
             match decode_turn_with_meta(raw_body.as_bytes()) {
                 Ok(decoded) => break (decoded, was_continued, raw_usage),
-                Err(failure) if was_continued && !retried_fresh => {
-                    match classify_thread_not_found_failure(&failure) {
+                Err(failure) => {
+                    let thread_reset = (was_continued && !retried_fresh)
+                        .then(|| classify_thread_not_found_failure(&failure))
+                        .flatten();
+                    match thread_reset {
                         Some(ThreadResetKind::DefiniteMissing) => {
                             if self.clear_stale_thread_if_unchanged(
                                 safe_conversation_key,
@@ -1587,31 +1732,36 @@ impl GeminiWeb {
                             // succeeds, so a transient Gemini internal error leaves it intact.
                             active_continuation = None;
                             retried_fresh = true;
+                            sent_before = true;
                             thread_reason = Some(
                                 "앞 대화를 이어 가지 못했습니다(이전 Gemini 대화가 삭제됐거나 만료되었거나 서버 내부 오류가 발생함) — 새 대화로 시작했습니다"
                                     .to_string(),
                             );
                             continue;
                         }
-                        None => {
-                            return Err(self.finalize_post_send_error(
-                                failure.error,
-                                mode,
-                                account,
-                                prev_usage.as_ref(),
-                                raw_usage.as_ref(),
-                            ));
-                        }
+                        None => {}
                     }
-                }
-                Err(failure) => {
-                    return Err(self.finalize_post_send_error(
-                        failure.error,
-                        mode,
-                        account,
-                        prev_usage.as_ref(),
-                        raw_usage.as_ref(),
-                    ));
+                    if failure.error == GeminiError::ActionRequired {
+                        // The question is in that conversation: the next one goes on from there
+                        // (a conversation reset meanwhile is left as the user set it).
+                        self.persist_thread(
+                            &prepared,
+                            safe_conversation_key,
+                            expected_thread.as_ref(),
+                            failure.continuation.map(|c| *c),
+                        );
+                    }
+                    let maybe_sent =
+                        sent_before || failure.had_text || !is_refusal(&failure.error);
+                    return Err(self
+                        .finalize_post_send_error(
+                            failure.error,
+                            asked,
+                            account,
+                            prev_usage.as_ref(),
+                            raw_usage.as_ref(),
+                        )
+                        .maybe_sent(maybe_sent));
                 }
             }
         };
@@ -1624,41 +1774,12 @@ impl GeminiWeb {
         );
         self.clear_unresolved_limit_after_success(&mut account, prev_usage.as_ref());
 
-        let mut persist_note: Option<String> = None;
-        if let (Some(state_dir), Some(safe_key), Some(cont)) = (
-            &self.relay_state_dir,
+        let persist_note = self.persist_thread(
+            &prepared,
             safe_conversation_key,
+            expected_thread.as_ref(),
             decoded.continuation,
-        ) {
-            let now = crate::config::now_ms();
-            let page_sha = prepared.visit.page.email_sha256.trim();
-            let next_thread = RelayThreadState {
-                account_profile_id: account.as_ref().map(|a| a.profile_id.clone()),
-                account_email_sha256: (!page_sha.is_empty()).then(|| page_sha.to_string()),
-                conversation_id: cont.conversation_id,
-                parent_request_id: cont.parent_request_id,
-                parent_response_id: cont.parent_response_id,
-                updated_at_ms: now,
-            };
-            match relay::save_session_thread_if_unchanged(
-                state_dir,
-                safe_key,
-                expected_thread.as_ref(),
-                Some(next_thread),
-                now,
-            ) {
-                Ok((_, true)) => {}
-                Ok((_, false)) => {
-                    persist_note = Some(
-                        "응답 중 대화가 초기화되거나 변경되어 이전 대화 짝을 덮어쓰지 않았습니다"
-                            .to_string(),
-                    );
-                }
-                Err(err) => {
-                    persist_note = Some(format!("다음 턴 이어 쓰기 저장 실패({err})"));
-                }
-            }
-        }
+        );
 
         let base_reason = if used_continuation { None } else { thread_reason };
         let final_reason = match (base_reason, persist_note) {
@@ -2034,6 +2155,25 @@ impl GeminiWeb {
             .map_err(|e| e.error)
     }
 
+    /// Close our own TaskSpace `space_name` whatever profile it is bound to: the default profile's
+    /// space has a fixed name, so it stays on the former profile once the default changed. A space
+    /// the user owns or holds is left alone (`Ok(false)`).
+    async fn close_stale_space(&self, space_name: &str) -> Result<bool, GeminiError> {
+        let closed = self
+            .transport
+            .clone()
+            .with_space(space_name.to_string(), None, AGENT_PATH)
+            .interactive(false)
+            .busy_wait_at_most(QUICK_BUSY_WAIT)
+            .close_space()
+            .await;
+        match closed {
+            Ok(()) => Ok(true),
+            Err(e) if is_scan_abort_error(&e) => Err(e),
+            Err(_) => Ok(false),
+        }
+    }
+
     /// Discover all EGO browser profiles, probe `/agent` vs `/app`, read each account's live
     /// models and masked email/hash, merge into the registry under the config lock (preserving
     /// concurrent edits as well as prior identity/mode/models on failed profiles), and persist
@@ -2092,16 +2232,20 @@ impl GeminiWeb {
                 .probe_page(true)
                 .interactive(interactive)
                 .busy_wait_at_most(QUICK_BUSY_WAIT);
-            let probe_resp = match probe_t
-                .send(&WebRequest {
-                    method: WebMethod::Get,
-                    path: AGENT_PATH.to_string(),
-                    headers: vec![("accept", "text/html".to_string())],
-                    body: None,
-                    timeout: Some(CONTROL_TIMEOUT),
-                })
-                .await
+            let probe_req = WebRequest {
+                method: WebMethod::Get,
+                path: AGENT_PATH.to_string(),
+                headers: vec![("accept", "text/html".to_string())],
+                body: None,
+                timeout: Some(CONTROL_TIMEOUT),
+            };
+            let mut probe = probe_t.send(&probe_req).await;
+            if matches!(probe, Err(GeminiError::ProfileMismatch))
+                && self.close_stale_space(&space_name).await?
             {
+                probe = probe_t.send(&probe_req).await;
+            }
+            let probe_resp = match probe {
                 Ok(r) => r,
                 Err(e) if is_scan_abort_error(&e) => return Err(e),
                 Err(e) => {
@@ -2479,6 +2623,22 @@ struct DecodeFailure {
     had_text: bool,
     had_conversation_id: bool,
     error_codes: Vec<i64>,
+    /// Where a turn that waits for the user stands ([`GeminiError::ActionRequired`] only).
+    continuation: Option<Box<ThreadContinuation>>,
+}
+
+/// The three thread ids as a continuation, when all were given and are usable.
+fn continuation_from_ids(
+    conversation_id: Option<String>,
+    request_id: Option<String>,
+    response_id: Option<String>,
+) -> Option<ThreadContinuation> {
+    let cont = ThreadContinuation {
+        conversation_id: conversation_id?,
+        parent_request_id: request_id?,
+        parent_response_id: response_id?,
+    };
+    cont.is_valid().then_some(cont)
 }
 
 /// The answer of a whole turn body, stopping at the first frame that needs the user
@@ -2507,6 +2667,8 @@ fn decode_turn_with_meta(body: &[u8]) -> Result<Decoded, DecodeFailure> {
                 had_text: !deltas.sent().is_empty(),
                 had_conversation_id: conversation_id.is_some(),
                 error_codes: snap.error_codes,
+                continuation: continuation_from_ids(conversation_id, request_id, response_id)
+                    .map(Box::new),
             });
         }
         if snap.has_error || snap.phase == "FAILED" || snap.phase == "STOPPED" {
@@ -2530,6 +2692,7 @@ fn decode_turn_with_meta(body: &[u8]) -> Result<Decoded, DecodeFailure> {
                 had_text: !deltas.sent().is_empty(),
                 had_conversation_id: conversation_id.is_some(),
                 error_codes: snap.error_codes,
+                continuation: None,
             });
         }
         deltas.next(&snap.text);
@@ -2539,27 +2702,17 @@ fn decode_turn_with_meta(body: &[u8]) -> Result<Decoded, DecodeFailure> {
                 had_text: !deltas.sent().is_empty(),
                 had_conversation_id: conversation_id.is_some(),
                 error_codes: Vec::new(),
+                continuation: None,
             });
         }
         if !snap.model_attribution.is_empty() {
             attribution = Some(snap.model_attribution.chars().take(200).collect());
         }
         if snap.phase == "COMPLETED" {
-            let continuation = match (conversation_id, request_id, response_id) {
-                (Some(cid), Some(rid), Some(rcid)) => {
-                    let cont = ThreadContinuation {
-                        conversation_id: cid,
-                        parent_request_id: rid,
-                        parent_response_id: rcid,
-                    };
-                    cont.is_valid().then_some(cont)
-                }
-                _ => None,
-            };
             return Ok(Decoded {
                 text: deltas.sent().to_string(),
                 attribution,
-                continuation,
+                continuation: continuation_from_ids(conversation_id, request_id, response_id),
             });
         }
     }
@@ -2573,6 +2726,7 @@ fn decode_turn_with_meta(body: &[u8]) -> Result<Decoded, DecodeFailure> {
         had_text: !deltas.sent().is_empty(),
         had_conversation_id: conversation_id.is_some(),
         error_codes: Vec::new(),
+        continuation: None,
     })
 }
 
@@ -3077,6 +3231,164 @@ mod tests {
                 "{scenario}: Profile B must never be touched after a sent turn failed"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_failure_says_whether_the_question_may_already_have_been_sent() {
+        for (scenario, kind, maybe_sent) in [
+            // Cut off once the question was on its way.
+            ("multiPostSendFetchFailed", "needs_user", true),
+            ("multiPostSendTimeout", "timed_out", true),
+            ("multiPostSendNoResult", "needs_user", true),
+            ("multiPostSendCutOff", "unknown_format", true),
+            ("multiPostSendFail500", "upstream", true),
+            ("multiPostSendAction", "action_required", true),
+            // Refused by the web, or stopped before the request.
+            ("multiPostSendFail429", "rate_limited", false),
+            ("multiPostSendQuota1037", "quota_exhausted", false),
+            ("multiPostSendOverload1088", "overloaded", false),
+            ("multiPostSendSpaceInUse", "needs_user", false),
+            ("multiPreSend429", "rate_limited", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let reg_path = seed_multi_registry(dir.path());
+            let fake = Fake::new(scenario);
+            let web = GeminiWeb::with_transport(fake.transport.clone()).with_accounts_path(reg_path);
+            let err = within(
+                scenario,
+                web.ask_with_account_detailed(Some("Profile A"), None, "한 번만", Effort::Auto),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.error.kind(), kind, "{scenario}");
+            assert_eq!(err.maybe_sent, maybe_sent, "{scenario}");
+            let message = err.message();
+            assert!(message.starts_with(&err.error.to_string()), "{scenario}: {message}");
+            // A web confirmation already says to look there itself.
+            assert_eq!(
+                message.contains("이미 Gemini 웹에 전송됐을 수 있습니다"),
+                maybe_sent && kind != "action_required",
+                "{scenario}: {message}"
+            );
+        }
+
+        // Turned off right before the question's own run: nothing went out.
+        let dir = tempfile::tempdir().unwrap();
+        let reg_path = seed_multi_registry(dir.path());
+        let fake = Fake::new("multiOk");
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        let web = GeminiWeb::with_transport(fake.transport.clone())
+            .with_accounts_path(reg_path)
+            .with_gate(RunGate::new(move || {
+                match runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 | 1 => Ok(()),
+                    _ => Err("꺼짐".to_string()),
+                }
+            }));
+        let err = within(
+            "gate closes before the turn",
+            web.ask_with_account_detailed(Some("Profile A"), None, "질문", Effort::Auto),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((err.error.kind(), err.maybe_sent), ("disabled", false));
+        assert_eq!(fake.records().len(), 2, "page and xsrf only");
+    }
+
+    #[tokio::test]
+    async fn an_account_turned_off_while_the_task_was_under_way_is_not_asked() {
+        // Turned off during the page visit: auto selection moves on, an explicit account stops.
+        let dir = tempfile::tempdir().unwrap();
+        let reg_path = seed_multi_registry(dir.path());
+        let mut fake = Fake::new("multiOk");
+        fake.disable_profile_a_on_path("/agent", &reg_path);
+        let web = GeminiWeb::with_transport(fake.transport.clone()).with_accounts_path(reg_path);
+        let answer = within("auto", web.ask(None, "질문", Effort::Auto)).await.unwrap();
+        assert_eq!(answer.account.unwrap().profile_id, "Profile B");
+
+        // Turned off right before the question itself.
+        for selector in [Some("Profile A"), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let reg_path = seed_multi_registry(dir.path());
+            let mut fake = Fake::new("multiOk");
+            fake.disable_profile_a_on_path("/graphql/xsrfToken", &reg_path);
+            let web = GeminiWeb::with_transport(fake.transport.clone()).with_accounts_path(reg_path);
+            let err = within(
+                "turned off before the question",
+                web.ask_with_account_detailed(selector, None, "질문", Effort::Auto),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.error.kind(), "account_disabled", "{selector:?}");
+            assert!(!err.maybe_sent);
+            assert!(subscription_requests(&fake.records()).is_empty(), "{selector:?}: never sent");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_waiting_for_approval_keeps_its_conversation_for_the_next_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg_path = seed_multi_registry(dir.path());
+        let ask = |scenario: &'static str| {
+            let fake = Fake::new(scenario);
+            let web = GeminiWeb::with_transport(fake.transport.clone())
+                .with_accounts_path(reg_path.clone())
+                .with_relay_config_dir(dir.path().to_path_buf());
+            async move {
+                let out = within(
+                    scenario,
+                    web.ask_turn_detailed(&TurnRequest {
+                        account: None,
+                        model: None,
+                        prompt: "질문",
+                        effort: Effort::Auto,
+                        conversation_key: Some("conv-approval"),
+                        images: &[],
+                    }),
+                )
+                .await;
+                (out, subscription_requests(&fake.records()))
+            }
+        };
+        let (first, _) = ask("multiPostSendAction").await;
+        assert_eq!(first.unwrap_err().error, GeminiError::ActionRequired);
+        // The user confirms in Gemini web; the same key goes on from there.
+        let (second, sent) = ask("multiOk").await;
+        assert_eq!(second.unwrap().thread, ThreadKind::Continued);
+        assert_eq!(
+            sent[0]["identifiers"],
+            json!({
+                "conversationId": "c_fake_1",
+                "parentRequestId": "r_fake_1",
+                "parentResponseId": "rc_fake_1",
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_replaces_its_own_space_left_on_the_former_default_profile() {
+        let fake = Fake::new("multiStaleDefaultSpace");
+        let web = GeminiWeb::with_transport(fake.transport.clone());
+        let res = within("scan", web.scan_accounts(false)).await.unwrap();
+        assert_eq!(res.registry.resolve("Profile A").unwrap().status, AccountHealth::Ready);
+        let records = fake.records();
+        let closes: Vec<_> = records.iter().filter(|r| r["input"]["op"] == "closeSpace").collect();
+        assert_eq!(closes.len(), 1);
+        assert_eq!(closes[0]["input"]["spaceName"], SPACE_NAME);
+        assert_eq!(
+            closes[0]["input"]["interactive"], false,
+            "a space the user holds is never taken back to close it"
+        );
+
+        // A space of the user's own is refused by the close and left alone: reported once.
+        let fake = Fake::new("multiStaleUserSpace");
+        let web = GeminiWeb::with_transport(fake.transport.clone());
+        let res = within("scan", web.scan_accounts(true)).await.unwrap();
+        let a = res.registry.resolve("Profile A").unwrap();
+        assert_eq!((a.status, a.status_reason.as_str()), (AccountHealth::Error, "프로필 불일치"));
+        let ops = fake.ops();
+        assert_eq!(ops.iter().filter(|o| *o == "closeSpace").count(), 1);
+        assert_eq!(res.ready, 2, "the other profiles go on");
     }
 
     #[tokio::test]
@@ -4704,10 +5016,12 @@ mod tests {
             if expect_rate_limited {
                 assert_eq!(acc_a.status, AccountHealth::RateLimited, "{scenario}");
                 assert!(acc_a.status_reason.contains("한도 도달 · "), "{scenario}: {}", acc_a.status_reason);
-                assert!(
-                    acc_a.usage.as_ref().and_then(|u| u.quota_limited_until_ms).is_some(),
-                    "{scenario}: reset timestamp persisted"
-                );
+                // 1037: the whole account is used up. 1173: only one agent mode is locked, which
+                // never blocks the account (it moves behind the others instead).
+                let usage = acc_a.usage.as_ref().unwrap();
+                let account_wide = scenario == "multiPostSendQuota1037";
+                assert_eq!(usage.quota_limited_until_ms.is_some(), account_wide, "{scenario}");
+                assert_eq!(usage.unresolved_limit_at_ms.is_none(), account_wide, "{scenario}");
             } else {
                 assert_eq!(acc_a.status, AccountHealth::Ready, "{scenario}: overload must not poison account health");
             }

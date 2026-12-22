@@ -228,19 +228,37 @@ pub struct WebResponse {
     pub usage: Option<RawUsageResult>,
 }
 
+/// A failed [`EgoTransport::send_with_after_usage`].
+#[derive(Debug)]
+pub(crate) struct SendFailure {
+    pub(crate) error: GeminiError,
+    /// The request may already have reached the web: its run was started and did not end with a
+    /// result that proves it stopped before the request.
+    pub(crate) maybe_sent: bool,
+}
+
 /// The caller's ON/OFF check, asked right before every browser run (after this process's
 /// one-at-a-time turn is held), so a switch turned off while a call waited stops it before
-/// anything is sent. `Err` carries the Korean reason ([`GeminiError::Disabled`]).
+/// that run sends anything. It is not asked again inside a run: the read-only usage reads that
+/// follow an answer in the turn's own run still go out. `Err` carries the Korean reason
+/// ([`GeminiError::Disabled`]).
 #[derive(Clone)]
-pub struct RunGate(std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>);
+pub struct RunGate(std::sync::Arc<dyn Fn() -> Result<(), GeminiError> + Send + Sync>);
 
 impl RunGate {
     pub fn new(check: impl Fn() -> Result<(), String> + Send + Sync + 'static) -> Self {
+        Self::with_error(move || check().map_err(GeminiError::Disabled))
+    }
+
+    /// A gate that names its own reason to stop.
+    pub(crate) fn with_error(
+        check: impl Fn() -> Result<(), GeminiError> + Send + Sync + 'static,
+    ) -> Self {
         Self(std::sync::Arc::new(check))
     }
 
     fn check(&self) -> Result<(), GeminiError> {
-        (self.0)().map_err(GeminiError::Disabled)
+        (self.0)()
     }
 }
 
@@ -256,6 +274,8 @@ pub struct EgoTransport {
     bin: PathBuf,
     /// Asked before every run ([`RunGate`]); `None` = no switch (the GUI's own button).
     gate: Option<RunGate>,
+    /// Asked at the same moment as `gate`: whether the account of this turn is still on.
+    account_gate: Option<RunGate>,
     /// The user pressed 「EGO 연결 확인」: a space whose control is with the user may be taken
     /// back, and a signed-out Gemini is handed to the user to sign in.
     interactive: bool,
@@ -404,6 +424,7 @@ impl EgoTransport {
         Self {
             bin,
             gate: None,
+            account_gate: None,
             interactive: false,
             space_name: SPACE_NAME.to_string(),
             profile_id: None,
@@ -458,6 +479,12 @@ impl EgoTransport {
     /// Ask `gate` right before every run; when it says OFF the run is not started.
     pub fn gate(mut self, gate: Option<RunGate>) -> Self {
         self.gate = gate;
+        self
+    }
+
+    /// Ask `gate` too right before every run (the account being turned off meanwhile).
+    pub(crate) fn account_gate(mut self, gate: Option<RunGate>) -> Self {
+        self.account_gate = gate;
         self
     }
 
@@ -545,7 +572,8 @@ impl EgoTransport {
         }
     }
 
-    /// Close this transport's own Agent-owned TaskSpace (never touches user spaces or mismatched profiles).
+    /// Close this transport's own Agent-owned TaskSpace. Never touches a user's space, nor — when
+    /// this transport names a profile — one bound to another profile.
     pub async fn close_space(&self) -> Result<(), GeminiError> {
         let input = EgoInput {
             op: "closeSpace",
@@ -595,16 +623,16 @@ impl EgoTransport {
     }
 
     pub async fn send(&self, req: &WebRequest) -> Result<WebResponse, GeminiError> {
-        self.send_inner(req, None).await
+        self.send_inner(req, None).await.map_err(|f| f.error)
     }
 
     /// Sends one fixed request and immediately reads read-only usage (`UsagePageQuery` + `VxUbXb`)
     /// inside the same managed page and single `ego-browser nodejs` run (zero extra browser runs).
-    pub async fn send_with_after_usage(
+    pub(crate) async fn send_with_after_usage(
         &self,
         req: &WebRequest,
         after_usage: &UsageFetchSpec,
-    ) -> Result<WebResponse, GeminiError> {
+    ) -> Result<WebResponse, SendFailure> {
         self.send_inner(req, Some(after_usage)).await
     }
 
@@ -623,13 +651,14 @@ impl EgoTransport {
         &self,
         req: &WebRequest,
         after_usage: Option<&UsageFetchSpec>,
-    ) -> Result<WebResponse, GeminiError> {
-        check_request(req)?;
+    ) -> Result<WebResponse, SendFailure> {
+        let not_sent = |error| SendFailure { error, maybe_sent: false };
+        check_request(req).map_err(not_sent)?;
         if let Some(spec) = after_usage {
-            check_usage_spec(spec)?;
+            check_usage_spec(spec).map_err(not_sent)?;
         }
         if self.page_path != AGENT_PATH && self.page_path != CHAT_PATH {
-            return Err(GeminiError::InvalidRequest(NOT_ALLOWED.into()));
+            return Err(not_sent(GeminiError::InvalidRequest(NOT_ALLOWED.into())));
         }
         let timeout = req.timeout.unwrap_or(TURN_TIMEOUT);
         let run_limit = self.send_run_limit(timeout, after_usage);
@@ -649,7 +678,12 @@ impl EgoTransport {
             nav_timeout_ms: millis(self.nav_timeout),
             after_usage: after_usage.map(EgoUsageSpec::from_spec),
         };
-        match self.run(&input, run_limit).await? {
+        let mut launched = false;
+        // Boxed: the run's future is large and a turn nests it deeply.
+        let result = Box::pin(self.run_reporting(&input, run_limit, &mut launched))
+            .await
+            .map_err(|error| SendFailure { error, maybe_sent: launched })?;
+        match result {
             // The user pressed the button and the page shows Gemini signed out: the user signs
             // in themselves in the EGO window.
             EgoResult::Ok { status, body, .. }
@@ -657,8 +691,8 @@ impl EgoTransport {
                     && (req.path == AGENT_PATH || req.path == CHAT_PATH)
                     && signed_out(status, &body) =>
             {
-                self.hand_off_space().await?;
-                Err(GeminiError::NeedsUser(self.login_handed_msg()))
+                self.hand_off_space().await.map_err(not_sent)?;
+                Err(not_sent(GeminiError::NeedsUser(self.login_handed_msg())))
             }
             EgoResult::Ok {
                 status,
@@ -671,7 +705,14 @@ impl EgoTransport {
                 landed_path,
                 usage: if after_usage.is_some() { usage } else { None },
             }),
-            other => Err(self.judge(other)),
+            other => Err(SendFailure {
+                // Every other result is only given before the request leaves the page.
+                maybe_sent: matches!(
+                    other,
+                    EgoResult::FetchFailed | EgoResult::Timeout | EgoResult::HandedOff
+                ),
+                error: self.judge(other),
+            }),
         }
     }
 
@@ -785,6 +826,16 @@ impl EgoTransport {
 
     /// One bounded `ego-browser nodejs` run of the fixed script; the result line only.
     async fn run(&self, input: &EgoInput<'_>, limit: Duration) -> Result<EgoResult, GeminiError> {
+        Box::pin(self.run_reporting(input, limit, &mut false)).await
+    }
+
+    /// [`Self::run`], setting `launched` once `ego-browser` was started (the script may have run).
+    async fn run_reporting(
+        &self,
+        input: &EgoInput<'_>,
+        limit: Duration,
+        launched: &mut bool,
+    ) -> Result<EgoResult, GeminiError> {
         let (script, expected_mark) = build_script(input)?;
         let remaining_slack = |deadline: std::time::Instant| -> Option<Duration> {
             deadline
@@ -834,8 +885,8 @@ impl EgoTransport {
         if self.busy_on_profile.is_some() && input.profile_id == self.busy_on_profile.as_deref() {
             return Err(GeminiError::Busy);
         }
-        // The switch is read after the wait for the turn, right before anything is sent.
-        if let Some(gate) = &self.gate {
+        // The switches are read after the wait for the turn, right before anything is sent.
+        for gate in [&self.gate, &self.account_gate].into_iter().flatten() {
             gate.check()?;
         }
         // Final pre-send budget check after acquiring locks and checking the gate so an outer
@@ -860,6 +911,7 @@ impl EgoTransport {
             std::io::ErrorKind::NotFound => GeminiError::EgoUnavailable,
             _ => GeminiError::NeedsUser(NO_RESULT.into()),
         })?;
+        *launched = true;
         let mut guard = ChildTreeGuard::new(child);
         let stdin = guard.child.stdin.take();
         let mut stdout = guard.child.stdout.take();
@@ -1321,6 +1373,9 @@ pub(crate) mod fake {
     /// in the target registry file to reproduce a concurrent edit during `scan_accounts`.
     const DISABLE_ON_PROFILE_ENV: &str = "TEAMPROXY_EGO_FAKE_DISABLE_ON_PROFILE";
     const DISABLE_ACCOUNTS_ENV: &str = "TEAMPROXY_EGO_FAKE_DISABLE_ACCOUNTS";
+    /// When set alongside [`DISABLE_ACCOUNTS_ENV`], a `Profile A` request whose path ends with
+    /// this disables `Profile A` (the user turning it off while a task is under way).
+    const DISABLE_ON_PATH_ENV: &str = "TEAMPROXY_EGO_FAKE_DISABLE_ON_PATH";
     /// When set, mutates a conversation's relay state while `executeSubscription` is in flight
     /// (`clear` runs `clear_session_thread`; `corrupt` writes malformed JSON) for deterministic
     /// zero-sleep concurrency and save-failure tests.
@@ -1424,6 +1479,20 @@ pub(crate) mod fake {
         ]))
     }
 
+    /// Only the Pro mode locked on `hosts` (1 = chat, 2 = agent) for a day; the budget is fine.
+    fn usage_locked_pro_json(hosts: &[i64]) -> Value {
+        let refill_secs = future_unix_secs(24 * 3600);
+        json!({
+            "queryStatus": 200,
+            "queryBody": usage_query_body(0.20, "38000", 0.15, "8"),
+            "vxStatus": 200,
+            "vxBody": vxubxb_body_inner(json!([
+                [[3, [], null, hosts, [refill_secs, 0]]],
+                null, null, 0, null, null, 0, false, false
+            ])),
+        })
+    }
+
     fn usage_normal_json() -> Value {
         json!({
             "queryStatus": 200,
@@ -1516,6 +1585,17 @@ pub(crate) mod fake {
         ])
     }
 
+    /// The `op`s this fake was asked for so far (this run's own included).
+    fn recorded_ops() -> Vec<String> {
+        let text = std::env::var_os(RECORD_ENV)
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_default();
+        text.lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .map(|r| r["input"]["op"].as_str().unwrap_or("").to_string())
+            .collect()
+    }
+
     fn multi_answer(scenario: &str, input: &Value) -> Option<Value> {
         let op = input["op"].as_str().unwrap_or("");
         let pid = input["profileId"].as_str().unwrap_or("");
@@ -1544,6 +1624,19 @@ pub(crate) mod fake {
         }
         if op == "handOff" {
             return Some(json!({"kind": "released"}));
+        }
+        // The default space still belongs to the profile that was the default before.
+        if scenario == "multiStaleDefaultSpace" || scenario == "multiStaleUserSpace" {
+            let user_owned = scenario == "multiStaleUserSpace";
+            if op == "closeSpace" && user_owned {
+                return Some(json!({"kind": "spaceInUse"}));
+            }
+            if op != "closeSpace"
+                && pid == "Profile A"
+                && (user_owned || !recorded_ops().contains(&"closeSpace".to_string()))
+            {
+                return Some(json!({"kind": "profileMismatch"}));
+            }
         }
         if op == "closeSpace" {
             return Some(if scenario == "multiProfileMismatch" && pid == "Profile A" {
@@ -1719,6 +1812,27 @@ pub(crate) mod fake {
                             format!("[{}]", json!({"errors":[{"code":1037}]})),
                             has_after_usage.then(usage_exhausted_json),
                         ));
+                    }
+                    "multiPostSendQuota1037ProLocked"
+                    | "multiPostSendQuota1037ProLockedAgentHost"
+                    | "multiPostSendQuota1037ProLockedChatHost" => {
+                        let hosts: &[i64] = match scenario {
+                            s if s.ends_with("AgentHost") => &[2],
+                            s if s.ends_with("ChatHost") => &[1],
+                            _ => &[1, 2],
+                        };
+                        return Some(ok_turn(
+                            200,
+                            format!("[{}]", json!({"errors":[{"code":1037}]})),
+                            has_after_usage.then(|| usage_locked_pro_json(hosts)),
+                        ));
+                    }
+                    "multiPostSendFetchFailed" => return Some(json!({"kind": "fetchFailed"})),
+                    "multiPostSendTimeout" => return Some(json!({"kind": "timeout"})),
+                    "multiPostSendNoResult" => return None,
+                    "multiPostSendSpaceInUse" => return Some(json!({"kind": "spaceInUse"})),
+                    "multiPostSendCutOff" => {
+                        return Some(ok(200, format!("[{}", turn_frame("STREAMING", "중간")), page_path));
                     }
                     "multiPostSendQuota1037NoExhaustion" => {
                         return Some(ok_turn(
@@ -2087,6 +2201,19 @@ pub(crate) mod fake {
                     .unwrap();
             }
         }
+        if let (Some(suffix), Some(acc_path), Some(inp)) = (
+            std::env::var(DISABLE_ON_PATH_ENV).ok(),
+            std::env::var_os(DISABLE_ACCOUNTS_ENV),
+            input.as_ref(),
+        ) {
+            if inp["profileId"].as_str() == Some("Profile A")
+                && inp["path"].as_str().is_some_and(|p| p.ends_with(&suffix))
+            {
+                let path = PathBuf::from(acc_path);
+                super::super::accounts::AccountsRegistry::set_enabled_at(&path, "Profile A", false)
+                    .unwrap();
+            }
+        }
         if let (Some(action), Some(cfg_dir), Some(conv_key), Some(inp)) = (
             std::env::var_os(TURN_MUTATE_ACTION_ENV),
             std::env::var_os(TURN_MUTATE_CFG_ENV),
@@ -2333,6 +2460,22 @@ pub(crate) mod fake {
             self.transport
                 .extra_env
                 .push((DISABLE_ON_PROFILE_ENV.into(), trigger_profile.into()));
+            self.transport.extra_env.push((
+                DISABLE_ACCOUNTS_ENV.into(),
+                accounts_path.to_string_lossy().into_owned(),
+            ));
+        }
+
+        /// While a `Profile A` request whose path ends with `path_suffix` is in flight, disable
+        /// `Profile A` in `accounts_path`.
+        pub(crate) fn disable_profile_a_on_path(
+            &mut self,
+            path_suffix: &str,
+            accounts_path: &std::path::Path,
+        ) {
+            self.transport
+                .extra_env
+                .push((DISABLE_ON_PATH_ENV.into(), path_suffix.into()));
             self.transport.extra_env.push((
                 DISABLE_ACCOUNTS_ENV.into(),
                 accounts_path.to_string_lossy().into_owned(),
@@ -3306,7 +3449,9 @@ mod tests {
         bad.islands_url = Some("https://evil.example/islands-x.js".to_string());
         let err1 = fake.transport.read_usage(&bad).await.unwrap_err();
         assert_eq!(err1.kind(), "invalid_request");
-        let err2 = err_of(fake.transport.send_with_after_usage(&turn_request("{}"), &bad).await);
+        let err2 = err_of(
+            fake.transport.send_with_after_usage(&turn_request("{}"), &bad).await.map_err(|f| f.error),
+        );
         assert_eq!(err2.kind(), "invalid_request");
         assert!(fake.records().is_empty(), "rejected usage spec must never run ego-browser");
     }
@@ -3477,7 +3622,8 @@ mod tests {
             ));
         let err = err_of(
             within("short task deadline rejects before spawn", too_short.send_with_after_usage(&req, &spec))
-                .await,
+                .await
+                .map_err(|f| f.error),
         );
         assert_eq!(err, GeminiError::TimedOut);
         assert!(fake.records().is_empty(), "EGO must not be spawned when remaining < send_run_limit");
@@ -3492,7 +3638,8 @@ mod tests {
             .task_deadline(Some(std::time::Instant::now() + run_limit + NEVER_HAPPENS));
         let err = err_of(
             within("lock wait capped by task deadline slack", locked.send_with_after_usage(&req, &spec))
-                .await,
+                .await
+                .map_err(|f| f.error),
         );
         assert_eq!(err, GeminiError::Busy);
         assert!(fake.records().is_empty(), "EGO must not be spawned when lock wait exhausts slack");

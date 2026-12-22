@@ -3,8 +3,8 @@
 //! Antigravity agent can hand an explicit job to the Gemini web agent. Shared by the CLI
 //! (`teamagy gemini-mcp install|status|uninstall`) and the GUI.
 //!
-//! The entry is the ON/OFF switch: the MCP server checks [`status`] before every web request,
-//! so removing the entry (or Antigravity's `"disabled": true`) stops new requests at once.
+//! The entry is the ON/OFF switch: the MCP server checks [`status`] before every browser run, so
+//! removing the entry (or Antigravity's `"disabled": true`) lets at most the run under way finish.
 //!
 //! Ownership: an entry is ours when its `command` is an absolute path whose **whole file name**
 //! is a TeamProxy binary that routes to the Agy pool (`teamproxy`, `teamagy`, or their `.exe`)

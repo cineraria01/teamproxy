@@ -8,8 +8,9 @@
 //!   `"TeamProxy Gemini · <profileId>"` for other profiles), checking `ownership` and `profileId`
 //!   via `listTaskSpaces()` (a user-owned space is left alone and reported; a mismatched profile
 //!   is never used and a newly created mismatched space is closed with `finish({ keep: false })`);
-//! - closes only its own Agent-owned space (`op: "closeSpace"`) when `validSpace`, ownership and
-//!   `profileId` all match;
+//! - closes only its own Agent-owned space (`op: "closeSpace"`) when `validSpace` and ownership
+//!   match, and `profileId` too when the request names one (an account scan names none to replace
+//!   its space left on the former default profile);
 //! - keeps that space's managed Page on `https://gemini.google.com/agent` or `/app`, never
 //!   silently switching an `/agent` request to `/app` (during `probePage` scans, only an actual
 //!   browser redirect to `/app` sets `landedPath` to `/app`; a transient `/agent` fetch error fails
