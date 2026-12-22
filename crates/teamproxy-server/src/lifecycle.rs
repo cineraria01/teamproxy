@@ -1725,6 +1725,22 @@ mod tests {
         assert!(!fake.servers.lock().unwrap().contains_key(&31));
     }
 
+    /// A plain daemon's stop gives it the same time to drain and save rotated tokens as a
+    /// supervised restart does, never the bare 2-second cutoff.
+    #[tokio::test]
+    async fn lifecycle_stop_gives_a_daemon_the_token_save_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = reserved_port();
+        let cfg = write_config(dir.path(), port, false);
+        let (fake, ops) = fake_ops(Fake { default_config: cfg.clone(), ..Fake::default() });
+        fake.add_server(32, Some(listen(port)));
+        record_state(&cfg, 32, port);
+
+        assert!(stop_local_server_with(&ops, PoolKind::Anthropic, &cfg, port).await.unwrap().pid_terminated);
+        let grace = UPGRADE_DRAIN_TIMEOUT.saturating_add(crate::proxy::TOKEN_SAVE_SHUTDOWN_WAIT);
+        assert_eq!(*fake.graceful_terminates.lock().unwrap(), vec![(32, grace)]);
+    }
+
     #[tokio::test]
     async fn lifecycle_stop_goes_through_owning_service_or_owning_legacy() {
         // 1. Managed OS service owns pid 55: stops the OS service and does NOT boot out a
