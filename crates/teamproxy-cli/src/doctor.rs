@@ -20,7 +20,7 @@ use teamproxy_core::config::{
     relative_shared_byok_config, shared_byok_path_for_dir, PoolKind, ServerStateFile,
     SharedByokLocation, TeamProxyConfig,
 };
-use teamproxy_core::lifecycle::{service_owns_config, MULTICALL_BIN_NAMES};
+use teamproxy_core::lifecycle::{owned_legacy, service_owns_config, MULTICALL_BIN_NAMES};
 use teamproxy_platform::{LegacyService, ServiceConfig, ServiceStatus};
 use teamproxy_server::lifecycle::{local_server_port, probe_local_server};
 
@@ -790,16 +790,16 @@ async fn gather_pool(pool: PoolKind, cfg_dir: &Path) -> PoolFacts {
         let path = config_path.clone();
         tokio::task::spawn_blocking(move || {
             let label = ServiceConfig::default_label(pool.pool_key());
-            let owns_config = service_owns_config(
-                teamproxy_platform::service_config_path(&label).as_deref(),
-                &pool_config_path(&teamproxy_platform::default_config_dir(), pool),
-                &path,
-            );
+            let default_config = pool_config_path(&teamproxy_platform::default_config_dir(), pool);
+            let owns = |label: &str| {
+                service_owns_config(&teamproxy_platform::service_definition(label), pool, &default_config, &path)
+            };
+            let owns_config = owns(&label);
             ServiceFacts {
                 status: teamproxy_platform::service_status(&label).ok(),
                 owns_config,
                 legacy: if owns_config {
-                    teamproxy_platform::detect_legacy_services(pool.pool_key())
+                    owned_legacy(teamproxy_platform::detect_legacy_services(pool.pool_key()), owns)
                 } else {
                     Vec::new()
                 },

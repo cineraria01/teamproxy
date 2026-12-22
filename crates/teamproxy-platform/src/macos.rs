@@ -1,13 +1,13 @@
 #![cfg(target_os = "macos")]
 
 use crate::launchd::{
-    exit_wait, find_entry, legacy_running_detail, legacy_services_from, parse_launchctl_list,
-    plan_install_rollback, plan_restart_legacy, plan_retire_legacy, plan_service_install,
-    plan_service_start, plan_service_stop, plan_service_uninstall, plan_stop_legacy,
-    plist_env_value, pool_for_service_label, render_plist, restarted_labels, step_labels,
+    exit_wait, find_entry, legacy_running_detail, legacy_services_from, loaded_job_definition,
+    parse_launchctl_list, plan_install_rollback, plan_restart_legacy, plan_retire_legacy,
+    plan_service_install, plan_service_start, plan_service_stop, plan_service_uninstall,
+    plan_stop_legacy, plist_definition, plist_env_value, pool_for_service_label, render_plist, restarted_labels, step_labels,
     xml_escape, ExistingServiceSnapshot, LaunchctlEntry, LaunchctlStep, RetirePlan, RunningJob,
 };
-use crate::{ProcessIdentity, ServiceConfig, ServiceStatus};
+use crate::{ProcessIdentity, ServiceConfig, ServiceDefinition, ServiceStatus};
 use anyhow::{anyhow, Context, Result};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -369,10 +369,22 @@ fn legacy_backup_dir() -> PathBuf {
         .join("legacy-launchagents")
 }
 
-/// Environment value `key` recorded in the installed plist of `label` (see `render_plist`).
-pub(crate) fn service_env_value(label: &str, key: &str) -> Option<String> {
-    let text = fs::read_to_string(plist_path(label)).ok()?;
-    plist_env_value(&text, key)
+/// The job is looked up in the same `gui/<uid>` domain `bootout` acts on: `launchctl list` misses it
+/// from an SSH session.
+pub fn service_definition(label: &str) -> ServiceDefinition {
+    let target = format!("{}/{label}", gui_domain());
+    let Ok(out) = Command::new("/bin/launchctl").args(["print", &target]).stdin(Stdio::null()).output() else {
+        return ServiceDefinition::Unknown;
+    };
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    loaded_job_definition(out.status.success(), &stdout, &stderr).unwrap_or_else(|| {
+        let path = plist_path(label);
+        match fs::read_to_string(&path) {
+            Ok(text) => plist_definition(Some(&path), plist_env_value(&text, crate::SERVICE_CONFIG_ENV)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ServiceDefinition::Absent,
+            Err(_) => ServiceDefinition::Unknown,
+        }
+    })
 }
 
 pub fn detect_legacy_services(pool: &str) -> Vec<crate::LegacyService> {

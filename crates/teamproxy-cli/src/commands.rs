@@ -32,8 +32,7 @@ use teamproxy_core::cli_tools::{
 };
 use teamproxy_core::codex_session::is_codex_session_id;
 use teamproxy_core::config::{
-    atomic_config_update, clear_server_state, get_config_path, get_quota_cache_path,
-    get_server_state_path, load_config, load_config_readonly, load_or_create_config, now_ms,
+    atomic_config_update, clear_server_state, get_config_path, load_config, load_config_readonly, load_or_create_config, now_ms,
     plan_oauth_import, pool_config_mismatch, pool_config_path, redact_log_line,
     relative_shared_byok_config, validate_account_name, AccountConfig, OAuthImportInput, PoolKind,
     RemoteClientConfig,
@@ -41,7 +40,8 @@ use teamproxy_core::config::{
 };
 pub use teamproxy_core::lifecycle::MULTICALL_BIN_NAMES;
 use teamproxy_core::lifecycle::{
-    reauth_identity_matches, service_owns_config, LoginIdentity, RestartPlan, SyncOutcome,
+    reauth_identity_matches, service_install_conflict, service_owns_config, LoginIdentity, RestartPlan,
+    SyncOutcome,
 };
 use teamproxy_core::providers::agy::{
     build_agy_run_env, login_agy_oauth, parse_agy_credentials, parse_agy_stored_login,
@@ -77,15 +77,15 @@ use teamproxy_platform::{
     create_multicall_link, default_bin_dir, default_config_dir, default_tailscale_bin,
     is_process_alive, open_browser, plan_self_link, remove_multicall_link,
     self_binary_path, self_link_path, self_link_removable,
-    service_install, service_stop, service_uninstall, write_atomic_file, SelfLinkPlan,
+    service_install, write_atomic_file, SelfLinkPlan,
     ServiceConfig, TempDirGuard, SELF_LINK_NAME,
 };
 use teamproxy_server::auto_update_task::{live_checkers_at, UpdateChecker};
 use teamproxy_server::lifecycle::{
     local_server_owned, local_server_port, port_accepts_tcp, probe_local_server,
-    probe_local_server_with, respawn_daemon_local_server_with, restart_local_server_with,
-    service_config_for, start_local_server_with, stop_local_server, system_ops,
-    verified_local_server, LifecycleError, LifecycleTimeouts, RestartReport, ServerLaunch,
+    probe_local_server_with, purge_pool_with, respawn_daemon_local_server_with,
+    restart_local_server_with, service_config_for, start_local_server_with, stop_local_server,
+    system_ops, verified_local_server, LifecycleError, LifecycleOps, LifecycleTimeouts, RestartReport, ServerLaunch,
     SharedOps, StopReport,
 };
 use teamproxy_server::remote::{
@@ -351,22 +351,31 @@ pub async fn dispatch(argv: &[String]) -> i32 {
         println!("{help}");
         return 0;
     }
-    if let Err(msg) = check_command_args(cmd, sub_args) {
+    let refuse = |msg: String| {
         let msg = format!("[{cmd}] {msg} — 도움말: {} {cmd} --help", inv.pool.cli_name());
         if as_json {
             println!("{}", json_error_line("usage", &msg));
         } else {
             eprint_redacted(&msg);
         }
-        return 2;
+        2
+    };
+    if let Err(msg) = check_command_args(cmd, sub_args) {
+        return refuse(msg);
     }
 
     // Subcommands that do not bind to a single pool config file.
     if cmd == "install" {
-        return cmd_install(sub_args).await;
+        return match parse_pools_flag(sub_args) {
+            Ok(pools) => cmd_install(&pools, sub_args).await,
+            Err(e) => refuse(e.to_string()),
+        };
     }
     if cmd == "uninstall" {
-        return cmd_uninstall(sub_args);
+        return match uninstall_pools(&inv, sub_args) {
+            Ok(pools) => cmd_uninstall(&pools, sub_args).await,
+            Err(e) => refuse(e.to_string()),
+        };
     }
     if cmd == "gui" {
         return cmd_gui(sub_args);
@@ -567,9 +576,9 @@ fn help_entries<'a>(help: &'a str, cmd: &str) -> Vec<&'a str> {
     out
 }
 
-/// The arguments a server lifecycle command takes: switches, then flags with a value
-/// (`--port N` or `--port=N`). `None`: the command is not checked here. The callers that must
-/// keep working are listed in the `real_lifecycle_invocations_are_never_refused` test.
+/// The arguments a server lifecycle command or `install`/`uninstall` takes: switches, then flags
+/// with a value (`--port N` or `--port=N`). `None`: the command is not checked here. The callers
+/// that must keep working are listed in the `real_lifecycle_invocations_are_never_refused` test.
 fn lifecycle_args(cmd: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
     match cmd {
         // `--headless` does nothing: the old Node server's flag, still in the Linux machines'
@@ -577,12 +586,16 @@ fn lifecycle_args(cmd: &str) -> Option<(&'static [&'static str], &'static [&'sta
         "server" => Some((&["--daemon", "--json", "--headless"], &["--port", "--host", "--config"])),
         "stop" => Some((&["--json"], &["--config"])),
         "restart" => Some((&["--json", "--headless"], &["--port", "--host", "--config"])),
+        "install" => Some((&["--service", "--no-clis", "--json"], &["--pools", "--config-dir", "--bin-dir"])),
+        "uninstall" => Some((&["--purge", "--json"], &["--pools", "--config-dir", "--bin-dir"])),
         _ => None,
     }
 }
 
-/// `Err` naming the first argument a server lifecycle command does not take (they used to skip
-/// it, so a mistyped flag still started, stopped or restarted the server). Other commands pass.
+/// `Err` naming the first argument a command of [`lifecycle_args`] does not take, or a flag whose
+/// value is missing or empty (they used to skip it, so a mistyped flag still started, stopped or
+/// restarted the server, and `uninstall --pool claude --purge` deleted every pool). Other
+/// commands pass.
 pub fn check_command_args(cmd: &str, args: &[String]) -> std::result::Result<(), String> {
     let Some((switches, value_flags)) = lifecycle_args(cmd) else {
         return Ok(());
@@ -593,19 +606,14 @@ pub fn check_command_args(cmd: &str, args: &[String]) -> std::result::Result<(),
         if switches.contains(&a) {
             continue;
         }
-        if value_flags.contains(&a) {
-            if it.next().is_none() {
-                return Err(format!("{a} 값이 없습니다"));
-            }
-            continue;
+        let (flag, inline) = a.split_once('=').map_or((a, None), |(f, v)| (f, Some(v)));
+        if !value_flags.contains(&flag) {
+            return Err(format!("알 수 없는 인자입니다: {a}"));
         }
-        if value_flags
-            .iter()
-            .any(|f| a.strip_prefix(f).is_some_and(|rest| rest.starts_with('=')))
-        {
-            continue;
+        let value = inline.or_else(|| it.next().map(String::as_str).filter(|v| !v.starts_with("--")));
+        if value.is_none_or(|v| v.trim().is_empty()) {
+            return Err(format!("{flag} 값이 없습니다"));
         }
-        return Err(format!("알 수 없는 인자입니다: {a}"));
     }
     Ok(())
 }
@@ -664,7 +672,9 @@ BYOK & 원격:
   statusline [--mcp] [--pool <풀>] [--width N]    터미널/Codex MCP 상태줄
   install [--pools claude,codex,agy,grok,cursor,gateway] [--service] [--no-clis] [--json]
                                                   (없는 Claude Code·Codex·agy CLI는 공식 설치기로 자동 설치, --no-clis로 생략)
-  uninstall [--pools <풀,...>] [--purge] [--json]   (풀 이름이 틀리면 아무것도 지우지 않음)
+  uninstall [--pools <풀,...|all>] [--purge] [--json]
+      풀 별칭({cli} uninstall)으로 부르면 그 풀만, --pools가 있으면 그 풀들만 제거. 모르는 인자는 거절
+      --purge: 그 풀 서버를 끄고 계정 설정까지 삭제 (풀을 적어야 함, 전부는 --pools all). 못 끄면 설정을 남김
   doctor [--json]                                 읽기 전용 자가진단 (설정·서버·서비스·계정·PATH)
   gui                                             데스크톱 GUI 실행
   self-update [--check] [--force] [--json]
@@ -1467,15 +1477,19 @@ async fn wait_for_shutdown_signal(handle: &teamproxy_server::ProxyHandle) {
     }
 }
 
-/// Whether the installed OS service for `pool` runs `config_path` (the shared
-/// [`service_owns_config`] rule) — uninstall never touches a service another config owns.
-fn service_manages_config(pool: PoolKind, config_path: &Path) -> bool {
-    let label = ServiceConfig::default_label(pool.pool_key());
-    service_owns_config(
-        teamproxy_platform::service_config_path(&label).as_deref(),
-        &pool_config_path(&default_config_dir(), pool),
-        config_path,
-    )
+/// Remove `pool`'s OS service when it is `config_path`'s ([`service_owns_config`]): uninstall never
+/// touches a service that runs another config, or one it cannot tell. The `services` JSON entry.
+fn remove_owned_service(ops: &dyn LifecycleOps, pool: PoolKind, config_path: &Path) -> Value {
+    let label = ops.service_label(pool);
+    let definition = ops.service_definition(&label);
+    if !service_owns_config(&definition, pool, &ops.default_config_path(pool), config_path) {
+        return json!({ "action": "skipped_not_owned" });
+    }
+    let _ = ops.service_stop(&label);
+    match ops.service_uninstall(&label) {
+        Ok(()) => json!({ "label": label, "action": "removed" }),
+        Err(e) => json!({ "label": label, "action": "error", "error": e.to_string() }),
+    }
 }
 
 /// `stop --json` body for a [`StopReport`].
@@ -5010,19 +5024,39 @@ async fn cmd_statusline(default_pool: PoolKind, args: &[String]) -> i32 {
 
 // ── Install / Uninstall / GUI ────────────────────────────────────────────
 
-/// Pools named by `--pools a,b,…` (all pools only when the flag is absent). Any name that is
-/// not a pool — a typo, an empty list, a missing value — is an error, never "all pools":
-/// `uninstall --purge` acts on exactly the pools named.
+fn has_pools_flag(args: &[String]) -> bool {
+    before_double_dash(args).iter().any(|a| a == "--pools" || a.starts_with("--pools="))
+}
+
+/// The pools `uninstall` acts on: `--pools` when given, else the pool of the alias or prefix it was
+/// called through (`teamclaude uninstall`), else every pool — but `--purge` deletes accounts, so
+/// there every pool must be asked for by name (`--pools all`).
+pub fn uninstall_pools(inv: &ResolvedInvocation, args: &[String]) -> Result<Vec<PoolKind>> {
+    if !has_pools_flag(args) {
+        if inv.invoked_as_pool_alias {
+            return Ok(vec![inv.pool]);
+        }
+        if has_flag_before_double_dash(args, "--purge") {
+            return Err(anyhow!(
+                "--purge는 계정이 든 설정 파일을 지우므로 풀을 적어야 합니다: --pools claude,codex 또는 전부 지우려면 --pools all"
+            ));
+        }
+    }
+    parse_pools_flag(args)
+}
+
+/// Pools named by `--pools a,b,…` or `--pools all` (all pools also when the flag is absent). Any
+/// name that is not a pool — a typo, an empty list, a missing value — is an error, never "all
+/// pools": `uninstall --purge` acts on exactly the pools named.
 pub fn parse_pools_flag(args: &[String]) -> Result<Vec<PoolKind>> {
-    let present = args
-        .iter()
-        .take_while(|a| *a != "--")
-        .any(|a| a == "--pools" || a.starts_with("--pools="));
-    if !present {
+    if !has_pools_flag(args) {
         return Ok(PoolKind::ALL.to_vec());
     }
     let raw = flag_value_before_sep(args, "--pools")
         .ok_or_else(|| anyhow!("--pools 값이 없습니다 (예: --pools claude,codex)."))?;
+    if raw.trim().eq_ignore_ascii_case("all") {
+        return Ok(PoolKind::ALL.to_vec());
+    }
     let mut pools = Vec::new();
     let mut unknown = Vec::new();
     for name in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -5034,7 +5068,7 @@ pub fn parse_pools_flag(args: &[String]) -> Result<Vec<PoolKind>> {
     }
     if !unknown.is_empty() {
         return Err(anyhow!(
-            "알 수 없는 풀 이름: {} (가능: claude, codex, agy, grok, cursor, gateway)",
+            "알 수 없는 풀 이름: {} (가능: claude, codex, agy, grok, cursor, gateway, 또는 all 하나)",
             unknown.join(", ")
         ));
     }
@@ -5044,7 +5078,7 @@ pub fn parse_pools_flag(args: &[String]) -> Result<Vec<PoolKind>> {
     Ok(pools)
 }
 
-/// Report a usage error for install/uninstall in the requested output mode.
+/// Report a usage error in the requested output mode.
 fn usage_failure(as_json: bool, code: &str, msg: &str) -> i32 {
     if as_json {
         return emit_json_err(code, msg);
@@ -5169,12 +5203,8 @@ fn uninstall_self_link(bin_dir: &Path, all_pools: bool) -> &'static str {
     }
 }
 
-async fn cmd_install(args: &[String]) -> i32 {
+async fn cmd_install(pools: &[PoolKind], args: &[String]) -> i32 {
     let as_json = has_flag_before_double_dash(args, "--json");
-    let pools = match parse_pools_flag(args) {
-        Ok(p) => p,
-        Err(e) => return usage_failure(as_json, "usage", &e.to_string()),
-    };
     let register_service = has_flag_before_double_dash(args, "--service");
     let bin_dir = bin_dir_arg(args);
     let cfg_dir = config_dir_arg(args);
@@ -5207,7 +5237,7 @@ async fn cmd_install(args: &[String]) -> i32 {
 
     let mut installed_pools = serde_json::Map::new();
     let mut service_failures: Vec<String> = Vec::new();
-    for pool in &pools {
+    for pool in pools {
         let alias = pool.cli_name();
         if let Err(e) = create_multicall_link(&exe, &bin_dir, alias) {
             if as_json {
@@ -5221,10 +5251,19 @@ async fn cmd_install(args: &[String]) -> i32 {
         }
 
         let cfg_path = pool_config_path(&cfg_dir, *pool);
+        let label = ServiceConfig::default_label(pool.pool_key());
+        // Labels are per OS user: never take over (or retire) a service that runs another config.
+        let conflict = register_service
+            .then(|| {
+                let legacy = teamproxy_platform::detect_legacy_services(pool.pool_key());
+                let legacy = legacy.iter().map(|l| l.label.as_str());
+                service_install_conflict(&label, legacy, *pool, &cfg_path, teamproxy_platform::service_definition)
+            })
+            .flatten();
         // Only a registered server needs a config before login (`allowNoAccounts`); links alone leave none behind.
         let cfg_status = if cfg_path.exists() {
             "existing_kept"
-        } else if !register_service {
+        } else if !register_service || conflict.is_some() {
             "not_created"
         } else {
             let mut def = TeamProxyConfig::create_default(*pool);
@@ -5243,9 +5282,12 @@ async fn cmd_install(args: &[String]) -> i32 {
         if register_service {
             // `service_install` retires a legacy service on the same port itself, as one step
             // with the install (rolled back together when the install fails).
-            let label = ServiceConfig::default_label(pool.pool_key());
             let svc_cfg = service_config_for(*pool, label.clone(), exe.clone(), &cfg_path);
-            match service_install(&svc_cfg) {
+            let installed = match conflict {
+                Some(why) => Err(anyhow!(why)),
+                None => service_install(&svc_cfg),
+            };
+            match installed {
                 Ok(st) => svc_status = serde_json::to_value(st).unwrap_or(Value::Null),
                 Err(e) => {
                     service_failures.push(format!("{} 서비스 등록({label}): {e}", pool.cli_name()));
@@ -5334,7 +5376,7 @@ async fn cmd_install(args: &[String]) -> i32 {
     let clis = if has_flag_before_double_dash(args, "--no-clis") {
         Vec::new()
     } else {
-        auto_install_missing_clis(&pools, as_json).await
+        auto_install_missing_clis(pools, as_json).await
     };
     // A missing CLI is reported with its retry command; links and services are what `ok` covers.
     let ok = service_failures.is_empty();
@@ -5480,39 +5522,33 @@ pub fn uninstall_service_failures(services: &serde_json::Map<String, Value>) -> 
         .collect()
 }
 
-fn cmd_uninstall(args: &[String]) -> i32 {
+async fn cmd_uninstall(pools: &[PoolKind], args: &[String]) -> i32 {
     let as_json = has_flag_before_double_dash(args, "--json");
     let purge = has_flag_before_double_dash(args, "--purge");
-    let pools = match parse_pools_flag(args) {
-        Ok(p) => p,
-        Err(e) => return usage_failure(as_json, "usage", &e.to_string()),
-    };
     let bin_dir = bin_dir_arg(args);
     let cfg_dir = config_dir_arg(args);
 
+    let ops = system_ops();
     let mut removed = Vec::new();
     let mut services = serde_json::Map::new();
     let mut link_failures: Vec<String> = Vec::new();
-    for pool in &pools {
+    let mut purge_failures: Vec<String> = Vec::new();
+    for pool in pools {
         let cfg_path = pool_config_path(&cfg_dir, *pool);
-        // The OS service is installed for the default pool config; uninstalling some other
-        // config (`--config-dir /tmp/x`, tests) must never stop or remove the machine's service.
-        let service_result = if service_manages_config(*pool, &cfg_path) {
-            let label = ServiceConfig::default_label(pool.pool_key());
-            let _ = service_stop(&label);
-            match service_uninstall(&label) {
-                Ok(()) => json!({ "label": label, "action": "removed" }),
-                Err(e) => json!({ "label": label, "action": "error", "error": e.to_string() }),
-            }
-        } else {
-            json!({ "action": "skipped_not_owned" })
-        };
+        // The service first: it would start the server again while its files are deleted.
+        let service_result = remove_owned_service(ops.as_ref(), *pool, &cfg_path);
+        let service_failed = service_result["action"] == "error";
         services.insert(pool.pool_key().to_string(), service_result);
         link_failures.extend(remove_pool_links_with(*pool, &bin_dir, remove_multicall_link));
         if purge {
-            let _ = std::fs::remove_file(&cfg_path);
-            let _ = std::fs::remove_file(get_server_state_path(&cfg_path));
-            let _ = std::fs::remove_file(get_quota_cache_path(&cfg_path));
+            let purged = if service_failed {
+                Err("OS 서비스를 제거하지 못해 서버가 다시 뜰 수 있습니다.".to_string())
+            } else {
+                purge_pool_with(&ops, *pool, &cfg_path).await.map_err(|e| e.to_string())
+            };
+            if let Err(e) = purged {
+                purge_failures.push(format!("{} ({}): {e}", pool.pool_key(), cfg_path.display()));
+            }
         }
         removed.push(pool.pool_key());
     }
@@ -5527,7 +5563,8 @@ fn cmd_uninstall(args: &[String]) -> i32 {
     }
 
     let failures = uninstall_service_failures(&services);
-    let ok = failures.is_empty() && link_failures.is_empty();
+    let ok = failures.is_empty() && link_failures.is_empty() && purge_failures.is_empty();
+    let purged = purge && purge_failures.is_empty();
     if as_json {
         println!(
             "{}",
@@ -5535,22 +5572,27 @@ fn cmd_uninstall(args: &[String]) -> i32 {
                 "done": true,
                 "ok": ok,
                 "removed": removed,
-                "purged": purge,
+                "purged": purged,
                 "selfLink": self_link,
                 "services": services,
                 "serviceFailures": failures,
                 "linkFailures": link_failures,
+                "purgeFailures": purge_failures,
             })
         );
     } else {
         println!(
-            "teamproxy 제거 완료 (풀: {:?}, 설정 삭제: {purge}).",
+            "teamproxy 제거 {} (풀: {:?}, 설정 삭제: {purged}).",
+            if ok { "완료" } else { "일부 실패" },
             removed
         );
         for (pool, r) in &services {
             if r["action"] == "skipped_not_owned" {
-                println!("  {pool}: OS 서비스는 기본 설정용이라 건드리지 않았습니다.");
+                println!("  {pool}: OS 서비스가 이 설정을 실행하는 것으로 확인되지 않아 건드리지 않았습니다.");
             }
+        }
+        for f in &purge_failures {
+            eprint_redacted(&format!("  설정을 지우지 않음: {f}"));
         }
         if self_link == "kept_real_binary" {
             println!(
@@ -6633,6 +6675,7 @@ pub fn check_pid_alive(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use teamproxy_platform::ServiceDefinition;
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
@@ -6793,6 +6836,21 @@ mod tests {
             let err = check(cmd, args).expect_err(&format!("{cmd} {args:?}"));
             assert!(err.contains(bad), "{cmd} {args:?}: {err}");
         }
+        for (cmd, args, bad) in [
+            ("uninstall", &["claude", "--purge"][..], "claude"),
+            ("uninstall", &["--pool", "claude", "--purge"], "--pool"),
+            ("uninstall", &["--service"], "--service"),
+            ("uninstall", &["--pools", "--purge"], "--pools 값이 없습니다"),
+            ("uninstall", &["--pools="], "--pools 값이 없습니다"),
+            ("uninstall", &["--config-dir", "", "--purge"], "--config-dir 값이 없습니다"),
+            ("uninstall", &["--", "--purge"], "--"),
+            ("install", &["--purge"], "--purge"),
+            ("install", &["--services"], "--services"),
+            ("install", &["--bin-dir"], "--bin-dir 값이 없습니다"),
+        ] {
+            let err = check(cmd, args).expect_err(&format!("{cmd} {args:?}"));
+            assert!(err.contains(bad), "{cmd} {args:?}: {err}");
+        }
         // Other commands are not checked here.
         assert_eq!(check("status", &["--whatever"]), Ok(()));
         assert_eq!(check("run", &["--model", "x"]), Ok(()));
@@ -6856,6 +6914,26 @@ mod tests {
         // MacBook Air GUI daemon: `teamproxy claude|cursor server --config <path>`.
         for pool in ["claude", "cursor"] {
             calls.push((s(&["/x/teamproxy", pool, "server", "--config", cfg_s]), "server"));
+        }
+        // README, CLAUDE.md and `doctor` hints; the GUI installs and uninstalls without the CLI.
+        for args in [
+            &["install"][..],
+            &["install", "--service"],
+            &["install", "--no-clis"],
+            &["install", "--pools", "claude,codex,agy", "--service", "--no-clis", "--json"],
+            &["install", "--pools=all", "--bin-dir", "/b", "--config-dir", "/c"],
+        ] {
+            calls.push((line("/x/teamproxy", &s(args)), "install"));
+        }
+        for args in [
+            &["uninstall"][..],
+            &["uninstall", "--json"],
+            &["uninstall", "--pools", "claude,codex", "--purge"],
+            &["uninstall", "--pools", "all", "--purge", "--json"],
+            &["claude", "uninstall", "--purge"],
+            &["uninstall", "--pools=cursor", "--bin-dir=/b", "--config-dir=/c", "--purge"],
+        ] {
+            calls.push((line("/x/teamproxy", &s(args)), "uninstall"));
         }
 
         for (argv, want) in &calls {
@@ -6990,6 +7068,51 @@ mod tests {
         );
         // Nothing attempted: nothing printed.
         assert!(auto_install_summary_lines(&[]).is_empty());
+    }
+
+    #[test]
+    fn uninstall_acts_on_the_named_pools_else_the_alias_pool_and_purges_all_only_when_told() {
+        let pools = |argv: &[&str]| {
+            let inv = resolve_multicall(&s(argv));
+            uninstall_pools(&inv, select_command(&inv).1)
+        };
+        for argv in [&["teamgrok", "uninstall", "--purge"][..], &["teamproxy", "grok", "uninstall", "--purge"]] {
+            assert_eq!(pools(argv).unwrap(), [PoolKind::Grok], "{argv:?}");
+        }
+        assert_eq!(pools(&["teamgrok", "uninstall", "--pools", "codex", "--purge"]).unwrap(), [PoolKind::Codex]);
+        assert_eq!(pools(&["teamgrok", "uninstall", "--pools", "ALL", "--purge"]).unwrap(), PoolKind::ALL);
+        assert_eq!(pools(&["teamproxy", "uninstall"]).unwrap(), PoolKind::ALL);
+        assert_eq!(pools(&["teamproxy", "uninstall", "--pools=all", "--purge"]).unwrap(), PoolKind::ALL);
+        let err = pools(&["teamproxy", "uninstall", "--purge"]).unwrap_err().to_string();
+        assert!(err.contains("--pools all"), "{err}");
+        assert!(pools(&["teamproxy", "uninstall", "--pools", "claude,all"]).is_err());
+    }
+
+    /// `HOME` pointing elsewhere: the service manager still holds the real home's service.
+    #[test]
+    fn uninstall_removes_only_the_service_that_runs_its_config() {
+        let cfg = Path::new("/fake/.config/teamclaude.json");
+        let remove = |definition: ServiceDefinition| {
+            let ops = FakeHandOverOps::with_definition(definition, cfg.to_path_buf(), None);
+            let result = remove_owned_service(ops.as_ref(), PoolKind::Anthropic, cfg);
+            let calls = ops.calls.lock().unwrap().clone();
+            (result["action"].as_str().unwrap().to_string(), calls)
+        };
+        for theirs in [
+            ServiceDefinition::DefaultsIn("/real/.config".into()),
+            ServiceDefinition::Config("/real/.config/teamclaude.json".into()),
+            ServiceDefinition::Unknown,
+        ] {
+            assert_eq!(remove(theirs.clone()), ("skipped_not_owned".to_string(), vec![]), "{theirs:?}");
+        }
+        for ours in [
+            ServiceDefinition::Absent,
+            ServiceDefinition::Config(cfg.to_path_buf()),
+            ServiceDefinition::DefaultsIn("/fake/.config".into()),
+        ] {
+            let (action, calls) = remove(ours.clone());
+            assert_eq!((action.as_str(), calls), ("removed", s(&["service_stop", "service_uninstall"])), "{ours:?}");
+        }
     }
 
     #[test]
@@ -8002,6 +8125,7 @@ mod tests {
     }
 
     struct FakeHandOverOps {
+        definition: ServiceDefinition,
         default_config: PathBuf,
         legacy: Vec<teamproxy_platform::LegacyService>,
         next_pid: u32,
@@ -8014,7 +8138,16 @@ mod tests {
 
     impl FakeHandOverOps {
         fn with_legacy_plist(default_config: PathBuf, reserved: Option<teamproxy_testkit::ReservedPort>) -> Arc<Self> {
+            Self::with_definition(ServiceDefinition::Absent, default_config, reserved)
+        }
+
+        fn with_definition(
+            definition: ServiceDefinition,
+            default_config: PathBuf,
+            reserved: Option<teamproxy_testkit::ReservedPort>,
+        ) -> Arc<Self> {
             Arc::new(Self {
+                definition,
                 default_config,
                 legacy: vec![teamproxy_platform::LegacyService {
                     label: "com.hyeongsu.teamclaude".into(),
@@ -8055,14 +8188,18 @@ mod tests {
         fn service_status(&self, label: &str) -> Result<teamproxy_platform::ServiceStatus> {
             Err(anyhow!("no service {label}"))
         }
-        fn service_config_path(&self, _label: &str) -> Option<PathBuf> {
-            None
+        fn service_definition(&self, _label: &str) -> ServiceDefinition {
+            self.definition.clone()
         }
         fn default_config_path(&self, _pool: PoolKind) -> PathBuf {
             self.default_config.clone()
         }
         fn service_stop(&self, _label: &str) -> Result<()> {
             self.calls.lock().unwrap().push("service_stop".into());
+            Ok(())
+        }
+        fn service_uninstall(&self, _label: &str) -> Result<()> {
+            self.calls.lock().unwrap().push("service_uninstall".into());
             Ok(())
         }
         fn service_restart(

@@ -18,8 +18,9 @@ impl Scene {
         std::fs::create_dir_all(tmp.path().join("cfg")).unwrap();
         std::fs::create_dir_all(tmp.path().join("bin")).unwrap();
         for f in POOL_FILES {
-            // Port 0: "is a server up?" can never meet a real pool server on this machine.
-            std::fs::write(tmp.path().join("cfg").join(f), "{\"proxy\":{\"port\":0},\"accounts\":[]}\n").unwrap();
+            // A closed port: "is a server up?" can never meet a real pool server on this machine.
+            let cfg = format!("{{\"proxy\":{{\"port\":{}}},\"accounts\":[]}}\n", teamproxy_testkit::closed_port());
+            std::fs::write(tmp.path().join("cfg").join(f), cfg).unwrap();
         }
         Self { tmp }
     }

@@ -22,7 +22,7 @@ use teamproxy_core::byok::{
     SharedByokConfig, DEFAULT_BYOK_PREFIX, DEFAULT_MAX_CONCURRENT, DEFAULT_MIN_USABLE_ACCOUNTS,
 };
 use teamproxy_core::config::{
-    atomic_config_update, get_config_path, get_quota_cache_path, get_server_state_path,
+    atomic_config_update, get_config_path, get_quota_cache_path,
     load_config, load_or_create_config, now_ms, plan_oauth_import, pool_config_path,
     read_server_state, redact_log_line, relative_shared_byok_config,
     shared_byok_location_for_configs, load_config_readonly, AccountConfig,
@@ -35,7 +35,7 @@ use teamproxy_core::gemini_mcp::accounts::{
 use teamproxy_core::gemini_mcp::registration::{self as gemini_registration, Registration};
 use teamproxy_core::gemini_mcp::relay::{self as gemini_relay, RelayStatus};
 use teamproxy_core::gemini_mcp::{GeminiError, RelaySessionState, ScanResult, UsageRefreshResult};
-use teamproxy_core::lifecycle::{RestartPlan, SyncOutcome};
+use teamproxy_core::lifecycle::{service_install_conflict, service_owns_config, RestartPlan, SyncOutcome};
 use teamproxy_core::subscription::normalize_subscription_cancellation;
 use teamproxy_core::metrics::HostTracker;
 use teamproxy_core::providers::agy::{
@@ -67,12 +67,12 @@ use teamproxy_platform::{
     create_unique_private_dir, default_bin_dir, default_config_dir, default_tailscale_bin,
     expand_tilde, is_process_alive, open_browser, plan_self_link, platform_name,
     private_temp_root, remove_multicall_link, resolve_binary_in_path, self_link_removable,
-    service_install, service_status, service_stop, service_uninstall, LegacyService, SelfLinkPlan, ServiceConfig, ServiceStatus, TempDirGuard, SELF_LINK_NAME,
+    service_install, service_status, service_stop, service_uninstall, LegacyService, SelfLinkPlan, ServiceConfig, ServiceDefinition, ServiceStatus, TempDirGuard, SELF_LINK_NAME,
 };
 use teamproxy_server::auto_update_task::{announce_this_process, effective_target_installed_version, APP_CHECKER};
 use teamproxy_server::lifecycle::{
     local_server_port, notify_running_server_sync as notify_server_sync,
-    probe_local_server, restart_local_server_opt, server_log_path, stop_local_server,
+    probe_local_server, purge_pool, restart_local_server_opt, server_log_path, stop_local_server,
     RestartReport, StopReport,
 };
 use teamproxy_server::remote::{
@@ -4502,6 +4502,9 @@ trait ServiceOps {
     fn install(&self, cfg: &ServiceConfig) -> Result<(), String>;
     fn stop(&self, label: &str) -> Result<(), String>;
     fn uninstall(&self, label: &str) -> Result<(), String>;
+    fn definition(&self, label: &str) -> ServiceDefinition;
+    /// Stop the pool's server and delete its files ([`purge_pool`]).
+    fn purge(&self, pool: PoolKind, cfg_path: &Path) -> Result<(), String>;
 }
 
 /// [`ServiceOps`] of this OS (`teamproxy-platform`).
@@ -4522,6 +4525,13 @@ impl ServiceOps for OsServices {
     }
     fn uninstall(&self, label: &str) -> Result<(), String> {
         service_uninstall(label).map_err(|e| e.to_string())
+    }
+    fn definition(&self, label: &str) -> ServiceDefinition {
+        teamproxy_platform::service_definition(label)
+    }
+    fn purge(&self, pool: PoolKind, cfg_path: &Path) -> Result<(), String> {
+        // Called from `run_blocking`, off the async workers.
+        tokio::runtime::Handle::current().block_on(purge_pool(pool, cfg_path)).map_err(|e| e.to_string())
     }
 }
 
@@ -4561,6 +4571,21 @@ fn install_cli_and_services_at(
             let _ = create_multicall_link(cli_bin, bin_dir, "teamcursor");
         }
         let cfg_path = pool_config_path(cfg_dir, pool);
+        let label = ServiceConfig::default_label(pool.pool_key());
+        // `service_install` itself retires (and backs up) legacy `com.hyeongsu.team*`
+        // services of the pool, restoring them if the install fails; they are only listed
+        // here for the result message and the ownership check.
+        let legacy_before: Vec<String> = register_service
+            .then(|| services.status(&label).ok())
+            .flatten()
+            .map(|s| s.legacy.into_iter().map(|l| l.label).collect())
+            .unwrap_or_default();
+        if register_service {
+            let legacy = legacy_before.iter().map(String::as_str);
+            if let Some(why) = service_install_conflict(&label, legacy, pool, &cfg_path, |l| services.definition(l)) {
+                return Err(format!("{} 자동 시작 서비스 등록 실패: {why}", pool_display_label(pool)));
+            }
+        }
         // Same rule as `teamproxy install`: only a registered server needs a config before login.
         // Locked read-modify-write, and a remote-client config never gets `allowNoAccounts`.
         if register_service && !cfg_path.exists() {
@@ -4573,14 +4598,6 @@ fn install_cli_and_services_at(
             .map_err(|e| format!("기본 설정 생성 실패({}): {e}", cfg_path.display()))?;
         }
         if register_service {
-            let label = ServiceConfig::default_label(pool.pool_key());
-            // `service_install` itself retires (and backs up) legacy `com.hyeongsu.team*`
-            // services of the pool, restoring them if the install fails; they are only listed
-            // here for the result message.
-            let legacy_before: Vec<String> = services
-                .status(&label)
-                .map(|s| s.legacy.into_iter().map(|l| l.label).collect())
-                .unwrap_or_default();
             let svc_cfg = teamproxy_server::lifecycle::service_config_for(
                 pool,
                 label,
@@ -4621,7 +4638,9 @@ pub async fn uninstall_cli_and_services(purge: bool) -> Result<String, String> {
 
 /// Remove every service, link and (with `purge`) pool file; every step is attempted and each
 /// failure — including a service whose state could not be read — is reported instead of being
-/// swallowed.
+/// swallowed. Same rules as `teamproxy uninstall`: a service that is not this config's
+/// ([`service_owns_config`]) is left alone, and a pool whose service or server could not be
+/// stopped keeps its files.
 fn uninstall_cli_and_services_at(
     bin_dir: &Path,
     cfg_dir: &Path,
@@ -4629,23 +4648,33 @@ fn uninstall_cli_and_services_at(
     services: &dyn ServiceOps,
 ) -> Result<String, String> {
     let mut failures: Vec<String> = Vec::new();
-    let mut note = |what: String, res: Result<(), String>| {
+    let mut kept_services: Vec<String> = Vec::new();
+    let mut note = |what: String, res: Result<(), String>| -> bool {
+        let ok = res.is_ok();
         if let Err(e) = res {
             failures.push(format!("{what}: {e}"));
         }
+        ok
     };
     for pool in PoolKind::ALL {
         let label = ServiceConfig::default_label(pool.pool_key());
-        match services.status(&label) {
+        let cfg_path = pool_config_path(cfg_dir, pool);
+        let service_gone = match services.status(&label) {
             Ok(st) if st.installed => {
-                if st.running {
-                    note(format!("{label} 중지"), services.stop(&label));
+                let default_config = pool_config_path(&default_config_dir(), pool);
+                if service_owns_config(&services.definition(&label), pool, &default_config, &cfg_path) {
+                    if st.running {
+                        note(format!("{label} 중지"), services.stop(&label));
+                    }
+                    note(format!("{label} 제거"), services.uninstall(&label))
+                } else {
+                    kept_services.push(label.clone());
+                    true
                 }
-                note(format!("{label} 제거"), services.uninstall(&label));
             }
-            Ok(_) => {}
+            Ok(_) => true,
             Err(e) => note(format!("{label} 상태 조회"), Err(e)),
-        }
+        };
         let mut aliases = vec![pool.cli_name()];
         if pool == PoolKind::Cursor {
             aliases.push("teamcursor");
@@ -4657,14 +4686,12 @@ fn uninstall_cli_and_services_at(
             );
         }
         if purge {
-            let cfg_path = pool_config_path(cfg_dir, pool);
-            for path in [
-                get_server_state_path(&cfg_path),
-                get_quota_cache_path(&cfg_path),
-                cfg_path,
-            ] {
-                note(format!("{} 삭제", path.display()), remove_file_if_present(&path));
-            }
+            let purged = if service_gone {
+                services.purge(pool, &cfg_path)
+            } else {
+                Err("서비스를 제거하지 못해 서버가 다시 뜰 수 있어 지우지 않았습니다".to_string())
+            };
+            note(format!("{} 삭제", cfg_path.display()), purged);
         }
     }
     if self_link_removable(bin_dir) {
@@ -4676,20 +4703,19 @@ fn uninstall_cli_and_services_at(
     if !failures.is_empty() {
         return Err(format!("일부 항목을 제거하지 못했습니다: {}", failures.join(" / ")));
     }
-    Ok(if purge {
+    let mut done = if purge {
         "CLI 심볼릭 링크와 OS 자동 시작 서비스를 제거하고, 풀 설정·상태·쿼터 캐시 파일도 삭제했습니다."
             .to_string()
     } else {
         "CLI 심볼릭 링크와 OS 자동 시작 서비스를 제거했습니다 (계정 설정 파일은 유지됩니다).".to_string()
-    })
-}
-
-fn remove_file_if_present(path: &Path) -> Result<(), String> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.to_string()),
+    };
+    if !kept_services.is_empty() {
+        done.push_str(&format!(
+            " 이 설정을 실행하는 것으로 확인되지 않은 서비스는 건드리지 않았습니다: {}",
+            kept_services.join(", ")
+        ));
     }
+    Ok(done)
 }
 
 // ── Account Login / Import / API Key ─────────────────────────────────────
@@ -8822,6 +8848,8 @@ mod tests {
     struct FakeServices {
         status: Result<ServiceStatus, String>,
         display_error: Option<&'static str>,
+        /// What the service manager holds for every label.
+        definition: ServiceDefinition,
         calls: Mutex<Vec<String>>,
     }
 
@@ -8830,8 +8858,15 @@ mod tests {
             Self {
                 status,
                 display_error: None,
+                definition: ServiceDefinition::Absent,
                 calls: Mutex::new(Vec::new()),
             }
+        }
+        /// Services that run the pool configs of `cfg_dir`.
+        fn running_configs_in(cfg_dir: &Path) -> Self {
+            let mut services = Self::new(Ok(service_state(true, true)));
+            services.definition = ServiceDefinition::DefaultsIn(cfg_dir.to_path_buf());
+            services
         }
         fn calls(&self) -> Vec<String> {
             self.calls.lock().unwrap().clone()
@@ -8862,6 +8897,13 @@ mod tests {
         }
         fn uninstall(&self, label: &str) -> Result<(), String> {
             self.calls.lock().unwrap().push(format!("uninstall {label}"));
+            Ok(())
+        }
+        fn definition(&self, _label: &str) -> ServiceDefinition {
+            self.definition.clone()
+        }
+        fn purge(&self, pool: PoolKind, _cfg_path: &Path) -> Result<(), String> {
+            self.calls.lock().unwrap().push(format!("purge {}", pool.pool_key()));
             Ok(())
         }
     }
@@ -8902,7 +8944,7 @@ mod tests {
     #[test]
     fn install_status_query_error_does_not_hide_a_running_service_from_uninstall() {
         let (dir, _, bin, cfg) = install_layout("install-display-error");
-        let mut services = FakeServices::new(Ok(service_state(true, true)));
+        let mut services = FakeServices::running_configs_in(&cfg);
         services.display_error = Some("systemctl is-enabled failed");
         let view = install_pool_status(PoolKind::Codex, &bin, &cfg, &services);
         assert_eq!(view.service_error.as_deref(), services.display_error);
@@ -9034,13 +9076,40 @@ mod tests {
         }
 
         // An installed, running service is stopped then removed.
-        let installed = FakeServices::new(Ok(service_state(true, true)));
+        let installed = FakeServices::running_configs_in(&cfg_dir);
         uninstall_cli_and_services_at(&bin_dir, &cfg_dir, false, &installed).expect("uninstall");
         let label = ServiceConfig::default_label(PoolKind::Anthropic.pool_key());
         let calls = installed.calls();
         let stop = calls.iter().position(|c| *c == format!("stop {label}")).expect("stopped");
         let rm = calls.iter().position(|c| *c == format!("uninstall {label}")).expect("removed");
         assert!(stop < rm, "{calls:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Labels are per OS user: a service that runs another `HOME`'s config is neither removed nor
+    /// taken over, and a pool whose service could not be checked keeps its files.
+    #[test]
+    fn gui_install_and_uninstall_leave_a_service_of_another_config_alone() {
+        let (dir, cli_bin, bin_dir, cfg_dir) = install_layout("foreign-service");
+        let acted = |services: &FakeServices| -> Vec<String> {
+            services.calls().into_iter().filter(|c| !c.starts_with("status ")).collect()
+        };
+        let purges: Vec<String> = PoolKind::ALL.iter().map(|p| format!("purge {}", p.pool_key())).collect();
+
+        let foreign = FakeServices::running_configs_in(&dir.join("real"));
+        let msg = uninstall_cli_and_services_at(&bin_dir, &cfg_dir, true, &foreign).expect("uninstall");
+        assert!(msg.contains("건드리지 않았습니다"), "{msg}");
+        assert_eq!(acted(&foreign), purges, "only this config's own files were purged");
+
+        let foreign = FakeServices::running_configs_in(&dir.join("real"));
+        let err = install_cli_and_services_at(&cli_bin, &bin_dir, &cfg_dir, true, &foreign).unwrap_err();
+        assert!(err.contains("다른 설정"), "{err}");
+        assert!(acted(&foreign).is_empty(), "{:?}", foreign.calls());
+        assert!(!pool_config_path(&cfg_dir, PoolKind::Anthropic).exists(), "no config left for a refused service");
+
+        let unreadable = FakeServices::new(Err("조회 거부".into()));
+        assert!(uninstall_cli_and_services_at(&bin_dir, &cfg_dir, true, &unreadable).is_err());
+        assert!(acted(&unreadable).is_empty(), "{:?}", unreadable.calls());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

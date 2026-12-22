@@ -9,11 +9,12 @@ use crate::windows_render::{
     parse_win_process_table, render_detached_service_handover_ps, render_multicall_shim,
     render_server_cmd, render_server_vbs, render_task_xml, resolve_handover_log_path,
     restart_windows_service_with, scheduled_service_membership_query, stop_windows_service_with,
-    task_state_query, win_process_query, win_process_table_query,
-    win_start_token, win_start_token_for, windows_service_status, TaskState, WinProcessInfo,
-    WindowsRestartRunner, WindowsStopRunner, WINDOWS_POWERSHELL_REL_PATH,
+    task_action_query, task_script_owner, task_state_query, win_process_query,
+    win_process_table_query, win_start_token, win_start_token_for, windows_service_status,
+    TaskScriptOwner, TaskState, WinProcessInfo, WindowsRestartRunner, WindowsStopRunner,
+    WINDOWS_POWERSHELL_REL_PATH,
 };
-use crate::{ProcessIdentity, ServiceConfig, ServiceStatus};
+use crate::{ProcessIdentity, ServiceConfig, ServiceDefinition, ServiceStatus};
 use anyhow::{anyhow, Context, Result};
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
@@ -186,19 +187,32 @@ pub fn service_uninstall(label: &str) -> Result<()> {
     Ok(())
 }
 
-/// Path value `key` recorded in the installed server `.cmd` of `label`, expanded as cmd reads it
-/// (UTF-8, see `render_server_cmd`); `None` when it is not an absolute path there.
-pub(crate) fn service_env_value(label: &str, key: &str) -> Option<String> {
-    let path = local_app_data()
-        .join("teamproxy")
-        .join(format!("{label}-server.cmd"));
-    cmd_path_value(&String::from_utf8_lossy(&fs::read(path).ok()?), key, &OsCmdHost)
+/// The config the server `.cmd` of `label` sets, expanded as cmd reads it (UTF-8, see
+/// `render_server_cmd`); one that is not an absolute path there counts as none.
+pub fn service_definition(label: &str) -> ServiceDefinition {
+    let dir = local_app_data().join("teamproxy");
+    let Ok(action) = query_task(&task_action_query(label)) else {
+        return ServiceDefinition::Unknown;
+    };
+    match task_script_owner(&action, &dir, label) {
+        TaskScriptOwner::Elsewhere => ServiceDefinition::Unknown,
+        owner => match fs::read(dir.join(format!("{label}-server.cmd"))) {
+            Ok(text) => ServiceDefinition::new(
+                cmd_path_value(&String::from_utf8_lossy(&text), crate::SERVICE_CONFIG_ENV, &OsCmdHost),
+                Some(default_config_dir()),
+            ),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => ServiceDefinition::Unknown,
+            // A task that starts the server without our script opens this user's default config.
+            Err(_) if owner == TaskScriptOwner::Ours => ServiceDefinition::DefaultsIn(default_config_dir()),
+            Err(_) => ServiceDefinition::Absent,
+        },
+    }
 }
 
-/// State of the scheduled task from `Get-ScheduledTask` (locale-independent enum name, UTF-8 output).
-fn query_task_state(label: &str) -> Result<TaskState> {
+/// UTF-8 output of a `Get-ScheduledTask` PowerShell query.
+fn query_task(script: &str) -> Result<String> {
     let out = hidden_command("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &task_state_query(label)])
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .output()
         .context("failed to run powershell Get-ScheduledTask")?;
     if !out.status.success() {
@@ -207,7 +221,12 @@ fn query_task_state(label: &str) -> Result<TaskState> {
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    Ok(parse_task_state(&String::from_utf8_lossy(&out.stdout)))
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// State of the scheduled task from `Get-ScheduledTask` (locale-independent enum name).
+fn query_task_state(label: &str) -> Result<TaskState> {
+    Ok(parse_task_state(&query_task(&task_state_query(label))?))
 }
 
 pub fn service_status(label: &str) -> Result<ServiceStatus> {

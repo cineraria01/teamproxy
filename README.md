@@ -74,6 +74,20 @@ cargo build --release --workspace
 ./target/release/teamproxy install --service
 ```
 
+### 제거
+
+```bash
+teamclaude uninstall                        # Claude 풀 하나만 (링크·OS 서비스, 설정은 유지)
+teamproxy uninstall --pools codex,grok      # 적은 풀만
+teamproxy uninstall                         # 여섯 풀 모두 (설정은 유지)
+teamproxy uninstall --pools claude --purge  # 서버를 끈 뒤 계정 설정까지 삭제
+teamproxy uninstall --pools all --purge     # 전부 삭제는 이렇게 적어야 합니다
+```
+
+- 모르는 인자나 값이 빠진 옵션이 있으면 아무것도 하지 않고 종료 코드 2로 거절합니다. 풀을 적지 않은 `teamproxy uninstall --purge`도 거절합니다.
+- 서버를 끄지 못한 풀은 설정을 지우지 않고 오류로 알립니다.
+- OS 서비스는 서비스 관리자가 실제로 띄운 정의가 그 설정을 실행할 때만 제거하거나 덮어씁니다. 다른 설정의 서비스이거나 확인할 수 없으면 건드리지 않습니다.
+
 ### 4. 로그인에 쓰는 CLI 자동 설치 (Claude Code · Codex · agy)
 
 - `teamproxy install`은 Claude Code(`claude`)·Codex(`codex`)·Antigravity(`agy`) CLI 중 **없는 것만** 공식 설치기로 바로 설치합니다. 이미 설치된 CLI와 그 로그인은 건드리지 않고, 환경 변수(`TEAMCLAUDE_CLAUDE_BIN` 등)로 경로를 지정한 CLI도 그대로 둡니다. 하나가 실패해도 나머지는 계속 설치하고, 실패한 것은 `teamproxy cli install <풀>`로 다시 시도하라고 알려 줍니다. 건너뛰려면 `--no-clis`.

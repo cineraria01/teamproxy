@@ -492,6 +492,42 @@ pub(crate) fn task_state_query(label: &str) -> String {
     )
 }
 
+/// PowerShell printing what the task starts (`<Execute> <Arguments>`, UTF-8), or the marker line.
+pub(crate) fn task_action_query(label: &str) -> String {
+    format!(
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+         $t = Get-ScheduledTask -TaskPath '\\' -TaskName {} -ErrorAction SilentlyContinue | Select-Object -First 1; \
+         if ($t) {{ $t.Actions | ForEach-Object {{ Write-Output ($_.Execute + ' ' + $_.Arguments) }} }} \
+         else {{ Write-Output '{TASK_MISSING_MARKER}' }}",
+        ps_literal(label)
+    )
+}
+
+/// Whose server script the registered task runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskScriptOwner {
+    /// No such task.
+    Missing,
+    /// The script in this user's own folder, or no `{label}-server` script at all.
+    Ours,
+    /// A `{label}-server` script in another folder.
+    Elsewhere,
+}
+
+/// [`TaskScriptOwner`] of a [`task_action_query`] answer. An unexpanded `%VAR%` folder names no
+/// other user's, so it is not taken for one.
+pub(crate) fn task_script_owner(action: &str, dir: &Path, label: &str) -> TaskScriptOwner {
+    if action.lines().any(|l| l.trim() == TASK_MISSING_MARKER) {
+        return TaskScriptOwner::Missing;
+    }
+    let text = normalize_win_cmd_for_match(action).to_lowercase();
+    let runs_script = ["vbs", "cmd"].iter().any(|ext| text.contains(&format!(r"\{label}-server.{ext}").to_lowercase()));
+    if runs_script && !text.contains('%') && !command_mentions_task_script(action, dir, label) {
+        return TaskScriptOwner::Elsewhere;
+    }
+    TaskScriptOwner::Ours
+}
+
 pub(crate) fn parse_task_state(stdout: &str) -> TaskState {
     let line = stdout
         .lines()
@@ -1868,6 +1904,24 @@ if exist \"%LOG%\" for %%F in (\"%LOG%\") do if %%~zF GTR 10485760 move /y \"%LO
         assert_eq!(e("50%").as_deref(), Some("50"));
         assert_eq!(e(r"%~dp0x"), None);
         assert_eq!(e(r"%PATH:a=b%"), None);
+    }
+
+    #[test]
+    fn a_task_running_another_folders_script_is_not_ours() {
+        let dir = Path::new(r"C:\Users\u\AppData\Local\teamproxy");
+        let owner = |action: &str| task_script_owner(action, dir, "teamclaude");
+        assert_eq!(owner("__TEAMPROXY_TASK_MISSING__\r\n"), TaskScriptOwner::Missing);
+        for ours in [
+            "wscript.exe //B //Nologo \"C:\\Users\\u\\AppData\\Local\\teamproxy\\teamclaude-server.vbs\"\r\n",
+            "cmd.exe /c \"c:/users/u/appdata/local/teamproxy/TeamClaude-server.cmd\"",
+            r"cmd.exe /c %LOCALAPPDATA%\teamproxy\teamclaude-server.cmd",
+            r"C:\Users\u\.local\bin\teamproxy.exe claude server",
+        ] {
+            assert_eq!(owner(ours), TaskScriptOwner::Ours, "{ours}");
+        }
+        let other = r#"wscript.exe //B //Nologo "D:\Real\AppData\Local\teamproxy\teamclaude-server.vbs""#;
+        assert_eq!(owner(other), TaskScriptOwner::Elsewhere);
+        assert!(task_action_query("teamclaude").contains("-TaskName 'teamclaude'"));
     }
 
     #[test]

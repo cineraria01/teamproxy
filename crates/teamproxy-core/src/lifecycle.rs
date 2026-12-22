@@ -5,9 +5,9 @@
 //! Pure logic only (no OS calls, no sockets): `teamproxy_server::lifecycle` feeds it the facts
 //! it gathers from the OS (`teamproxy-platform`) and acts on the decision.
 
-use crate::config::{AccountConfig, OAuthImportInput, PoolKind, ServerSupervision};
+use crate::config::{pool_config_path, AccountConfig, OAuthImportInput, PoolKind, ServerSupervision};
 use std::path::Path;
-use teamproxy_platform::{LegacyService, ProcessIdentity, ServiceStatus};
+use teamproxy_platform::{LegacyService, ProcessIdentity, ServiceDefinition, ServiceStatus};
 
 /// Every name the multicall binary answers to, with the pool an alias pins (`None`: the
 /// pool comes from `argv[1]` / `TEAMCLAUDE_PROVIDER`).
@@ -129,14 +129,57 @@ pub fn same_config_path(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Whether the installed OS service runs `config_path`: the config its definition names
-/// (`TEAMCLAUDE_CONFIG`) when known, otherwise the default pool config it is installed with.
+/// Whether the OS service with this definition is `config_path`'s to manage — the one rule for
+/// install, uninstall, stop, restart and doctor. A definition that cannot be told is nobody's
+/// (the label is per OS user, so it may be the real pool server of another `HOME`); with no
+/// definition at all the label belongs to the default pool config it is installed for.
 pub fn service_owns_config(
-    service_config: Option<&Path>,
+    definition: &ServiceDefinition,
+    pool: PoolKind,
     default_config: &Path,
     config_path: &Path,
 ) -> bool {
-    same_config_path(service_config.unwrap_or(default_config), config_path)
+    match definition {
+        ServiceDefinition::Config(named) => same_config_path(named, config_path),
+        ServiceDefinition::DefaultsIn(dir) => same_config_path(&pool_config_path(dir, pool), config_path),
+        ServiceDefinition::Absent => same_config_path(default_config, config_path),
+        ServiceDefinition::Unknown => false,
+    }
+}
+
+/// The legacy services a config may act on: they are stopped and restarted as a group, so one it
+/// does not own (another `HOME`'s) keeps all of them out.
+pub fn owned_legacy(legacy: Vec<LegacyService>, owns: impl Fn(&str) -> bool) -> Vec<LegacyService> {
+    if legacy.iter().all(|l| owns(&l.label)) {
+        legacy
+    } else {
+        Vec::new()
+    }
+}
+
+/// Why registering `label` for `config_path` must be refused: that service, or a legacy one the
+/// install would retire for its port, runs another config (or cannot be told to run this one).
+pub fn service_install_conflict<'a>(
+    label: &'a str,
+    legacy: impl IntoIterator<Item = &'a str>,
+    pool: PoolKind,
+    config_path: &Path,
+    definition: impl Fn(&str) -> ServiceDefinition,
+) -> Option<String> {
+    std::iter::once(label).chain(legacy).find_map(|label| {
+        let runs = match definition(label) {
+            ServiceDefinition::Absent => return None,
+            def if service_owns_config(&def, pool, config_path, config_path) => return None,
+            ServiceDefinition::Config(named) => format!("다른 설정({})을 실행합니다", named.display()),
+            ServiceDefinition::DefaultsIn(dir) => {
+                format!("다른 설정({})을 실행합니다", pool_config_path(&dir, pool).display())
+            }
+            ServiceDefinition::Unknown => "어떤 설정을 실행하는지 확인할 수 없습니다".to_string(),
+        };
+        Some(format!(
+            "이미 등록된 OS 서비스 {label}이(가) {runs}. 그 서비스를 건드리지 않았습니다 — 바꾸려면 먼저 그 설정에서 제거하세요."
+        ))
+    })
 }
 
 /// Whether the OS service manager owns the running server (so it must be stopped through the
@@ -460,12 +503,32 @@ mod tests {
         let other_cfg = dir.path().join("other.json");
         std::fs::write(&default_cfg, "{}").unwrap();
         std::fs::write(&other_cfg, "{}").unwrap();
-        assert!(service_owns_config(None, &default_cfg, &default_cfg));
-        assert!(!service_owns_config(None, &default_cfg, &other_cfg));
-        assert!(service_owns_config(Some(&other_cfg), &default_cfg, &other_cfg));
+        let owns = |def: &ServiceDefinition, cfg: &Path| service_owns_config(def, PoolKind::Anthropic, &default_cfg, cfg);
+        assert!(owns(&ServiceDefinition::Absent, &default_cfg));
+        assert!(!owns(&ServiceDefinition::Absent, &other_cfg));
+        assert!(owns(&ServiceDefinition::Config(other_cfg.clone()), &other_cfg));
         // Same file through another spelling.
         let dotted = dir.path().join(".").join("teamclaude.json");
-        assert!(service_owns_config(None, &default_cfg, &dotted));
+        assert!(owns(&ServiceDefinition::Absent, &dotted));
+        // Another home's service is not this home's, though this config is this home's default.
+        let real_home = ServiceDefinition::DefaultsIn(dir.path().join("real/.config"));
+        assert!(!owns(&real_home, &default_cfg));
+        assert!(!owns(&ServiceDefinition::Config(other_cfg.clone()), &default_cfg));
+        assert!(owns(&ServiceDefinition::DefaultsIn(dir.path().to_path_buf()), &default_cfg));
+        assert!(!owns(&ServiceDefinition::Unknown, &default_cfg));
+
+        // Install refuses to take over (or retire a legacy) service it does not own.
+        let conflict = |own: ServiceDefinition, legacy: ServiceDefinition| {
+            service_install_conflict("own", ["old"], PoolKind::Anthropic, &default_cfg, |label| {
+                if label == "own" { own.clone() } else { legacy.clone() }
+            })
+        };
+        let ours = ServiceDefinition::Config(default_cfg.clone());
+        assert_eq!(conflict(ServiceDefinition::Absent, ServiceDefinition::Absent), None);
+        assert_eq!(conflict(ours.clone(), ServiceDefinition::DefaultsIn(dir.path().to_path_buf())), None);
+        assert!(conflict(real_home.clone(), ours.clone()).unwrap().contains("own"));
+        assert!(conflict(ours.clone(), real_home).unwrap().contains("old"));
+        assert!(conflict(ServiceDefinition::Unknown, ours).unwrap().contains("확인할 수 없습니다"));
 
         assert!(service_owns_server(&service(true, true, true, Some(7)), Some(7), false));
         assert!(!service_owns_server(&service(true, true, true, Some(7)), Some(8), true));

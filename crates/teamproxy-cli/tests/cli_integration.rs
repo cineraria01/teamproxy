@@ -306,8 +306,10 @@ fn cli_binary_json_commands_byok_auto_key_and_mismatch_guard() {
     let bin_dir = tmp.path().join("bin");
     let cfg_dir = tmp.path().join("cfg");
     std::fs::create_dir_all(&cfg_dir).unwrap();
-    let kept_cfg = "{\"accounts\":[],\"keep\":\"me\"}\n";
-    std::fs::write(cfg_dir.join("teamclaude.json"), kept_cfg).unwrap();
+    // A closed port (here and in every `--purge` test): purge keeps a config whose port is held by a
+    // server it cannot verify, and a real pool server may hold the default port on this machine.
+    let kept_cfg = format!("{{\"proxy\":{{\"port\":{}}},\"accounts\":[],\"keep\":\"me\"}}\n", closed_port());
+    std::fs::write(cfg_dir.join("teamclaude.json"), &kept_cfg).unwrap();
     let inst = Command::new(bin_path())
         .args([
             "install",
@@ -577,7 +579,8 @@ fn uninstall_of_non_default_config_never_touches_os_services() {
     let cfg_dir = tmp.path().join("cfg");
     let bin_dir = tmp.path().join("bin");
     std::fs::create_dir_all(&cfg_dir).unwrap();
-    std::fs::write(cfg_dir.join("teamgrok.json"), "{\"accounts\":[]}\n").unwrap();
+    let cfg = format!("{{\"proxy\":{{\"port\":{}}},\"accounts\":[]}}\n", closed_port());
+    std::fs::write(cfg_dir.join("teamgrok.json"), cfg).unwrap();
     let out = Command::new(bin_path())
         .args([
             "uninstall",
@@ -1089,6 +1092,34 @@ fn cli_unified_shared_byok_status_rotate_auth_and_install() {
     assert_eq!(inst_disk2["apiKey"].as_str().unwrap(), inst_key1);
 }
 
+/// The running server of a purged pool is stopped first (it would write its accounts back into the
+/// deleted config); the other pools' files stay.
+#[test]
+fn uninstall_purge_stops_the_running_server_and_deletes_only_that_pool() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    let cfg_path = cfg_dir.join("teamclaude.json");
+    save_config_atomic(&cfg_path, &lifecycle_config(PoolKind::Anthropic)).unwrap();
+    let other = cfg_dir.join("teamcodex.json");
+    std::fs::write(&other, "{\"accounts\":[]}\n").unwrap();
+    let _guard = ServerGuard::new(tmp.path(), &cfg_path);
+    let read_server_state = teamproxy_core::config::read_server_state;
+    let start = ["server", "--daemon", "--port", "0", "--config", cfg_path.to_str().unwrap()];
+    let up = run_lifecycle(tmp.path(), &cfg_path, &start);
+    assert!(up.status.success(), "stderr: {}", String::from_utf8_lossy(&up.stderr));
+    let server = read_server_state(&cfg_path).expect("daemon wrote .server.json");
+
+    let bin_dir = tmp.path().join("bin");
+    let args = ["claude", "uninstall", "--purge", "--json", "--config-dir", cfg_dir.to_str().unwrap()];
+    let out = run_lifecycle(tmp.path(), &cfg_path, &[&args[..], &["--bin-dir", bin_dir.to_str().unwrap()]].concat());
+    assert!(out.status.success(), "stdout: {}", String::from_utf8_lossy(&out.stdout));
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((&j["purged"], &j["purgeFailures"]), (&json!(true), &json!([])), "{j}");
+    assert!(!teamproxy_platform::is_process_alive(server.pid), "the server still runs");
+    assert!(!cfg_path.exists() && read_server_state(&cfg_path).is_none());
+    assert!(other.exists());
+}
+
 #[test]
 fn uninstall_purge_with_mistyped_pool_deletes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1289,6 +1320,13 @@ fn lifecycle_config(pool: PoolKind) -> TeamProxyConfig {
     cfg.proxy.allow_no_accounts = Some(true);
     cfg.upstream = Some(format!("http://127.0.0.1:{}", closed_port()));
     cfg.lifecycle_wait_ms = Some(HANG_GUARD.as_millis() as u64);
+    cfg
+}
+
+/// A default `pool` config whose port no server on this machine holds.
+fn config_on_closed_port(pool: PoolKind) -> TeamProxyConfig {
+    let mut cfg = TeamProxyConfig::create_default(pool);
+    cfg.proxy.port = closed_port();
     cfg
 }
 
@@ -2772,10 +2810,9 @@ fn install_reports_repaired_shared_byok_and_cumulative_uninstall_keeps_shared_an
     .unwrap();
 
     // Also create two pool config files so we can verify --purge preserves shared BYOK until the last pool is purged.
-    save_config_atomic(&cfg_dir.join("teamclaude.json"), &TeamProxyConfig::create_default(PoolKind::Anthropic))
-        .unwrap();
-    save_config_atomic(&cfg_dir.join("teamcodex.json"), &TeamProxyConfig::create_default(PoolKind::Codex))
-        .unwrap();
+    for (file, pool) in [("teamclaude.json", PoolKind::Anthropic), ("teamcodex.json", PoolKind::Codex)] {
+        save_config_atomic(&cfg_dir.join(file), &config_on_closed_port(pool)).unwrap();
+    }
 
     let run = |args: &[&str]| {
         Command::new(bin_path())
@@ -3341,7 +3378,7 @@ fn uninstall_purge_in_default_config_dir_preserves_global_shared_byok() {
     let content = r#"{"enabled":true,"apiKey":"byok-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210","prefix":"/byok","minUsableAccounts":1,"maxConcurrent":2}"#;
     std::fs::write(&global_byok, content).unwrap();
     let claude_cfg = default_cfg_dir.join("teamclaude.json");
-    save_config_atomic(&claude_cfg, &TeamProxyConfig::create_default(PoolKind::Anthropic)).unwrap();
+    save_config_atomic(&claude_cfg, &config_on_closed_port(PoolKind::Anthropic)).unwrap();
 
     let out = Command::new(bin_path())
         .args([
@@ -3535,7 +3572,7 @@ fn uninstall_purge_keeps_every_shared_byok_candidate() {
     for f in [&default_file, &x_copy, &p_file] {
         ready_shared_byok(f);
     }
-    let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+    let mut cfg = config_on_closed_port(PoolKind::Anthropic);
     cfg.shared_byok_config = Some(p_file.to_string_lossy().into_owned());
     save_config_atomic(&x.join("teamclaude.json"), &cfg).unwrap();
     let before = byok_bytes(&[&default_file, &x_copy, &p_file]);

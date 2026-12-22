@@ -123,7 +123,7 @@ pub fn restart_legacy_services(pool: &str) -> Result<Vec<LegacyService>> {
 /// by the Linux/Windows verification too.
 #[allow(dead_code)]
 pub(crate) mod launchd {
-    use super::{legacy_service_labels, LegacyService, ServiceConfig};
+    use super::{legacy_service_labels, LegacyService, ServiceConfig, ServiceDefinition};
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
@@ -229,6 +229,44 @@ pub(crate) mod launchd {
             body = &after[s_end + "</string>".len()..];
         }
         found
+    }
+
+    /// What the plist at `path` runs, given the `TEAMCLAUDE_CONFIG` value it carries. Without one the
+    /// server opens the defaults of the home whose `Library/LaunchAgents` holds the plist.
+    pub(crate) fn plist_definition(path: Option<&Path>, config: Option<String>) -> ServiceDefinition {
+        let home = path
+            .and_then(Path::parent)
+            .filter(|dir| dir.ends_with("Library/LaunchAgents"))
+            .and_then(|dir| dir.ancestors().nth(2));
+        ServiceDefinition::new(config, home.map(|h| h.join(".config")))
+    }
+
+    /// The definition launchd itself holds, from `launchctl print gui/<uid>/<label>` (its `path = …`
+    /// line and its `environment = { KEY => VALUE }` block). `None`: launchd has no such job loaded.
+    pub(crate) fn loaded_job_definition(success: bool, stdout: &str, stderr: &str) -> Option<ServiceDefinition> {
+        if !success {
+            let absent = stderr.contains("Could not find service") || stdout.contains("Could not find service");
+            return (!absent).then_some(ServiceDefinition::Unknown);
+        }
+        let mut path = None;
+        let mut config = None;
+        let mut in_env = false;
+        for line in stdout.lines().map(str::trim) {
+            if in_env {
+                if line == "}" {
+                    in_env = false;
+                } else if let Some((key, value)) = line.split_once(" => ") {
+                    if key == super::SERVICE_CONFIG_ENV {
+                        config = Some(value.to_string());
+                    }
+                }
+            } else if line == "environment = {" {
+                in_env = true;
+            } else if path.is_none() {
+                path = line.strip_prefix("path = ").map(PathBuf::from);
+            }
+        }
+        Some(plist_definition(path.as_deref(), config))
     }
 
     /// Pool keys that own a service (see [`legacy_service_labels`]).
@@ -992,13 +1030,37 @@ pub fn service_uninstall(label: &str) -> Result<()> {
 /// Environment variable carrying the pool config path in a service definition.
 const SERVICE_CONFIG_ENV: &str = "TEAMCLAUDE_CONFIG";
 
-/// Config path (`TEAMCLAUDE_CONFIG`) recorded in the installed service definition for `label`
-/// (macOS plist `EnvironmentVariables`, systemd unit `Environment=`, Windows server `.cmd` `set`).
-/// `None` when no definition is installed or it carries no such value.
-pub fn service_config_path(label: &str) -> Option<PathBuf> {
-    imp::service_env_value(label, SERVICE_CONFIG_ENV)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+/// Which pool config the service definition of a label runs.
+///
+/// Labels are per OS user, not per `HOME`: a process with another `HOME` (a test, a sandbox) still
+/// reaches the user's real services. So the definition the service manager holds is asked first
+/// (`launchctl print`, `systemctl --user show`, the scheduled task's action); this `HOME`'s own
+/// definition file counts only while the manager has none loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceDefinition {
+    /// The manager has none loaded and this `HOME` has no definition file.
+    Absent,
+    /// It names this config (`TEAMCLAUDE_CONFIG`).
+    Config(PathBuf),
+    /// It names none: the server opens its pool's default config in this directory.
+    DefaultsIn(PathBuf),
+    /// The manager did not answer, or what it runs cannot be told.
+    Unknown,
+}
+
+impl ServiceDefinition {
+    fn new(config: Option<String>, default_config_dir: Option<PathBuf>) -> Self {
+        match (config.filter(|c| !c.is_empty()), default_config_dir) {
+            (Some(config), _) => Self::Config(PathBuf::from(config)),
+            (None, Some(dir)) => Self::DefaultsIn(dir),
+            (None, None) => Self::Unknown,
+        }
+    }
+}
+
+/// The [`ServiceDefinition`] of `label`. Reads only.
+pub fn service_definition(label: &str) -> ServiceDefinition {
+    imp::service_definition(label)
 }
 
 /// Query status of an OS-managed user service.
@@ -3811,6 +3873,36 @@ mod tests {
         );
         assert!(launchd::find_entry(&entries, "com.teamproxy.claude").is_some());
         assert!(launchd::find_entry(&entries, "com.teamproxy.grok").is_none());
+    }
+
+    /// `launchctl print gui/501/<label>` of a loaded LaunchAgent, shortened.
+    fn launchctl_print(path: &str, env: &str) -> String {
+        format!(
+            "gui/501/com.teamproxy.claude = {{\n\tactive count = 1\n\tpath = {path}\n\ttype = LaunchAgent\n\
+             \tstate = running\n\n\tprogram = /Users/u/.local/bin/teamproxy\n\targuments = {{\n\t\tclaude\n\t}}\n\n\
+             \tinherited environment = {{\n\t\tTEAMCLAUDE_CONFIG => /inherited.json\n\t}}\n\n\
+             \tdefault environment = {{\n\t\tPATH => /usr/bin:/bin\n\t}}\n\n\
+             \tenvironment = {{\n{env}\t\tXPC_SERVICE_NAME => com.teamproxy.claude\n\t}}\n\n\tpid = 812\n}}\n"
+        )
+    }
+
+    #[test]
+    fn the_job_launchd_loaded_says_which_config_it_runs() {
+        let print = |path: &str, env: &str| launchd::loaded_job_definition(true, &launchctl_print(path, env), "");
+        let agents = "/Users/u/Library/LaunchAgents/com.teamproxy.claude.plist";
+        assert_eq!(
+            print(agents, "\t\tTEAMCLAUDE_CONFIG => /Users/u/my cfg/teamclaude.json\n"),
+            Some(ServiceDefinition::Config("/Users/u/my cfg/teamclaude.json".into()))
+        );
+        // No config of its own (hand-written legacy plists): the defaults of the home it sits in.
+        assert_eq!(print(agents, ""), Some(ServiceDefinition::DefaultsIn("/Users/u/.config".into())));
+        assert_eq!(print("/opt/x/com.teamproxy.claude.plist", ""), Some(ServiceDefinition::Unknown));
+
+        let missing = "Could not find service \"com.teamproxy.claude\" in domain for user gui: 501";
+        assert_eq!(launchd::loaded_job_definition(false, "", missing), None);
+        for other in ["Could not find domain for user gui: 501", "Operation not permitted", ""] {
+            assert_eq!(launchd::loaded_job_definition(false, "", other), Some(ServiceDefinition::Unknown), "{other}");
+        }
     }
 
     #[test]

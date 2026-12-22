@@ -14,14 +14,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use teamproxy_core::config::{
-    clear_server_state, load_config, pool_config_path, read_server_state, PoolKind, ServerStateFile,
-    ServerSupervision, TeamProxyConfig,
+    clear_server_state, get_quota_cache_path, get_server_state_path, load_config, load_config_readonly,
+    pool_config_path, read_server_state, PoolKind, ServerStateFile, ServerSupervision, TeamProxyConfig,
 };
 use teamproxy_core::lifecycle::{
-    owned_server_running, plan_launch, plan_restart, plan_stop_legacy, server_process_identity,
+    owned_legacy, owned_server_running, plan_launch, plan_restart, plan_stop_legacy, server_process_identity,
     service_owns_config, service_owns_server, LaunchIntent, OwnershipFacts, RestartPlan, SyncOutcome,
 };
-use teamproxy_platform::{LegacyService, ProcessIdentity, ServiceConfig, ServiceStatus};
+use teamproxy_platform::{LegacyService, ProcessIdentity, ServiceConfig, ServiceDefinition, ServiceStatus};
 
 use crate::upgrade_watcher::{
     supervision_from_process_env, PROCESS_SUPERVISION_ENV_KEYS, UPGRADE_DRAIN_TIMEOUT,
@@ -198,11 +198,13 @@ pub trait LifecycleOps: Send + Sync {
     fn send_sighup(&self, pid: u32) -> anyhow::Result<bool>;
     fn service_label(&self, pool: PoolKind) -> String;
     fn service_status(&self, label: &str) -> anyhow::Result<ServiceStatus>;
-    /// The config the service definition names, when known.
-    fn service_config_path(&self, label: &str) -> Option<PathBuf>;
+    /// Which config the definition the service manager holds for `label` runs.
+    fn service_definition(&self, label: &str) -> ServiceDefinition;
     /// The pool config an OS service is installed with by default.
     fn default_config_path(&self, pool: PoolKind) -> PathBuf;
     fn service_stop(&self, label: &str) -> anyhow::Result<()>;
+    /// Stop, disable and remove the OS service `label`.
+    fn service_uninstall(&self, label: &str) -> anyhow::Result<()>;
     /// Restart the OS service `label`; Windows rewrites an older or broken `.cmd` from the
     /// [`service_config_for`] of `pool`/`config_path`/`launch.cli_bin`.
     fn service_restart(
@@ -322,14 +324,17 @@ impl LifecycleOps for SystemOps {
     fn service_status(&self, label: &str) -> anyhow::Result<ServiceStatus> {
         teamproxy_platform::service_status(label)
     }
-    fn service_config_path(&self, label: &str) -> Option<PathBuf> {
-        teamproxy_platform::service_config_path(label)
+    fn service_definition(&self, label: &str) -> ServiceDefinition {
+        teamproxy_platform::service_definition(label)
     }
     fn default_config_path(&self, pool: PoolKind) -> PathBuf {
         pool_config_path(&teamproxy_platform::default_config_dir(), pool)
     }
     fn service_stop(&self, label: &str) -> anyhow::Result<()> {
         teamproxy_platform::service_stop(label)
+    }
+    fn service_uninstall(&self, label: &str) -> anyhow::Result<()> {
+        teamproxy_platform::service_uninstall(label)
     }
     fn service_restart(
         &self,
@@ -726,14 +731,12 @@ async fn ownership(
     let recorded_supervision = verified_state.and_then(|s| s.supervision);
     blocking(ops, move |o| {
         let label = o.service_label(pool);
-        let owns_config = service_owns_config(
-            o.service_config_path(&label).as_deref(),
-            &o.default_config_path(pool),
-            &cfg,
-        );
+        let default_config = o.default_config_path(pool);
+        let owns = |label: &str| service_owns_config(&o.service_definition(label), pool, &default_config, &cfg);
+        let owns_config = owns(&label);
         let service = o.service_status(&label).ok();
         // Legacy services run the default pool config only: a foreign config never asks.
-        let legacy = if owns_config { o.detect_legacy(pool) } else { Vec::new() };
+        let legacy = if owns_config { owned_legacy(o.detect_legacy(pool), owns) } else { Vec::new() };
         let server_supervision = recorded_supervision
             .or_else(|| verified_pid.and_then(|pid| o.process_supervision(pool, pid)));
         let server_descends_from_legacy = verified_pid.is_some_and(|sp| {
@@ -841,6 +844,41 @@ async fn stop_server(
         return Err(LifecycleError::UnownedPortHeld { port });
     }
     Ok(report)
+}
+
+/// `uninstall --purge` of one pool: stop its local server, then delete its config, `.server.json`
+/// and quota cache. A server that cannot be stopped — or that an external supervisor would bring
+/// back — keeps every file: it would write its accounts into a deleted config.
+pub async fn purge_pool(pool: PoolKind, config_path: &Path) -> Result<(), LifecycleError> {
+    purge_pool_with(&system_ops(), pool, config_path).await
+}
+
+pub async fn purge_pool_with(ops: &SharedOps, pool: PoolKind, config_path: &Path) -> Result<(), LifecycleError> {
+    let files = [get_server_state_path(config_path), get_quota_cache_path(config_path), config_path.to_path_buf()];
+    if !files.iter().any(|f| f.symlink_metadata().is_ok()) {
+        return Ok(());
+    }
+    // An unreadable config is still purged: its server, if any, is the one `.server.json` records.
+    let cfg = load_config_readonly(config_path).ok().flatten().unwrap_or_else(|| TeamProxyConfig::create_default(pool));
+    let port = local_server_port_with(ops, config_path, &cfg).await;
+    let verified_state = verified_server_state(ops, config_path).await;
+    let own = ownership(ops, pool, config_path, verified_state.as_ref()).await?;
+    let facts = own.facts(verified_state.as_ref().map(|s| s.pid));
+    if plan_restart(&facts) == RestartPlan::Supervisor && !plan_stop_legacy(&facts) {
+        return Err(LifecycleError::Os(
+            "외부 감독 프로세스가 이 풀 서버를 다시 띄우므로 끌 수 없습니다. 감독 프로세스를 먼저 멈추세요.".to_string(),
+        ));
+    }
+    stop_local_server_with(ops, pool, config_path, port).await?;
+    for file in &files {
+        match std::fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(os_err(&format!("{} 삭제 실패", file.display()), e));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Signal the process `state` records — only after it proves its identity (a reused pid never
@@ -1376,6 +1414,8 @@ mod tests {
         servers: Mutex<HashMap<u32, Option<TcpListener>>>,
         service: Mutex<Option<ServiceStatus>>,
         service_config: Option<PathBuf>,
+        /// What the service manager holds per label; `service_config` answers for the others.
+        definitions: Vec<(String, ServiceDefinition)>,
         default_config: PathBuf,
         legacy: Vec<LegacyService>,
         legacy_restart_result: Vec<LegacyService>,
@@ -1500,11 +1540,18 @@ mod tests {
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("no service {label}"))
         }
-        fn service_config_path(&self, _label: &str) -> Option<PathBuf> {
-            self.service_config.clone()
+        fn service_definition(&self, label: &str) -> ServiceDefinition {
+            if let Some((_, def)) = self.definitions.iter().find(|(l, _)| l == label) {
+                return def.clone();
+            }
+            self.service_config.clone().map_or(ServiceDefinition::Absent, ServiceDefinition::Config)
         }
         fn default_config_path(&self, _pool: PoolKind) -> PathBuf {
             self.default_config.clone()
+        }
+        fn service_uninstall(&self, label: &str) -> anyhow::Result<()> {
+            self.log(format!("service_uninstall {label}"));
+            Ok(())
         }
         fn service_stop(&self, label: &str) -> anyhow::Result<()> {
             self.log(format!("service_stop {label}"));
@@ -1858,6 +1905,78 @@ mod tests {
             assert!(r.stopped && r.pid_terminated && r.legacy_stopped.is_empty());
             assert_eq!(fake.calls(), ["detect_legacy", "terminate_graceful 200"]);
         }
+    }
+
+    /// Only `HOME` differs (2026-12-23): this home's default config has the real services' labels,
+    /// but the definitions the service manager holds run the real home's config, or cannot be told.
+    #[tokio::test]
+    async fn lifecycle_under_another_home_never_touches_the_real_services() {
+        let real_home = ServiceDefinition::DefaultsIn(PathBuf::from("/real/.config"));
+        for theirs in [real_home, ServiceDefinition::Config("/real/c.json".into()), ServiceDefinition::Unknown] {
+            for label in ["teamproxy.claude", "com.hyeongsu.teamclaude"] {
+                let dir = tempfile::tempdir().unwrap();
+                let port = reserved_port();
+                let cfg = write_config(dir.path(), port, false);
+                let (fake, ops) = fake_ops(Fake {
+                    default_config: cfg.clone(),
+                    definitions: vec![(label.to_string(), theirs.clone())],
+                    legacy: vec![legacy(true, true, Some(8))],
+                    ..Fake::default()
+                });
+                // Even where the OS reports no pid to compare, the service is not this config's.
+                *fake.service.lock().unwrap() = Some(service_status(label == "teamproxy.claude", true, true, None));
+
+                assert!(!stop_local_server_with(&ops, PoolKind::Anthropic, &cfg, port).await.unwrap().stopped);
+                *fake.start_as.lock().unwrap() = Some((cfg.clone(), 77, port));
+                let launch = ServerLaunch::new("/bin/teamproxy");
+                let r = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, port, &launch, LifecycleTimeouts::default());
+                assert_eq!(r.await.unwrap().plan, RestartPlan::Daemon, "{label} {theirs:?}");
+                purge_pool_with(&ops, PoolKind::Anthropic, &cfg).await.unwrap();
+                assert!(!cfg.exists());
+                let touched = |c: &String| c.contains("service_") || c.ends_with("_legacy") && c != "detect_legacy";
+                assert!(!fake.calls().iter().any(touched), "{label} {theirs:?}: {:?}", fake.calls());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn purge_stops_the_running_server_before_deleting_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = reserved_port();
+        let cfg = write_config(dir.path(), port, false);
+        let (fake, ops) = fake_ops(Fake { default_config: cfg.clone(), ..Fake::default() });
+        fake.add_server(31, Some(listen(port)));
+        record_state(&cfg, 31, port);
+        std::fs::write(get_quota_cache_path(&cfg), "{}").unwrap();
+
+        purge_pool_with(&ops, PoolKind::Anthropic, &cfg).await.unwrap();
+        assert!(fake.servers.lock().unwrap().is_empty(), "the server was stopped");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "config, state and quota cache are gone");
+        // Nothing left: a second purge is a no-op that asks the OS nothing.
+        let calls = fake.calls().len();
+        purge_pool_with(&ops, PoolKind::Anthropic, &cfg).await.unwrap();
+        assert_eq!(fake.calls().len(), calls);
+    }
+
+    #[tokio::test]
+    async fn purge_keeps_the_config_of_a_server_it_cannot_stop() {
+        // An unverifiable holder of the port.
+        let dir = tempfile::tempdir().unwrap();
+        let holder = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let cfg = write_config(dir.path(), port, false);
+        let (_, ops) = fake_ops(Fake { default_config: cfg.clone(), ..Fake::default() });
+        let err = purge_pool_with(&ops, PoolKind::Anthropic, &cfg).await.unwrap_err();
+        assert_eq!(err, LifecycleError::UnownedPortHeld { port });
+        assert!(cfg.exists());
+
+        // A server an external supervisor would start again is not even signalled.
+        let (fake, ops) = fake_ops(Fake { default_config: cfg.clone(), ..Fake::default() });
+        fake.add_server(200, None);
+        record_state_with(&cfg, 200, port, Some(ServerSupervision::Supervisor));
+        let err = purge_pool_with(&ops, PoolKind::Anthropic, &cfg).await.unwrap_err();
+        assert!(err.to_string().contains("감독"), "{err}");
+        assert!(cfg.exists() && fake.servers.lock().unwrap().contains_key(&200));
     }
 
     #[tokio::test]
