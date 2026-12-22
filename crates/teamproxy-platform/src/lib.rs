@@ -2214,6 +2214,53 @@ pub fn hand_over_process(cmd: &mut std::process::Command) -> std::io::Result<i32
     imp::hand_over_process(cmd)
 }
 
+/// Ask for a secret on the terminal standard input is connected to: `prompt` goes to standard
+/// error and nothing typed or pasted is echoed. Call it only when stdin is a terminal. Ctrl-C is
+/// an `Interrupted` error, never a signal, so the terminal's own mode is always put back.
+pub fn read_hidden_line(prompt: &str) -> std::io::Result<String> {
+    use std::io::{Read as _, Write as _};
+    let _echo_off = imp::HiddenInput::begin()?;
+    let mut err = std::io::stderr();
+    let _ = write!(err, "{prompt}");
+    let _ = err.flush();
+    let line = edit_hidden_line(std::io::stdin().lock().bytes());
+    let _ = writeln!(err);
+    line
+}
+
+/// The line typed as raw terminal `keys` (no line editing by the OS): Enter ends it, Backspace
+/// takes back one character, Ctrl-U all of them, Ctrl-C and an end of input before any key are
+/// errors; other control keys are ignored.
+fn edit_hidden_line(keys: impl Iterator<Item = std::io::Result<u8>>) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind};
+    const CTRL_C: u8 = 0x03;
+    const CTRL_D: u8 = 0x04;
+    const CTRL_U: u8 = 0x15;
+    const BACKSPACE: u8 = 0x08;
+    const DELETE: u8 = 0x7f;
+    let mut line: Vec<u8> = Vec::new();
+    let mut entered = false;
+    for key in keys {
+        match key? {
+            b'\r' | b'\n' => {
+                entered = true;
+                break;
+            }
+            CTRL_C => return Err(Error::new(ErrorKind::Interrupted, "입력을 취소했습니다.")),
+            CTRL_D => break,
+            CTRL_U => line.clear(),
+            // One character: its UTF-8 continuation bytes, then its first byte.
+            BACKSPACE | DELETE => while line.pop().is_some_and(|b| b & 0xc0 == 0x80) {},
+            b if b < 0x20 => {}
+            b => line.push(b),
+        }
+    }
+    if line.is_empty() && !entered {
+        return Err(Error::new(ErrorKind::UnexpectedEof, "입력이 없습니다."));
+    }
+    String::from_utf8(line).map_err(|_| Error::new(ErrorKind::InvalidData, "UTF-8 글자가 아닙니다."))
+}
+
 /// Configure a `tokio::process::Command` so background child processes never flash a
 /// visible console/CMD window on Windows (`CREATE_NO_WINDOW`). No-op on Unix.
 pub fn configure_hidden_tokio_command(cmd: &mut tokio::process::Command) {
@@ -3517,6 +3564,25 @@ pub(crate) fn macos_only_error() -> SelfUpdateError {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn a_hidden_line_is_edited_like_a_terminal_line_and_cancels_on_ctrl_c() {
+        let typed = |keys: &str| edit_hidden_line(keys.bytes().map(Ok));
+        assert_eq!(typed("sk-abc\nrest").unwrap(), "sk-abc");
+        assert_eq!(typed("sk-abc\r").unwrap(), "sk-abc");
+        // Backspace takes back a whole character, never half of one, and stops at the start.
+        assert_eq!(typed("a가\u{7f}b\u{8}\u{8}\u{8}c\n").unwrap(), "c");
+        assert_eq!(typed("wrong\u{15}right\n").unwrap(), "right");
+        assert_eq!(typed("a\u{0}\u{1a}b\n").unwrap(), "ab");
+        assert_eq!(typed("\n").unwrap(), "");
+        assert_eq!(typed("abc\u{4}").unwrap(), "abc");
+        assert_eq!(typed("abc\u{3}\n").unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(typed("\u{4}").unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(typed("").unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        // Longer than the 1024 characters a macOS terminal line may hold.
+        let long = "k".repeat(5000);
+        assert_eq!(typed(&format!("{long}\n")).unwrap(), long);
+    }
 
     #[test]
     fn ego_browser_is_found_by_override_then_path_then_install_locations() {

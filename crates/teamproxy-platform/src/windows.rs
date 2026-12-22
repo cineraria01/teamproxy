@@ -57,6 +57,53 @@ pub(crate) fn hand_over_process(cmd: &mut Command) -> std::io::Result<i32> {
     cmd.status().map(|s| s.code().unwrap_or(1))
 }
 
+/// The console on stdin with echo, line editing and Ctrl-C processing off, until dropped.
+pub(crate) struct HiddenInput {
+    saved: u32,
+}
+
+impl HiddenInput {
+    pub(crate) fn begin() -> std::io::Result<Self> {
+        const ENABLE_PROCESSED_INPUT: u32 = 0x1;
+        const ENABLE_LINE_INPUT: u32 = 0x2;
+        const ENABLE_ECHO_INPUT: u32 = 0x4;
+        let mut saved = 0u32;
+        // SAFETY: `saved` is a live u32 for the call; the handle is this process's own stdin.
+        if unsafe { GetConsoleMode(stdin_handle(), &mut saved) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        set_stdin_mode(saved & !(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT))?;
+        Ok(Self { saved })
+    }
+}
+
+impl Drop for HiddenInput {
+    fn drop(&mut self) {
+        let _ = set_stdin_mode(self.saved);
+    }
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetStdHandle(std_handle: u32) -> *mut std::ffi::c_void;
+    fn GetConsoleMode(console: *mut std::ffi::c_void, mode: *mut u32) -> i32;
+    fn SetConsoleMode(console: *mut std::ffi::c_void, mode: u32) -> i32;
+}
+
+fn stdin_handle() -> *mut std::ffi::c_void {
+    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+    // SAFETY: no pointers go in; an invalid handle only makes the console calls fail.
+    unsafe { GetStdHandle(STD_INPUT_HANDLE) }
+}
+
+fn set_stdin_mode(mode: u32) -> std::io::Result<()> {
+    // SAFETY: plain values only; the handle is this process's own stdin.
+    if unsafe { SetConsoleMode(stdin_handle(), mode) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub fn default_service_label(pool: &str) -> String {
     match pool {
         "cursor" => "teambuild".to_string(),

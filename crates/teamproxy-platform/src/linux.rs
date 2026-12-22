@@ -1237,6 +1237,33 @@ pub(crate) fn hand_over_process(cmd: &mut Command) -> std::io::Result<i32> {
     Err(cmd.exec())
 }
 
+/// The terminal on stdin with echo, line editing and signal keys off, until dropped.
+pub(crate) struct HiddenInput {
+    saved: String,
+}
+
+impl HiddenInput {
+    pub(crate) fn begin() -> std::io::Result<Self> {
+        let guard = Self { saved: stty(&["-g"])?.trim().to_string() };
+        stty(&["-echo", "-icanon", "-isig", "min", "1", "time", "0"])?;
+        Ok(guard)
+    }
+}
+
+impl Drop for HiddenInput {
+    fn drop(&mut self) {
+        let _ = stty(&[self.saved.as_str()]);
+    }
+}
+
+fn stty(args: &[&str]) -> std::io::Result<String> {
+    let out = Command::new("stty").args(args).stdin(Stdio::inherit()).output()?;
+    if !out.status.success() {
+        return Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_string()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 pub(crate) fn activate_current_app() {}
 
 pub(crate) fn register_app_reopen_handler(_callback: std::sync::Arc<dyn Fn() + Send + Sync>) {}
