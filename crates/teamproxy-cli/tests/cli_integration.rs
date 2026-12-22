@@ -184,6 +184,7 @@ fn run_in(home: &std::path::Path, cfg_path: &std::path::Path, args: &[&str]) -> 
         .env_remove("TEAMCLAUDE_PROVIDER")
         .env_remove("TEAMCLAUDE_HUD")
         .env_remove("TEAMCLAUDE_STATUSLINE_WRAPPED")
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env("NO_COLOR", "1")
         .output()
         .unwrap()
@@ -825,6 +826,45 @@ fn gateway_multicall_add_presets_and_env_command() {
     }
 }
 
+/// `gateway add` without `--api-key` takes the key from standard input, so it never has to be in
+/// the process list or the shell history; an empty one adds nothing.
+#[test]
+fn gateway_add_reads_the_key_from_standard_input() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("teamgateway.json");
+    let add = |name: &str, extra: &[&str], piped: &str| {
+        let mut args = vec!["gateway", "add", "--name", name, "--json", "--config", cfg_path.to_str().unwrap()];
+        args.extend(extra);
+        let mut child = isolated_cli_command(tmp.path(), &args).stdin(Stdio::piped()).spawn().unwrap();
+        // The write fails when the command is done without reading: that is asserted below.
+        let _ = child.stdin.take().unwrap().write_all(piped.as_bytes());
+        wait_child(child)
+    };
+    let keys = || -> Vec<(String, Option<String>)> {
+        teamproxy_core::config::load_config(&cfg_path)
+            .unwrap()
+            .map(|c| c.accounts.into_iter().map(|a| (a.name, a.api_key)).collect())
+            .unwrap_or_default()
+    };
+
+    let out = add("piped", &[], "sk-or-v1-piped\n");
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{text}");
+    assert!(!text.contains("sk-or-v1-piped"), "the key is never printed: {text}");
+    assert_eq!(keys(), [("piped".to_string(), Some("sk-or-v1-piped".to_string()))]);
+
+    // The argument still works and wins over standard input.
+    let out = add("arg", &["--api-key", "sk-or-v1-arg"], "sk-or-v1-other\n");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(keys()[1], ("arg".to_string(), Some("sk-or-v1-arg".to_string())));
+
+    for (extra, piped) in [(&[][..], "\n"), (&["--api-key", ""], "sk-or-v1-ignored\n")] {
+        let out = add("empty", extra, piped);
+        assert!(!out.status.success(), "an empty key adds nothing ({extra:?})");
+        assert_eq!(keys().len(), 2, "{extra:?}");
+    }
+}
+
 #[test]
 fn shortcut_alias_and_default_yolo_rules_match_fleet_contract() {
     use teamproxy_cli::commands::apply_default_yolo_args;
@@ -1368,6 +1408,7 @@ fn spawn_cli(home: &std::path::Path, cfg_path: &std::path::Path, args: &[&str]) 
         .env_remove("TEAMCLAUDE_PROVIDER")
         .env_remove("TEAMCLAUDE_HUD")
         .env_remove("TEAMCLAUDE_STATUSLINE_WRAPPED")
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1483,6 +1524,82 @@ fn daemon_server_honours_port_override_and_reports_early_exit() {
     if let Some(private) = teamproxy_platform::file_is_private(&log) {
         assert!(private, "{} must be 0600", log.display());
     }
+}
+
+/// `server --json` answers with one JSON object on stdout, like every other command: the daemon
+/// that was started, the one already running, and the foreground server.
+#[test]
+fn server_json_prints_one_json_object_on_stdout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("teamclaude.json");
+    let mut cfg = lifecycle_config(PoolKind::Anthropic);
+    cfg.proxy.port = closed_port();
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let cfg_s = cfg_path.to_str().unwrap();
+    let _guard = ServerGuard::new(tmp.path(), &cfg_path);
+    let state = || teamproxy_core::config::read_server_state(&cfg_path);
+    let json_of = |out: &std::process::Output| -> Value {
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!("stdout is not one JSON object ({e}): {:?}", String::from_utf8_lossy(&out.stdout))
+        })
+    };
+
+    for already in [false, true] {
+        let out = run_lifecycle(tmp.path(), &cfg_path, &["server", "--daemon", "--json", "--port", "0", "--config", cfg_s]);
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let v = json_of(&out);
+        let st = state().expect("daemon wrote .server.json");
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["port"], st.port, "{v}");
+        assert_eq!(v["pid"], st.pid, "{v}");
+        assert_eq!(v["alreadyRunning"], already, "{v}");
+    }
+    let stop = run_lifecycle(tmp.path(), &cfg_path, &["stop", "--json", "--config", cfg_s]);
+    assert!(stop.status.success(), "stderr: {}", String::from_utf8_lossy(&stop.stderr));
+
+    // The foreground server: the object once it serves, nothing else until it has stopped.
+    let mut server = spawn_cli(tmp.path(), &cfg_path, &["server", "--json", "--port", "0", "--config", cfg_s]);
+    let mut stdout = BufReader::new(server.stdout.take().unwrap());
+    let mut first = String::new();
+    // Returns with the line, or empty when the server exited without one.
+    stdout.read_line(&mut first).unwrap();
+    let st = state();
+    let _ = run_lifecycle(tmp.path(), &cfg_path, &["stop", "--json", "--config", cfg_s]);
+    let mut rest = String::new();
+    stdout.read_to_string(&mut rest).unwrap();
+    let out = wait_child(server);
+    let st = st.unwrap_or_else(|| panic!("no server: {}", String::from_utf8_lossy(&out.stderr)));
+    let v: Value = serde_json::from_str(&first).unwrap_or_else(|e| panic!("not JSON ({e}): {first:?}"));
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["port"], st.port, "{v}");
+    assert_eq!(v["pid"], st.pid, "{v}");
+    assert_eq!(rest, "", "nothing after the object");
+}
+
+/// `env` names the port the server is really on (`run` does the same), not the configured one;
+/// without a server it stays the configured port.
+#[test]
+fn env_prints_the_port_of_the_running_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("teamclaude.json");
+    let mut cfg = lifecycle_config(PoolKind::Anthropic);
+    cfg.proxy.port = closed_port();
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let cfg_s = cfg_path.to_str().unwrap();
+    let _guard = ServerGuard::new(tmp.path(), &cfg_path);
+    let env_line = || {
+        let out = run_lifecycle(tmp.path(), &cfg_path, &["claude", "env", "--config", cfg_s]);
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let line_for = |port: u16| format!("export ANTHROPIC_BASE_URL=\"http://127.0.0.1:{port}\"");
+
+    assert_eq!(env_line(), line_for(cfg.proxy.port), "no server: the configured port");
+    let up = run_lifecycle(tmp.path(), &cfg_path, &["server", "--daemon", "--port", "0", "--config", cfg_s]);
+    assert!(up.status.success(), "stderr: {}", String::from_utf8_lossy(&up.stderr));
+    let state = teamproxy_core::config::read_server_state(&cfg_path).expect("daemon wrote .server.json");
+    assert_ne!(state.port, cfg.proxy.port);
+    assert_eq!(env_line(), line_for(state.port), "the running server's own port");
 }
 
 /// A Claude config that can run a local server with no accounts and never reaches a real
@@ -1702,6 +1819,7 @@ fn isolated_cli_command_with_bin(
         .env_remove("TEAMCLAUDE_PROVIDER")
         .env_remove("TEAMCLAUDE_HUD")
         .env_remove("TEAMCLAUDE_STATUSLINE_WRAPPED")
+        .env_remove("CLAUDE_CONFIG_DIR")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for spec in &teamproxy_core::cli_tools::ALL_EXTERNAL_CLIS {
@@ -2311,6 +2429,102 @@ fn run_hands_its_process_over_to_the_pool_cli() {
     assert_eq!(env[2], "remote-token-abc", "ANTHROPIC_API_KEY: {env:?}");
     assert_eq!(env[3], "unset", "teamproxy routing variables never reach the CLI: {env:?}");
     assert!(env[4].contains("--fake-flag"), "argv after -- is passed: {env:?}");
+}
+
+/// Claude Code keeps its settings and login in `CLAUDE_CONFIG_DIR` when it is set: the key
+/// pre-approval and the default import source follow it there and leave `HOME` alone.
+#[test]
+fn claude_config_dir_is_where_the_approval_and_the_default_import_go() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let claude_dir = tmp.path().join("claude-dir");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&claude_dir).unwrap();
+
+    // A login file without a token: read (from the right place) and refused before any request.
+    std::fs::write(claude_dir.join(".credentials.json"), r#"{"claudeAiOauth":{}}"#).unwrap();
+    let local = home.join("teamclaude.json");
+    save_config_atomic(&local, &config_on_closed_port(PoolKind::Anthropic)).unwrap();
+    let out = run_isolated(
+        isolated_cli_command(&home, &["claude", "import", "--json", "--config", local.to_str().unwrap()])
+            .env("CLAUDE_CONFIG_DIR", &claude_dir),
+    );
+    let msg = String::from_utf8_lossy(&out.stdout);
+    assert!(msg.contains("missing accessToken"), "import must read CLAUDE_CONFIG_DIR's login: {msg}");
+
+    let bin_dir = home.join("fake-bin");
+    let Some(fake) = fake_handover_cli(&bin_dir) else { return };
+    let (_cfg_tmp, cfg_path) = remote_client_env(&format!("http://127.0.0.1:{}", closed_port()));
+    let out = run_isolated(
+        isolated_cli_command(&home, &["claude", "run"])
+            .env("TEAMCLAUDE_CONFIG", &cfg_path)
+            .env("TEAMCLAUDE_CLAUDE_BIN", &fake)
+            .env("CLAUDE_CONFIG_DIR", &claude_dir)
+            .stdin(Stdio::null()),
+    );
+    assert_eq!(out.status.code(), Some(7), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(!home.join(".claude.json").exists(), "Claude Code never reads HOME's file here");
+    let raw = std::fs::read_to_string(claude_dir.join(".claude.json")).expect("approval in CLAUDE_CONFIG_DIR");
+    let v: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(v["customApiKeyResponses"]["approved"][0], "remote-token-abc", "{v}");
+}
+
+/// The login check of local mode sees what the launched Claude Code will see: a key or token in
+/// the shell is removed for `run`, so it must not make `claude auth status` answer "logged in" —
+/// that dropped the pool-token fallback and left the worker at the login screen.
+#[test]
+fn a_shell_api_key_never_hides_that_claude_needs_the_pool_token() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let bin_dir = home.join("fake-bin");
+    let Some(fake) = fake_handover_cli(&bin_dir) else { return };
+    // This `claude` has no login of its own: only a variable makes it one.
+    std::fs::write(
+        &fake,
+        r#"#!/bin/sh
+if [ "$1" = auth ]; then
+  if [ -n "$ANTHROPIC_API_KEY$ANTHROPIC_AUTH_TOKEN" ]; then echo '{"loggedIn":true}'; else echo '{"loggedIn":false}'; fi
+  exit 0
+fi
+printf '%s\n' "${CLAUDE_CODE_OAUTH_TOKEN-unset}" "${ANTHROPIC_API_KEY-unset}" "${ANTHROPIC_AUTH_TOKEN-unset}" > "${0%/*}/env"
+exit 7
+"#,
+    )
+    .unwrap();
+    let cfg_path = home.join("teamclaude.json");
+    let mut cfg = lifecycle_config(PoolKind::Anthropic);
+    cfg.proxy.port = closed_port();
+    cfg.active_warmup = Some(false);
+    cfg.anthropic_token_url = Some(format!("http://127.0.0.1:{}/token", closed_port()));
+    cfg.accounts.push(AccountConfig {
+        name: "lt-1".to_string(),
+        account_type: "oauth".to_string(),
+        access_token: Some("pool-token-1".to_string()),
+        enabled: Some(true),
+        ..Default::default()
+    });
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let _guard = ServerGuard::new(home, &cfg_path);
+    let cfg_s = cfg_path.to_str().unwrap();
+    let up = run_lifecycle(home, &cfg_path, &["server", "--daemon", "--port", "0", "--config", cfg_s]);
+    assert!(up.status.success(), "stderr: {}", String::from_utf8_lossy(&up.stderr));
+
+    for var in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"] {
+        let out = run_isolated(
+            isolated_cli_command(home, &["claude", "run"])
+                .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+                .env_remove("ANTHROPIC_API_KEY")
+                .env_remove("ANTHROPIC_AUTH_TOKEN")
+                .env(var, "shell-value")
+                .env("TEAMCLAUDE_CONFIG", &cfg_path)
+                .env("TEAMCLAUDE_CLAUDE_BIN", &fake)
+                .stdin(Stdio::null()),
+        );
+        assert_eq!(out.status.code(), Some(7), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let env = std::fs::read_to_string(bin_dir.join("env")).unwrap();
+        let env: Vec<&str> = env.lines().collect();
+        assert_eq!(env, ["pool-token-1", "unset", "unset"], "{var} in the shell");
+    }
 }
 
 /// A missing pool CLI still stops with the install hint (nothing to hand over to).

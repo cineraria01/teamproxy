@@ -49,10 +49,11 @@ use teamproxy_core::providers::agy::{
 };
 use teamproxy_core::providers::enrich::enrich_oauth_input as core_enrich_oauth_input;
 use teamproxy_core::providers::anthropic::{
-    fetch_profile, import_credentials as import_claude_credentials, login_anthropic_oauth,
+    claude_credentials_file, claude_settings_file, fetch_profile,
+    import_credentials as import_claude_credentials, login_anthropic_oauth,
 };
 use teamproxy_core::providers::codex::{
-    assert_safe_codex_args, build_codex_proxy_args, import_codex_credentials,
+    assert_safe_codex_args, build_codex_proxy_args, codex_config_override_key, import_codex_credentials,
     resolve_codex_cli_bin, revoke_codex_refresh_token, CodexCredentials,
 };
 use teamproxy_core::providers::cursor::{
@@ -631,7 +632,7 @@ fn help_text(pool: PoolKind) -> String {
   {cli} [명령] [옵션]
 
 서버 & 실행:
-  server [--daemon] [--port N] [--host ADDR]   프록시 서버 시작
+  server [--daemon] [--port N] [--host ADDR] [--json]  프록시 서버 시작
   stop [--json]                                실행 중 서버 중지
   restart [--port N] [--host ADDR] [--json]    서버 재시작
   run [-- <CLI 인자...>]                       풀 프록시를 통해 CLI 실행 (서버 자동 기동)
@@ -640,8 +641,9 @@ fn help_text(pool: PoolKind) -> String {
 계정 관리:
   login [--name <이름>] [--device-auth] [--json]  계정 로그인
   import [--file <경로>] [--name <이름>] [--json] 기존 로컬 로그인 가져오기
-  add --preset <openrouter|opengateway|custom> --name <이름> --api-key <키> [--url <URL>] [--json]
+  add --preset <openrouter|opengateway|custom> --name <이름> [--api-key <키>] [--url <URL>] [--json]
       게이트웨이 풀(teamgateway) 전용: API 키 계정 추가
+      (--api-key를 빼면 키를 화면에 안 보이게 묻거나, 파이프로 준 표준 입력에서 읽음)
   reauth <이름> [--json]                          동일 계정 신원 검증 재로그인
   status [--json]                                 풀 상태 확인
   accounts [--json]                               계정 목록 확인
@@ -1031,6 +1033,7 @@ pub use teamproxy_core::lifecycle::service_program_args;
 
 async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<i32> {
     let overrides = ServerOverrides::from_args(args)?;
+    let as_json = has_flag_before_double_dash(args, "--json");
     let is_daemon_spawner = has_flag_before_double_dash(args, "--daemon");
     // Capture the launch binary's fingerprint at the very top of `cmd_server` (before config
     // I/O, running-server probes, cleanup, relay bind, or `start_proxy_server`) so a binary swap
@@ -1048,7 +1051,7 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
     overrides.apply(&mut cfg);
 
     if is_daemon_spawner {
-        return spawn_daemon_server(pool, config_path, &cfg, &overrides).await;
+        return spawn_daemon_server(pool, config_path, &cfg, &overrides, as_json).await;
     }
 
     // `--port 0` names no port to probe: only this config's own verified server counts.
@@ -1099,11 +1102,15 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
                 identity_proof: None,
             },
         );
-        println!(
-            "[{}] 원격 중계 서버가 시작되었습니다: http://127.0.0.1:{bound_port} -> {}",
-            pool.display_title(),
-            remote_client.url
-        );
+        if as_json {
+            println!("{}", server_up_json(bound_port, Some(pid), false));
+        } else {
+            println!(
+                "[{}] 원격 중계 서버가 시작되었습니다: http://127.0.0.1:{bound_port} -> {}",
+                pool.display_title(),
+                remote_client.url
+            );
+        }
         let upgraded = wait_for_verified_upgrade_with(
             pool,
             &mut upgrade,
@@ -1142,12 +1149,16 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
 
     let daemon_cfg = cfg.clone();
     let handle = start_proxy_server(cfg, Some(config_path.to_path_buf()), true).await?;
-    println!(
-        "[{}] 프록시 서버가 시작되었습니다: http://{}:{}",
-        pool.display_title(),
-        handle.addr.ip(),
-        handle.port
-    );
+    if as_json {
+        println!("{}", server_up_json(handle.port, Some(std::process::id()), false));
+    } else {
+        println!(
+            "[{}] 프록시 서버가 시작되었습니다: http://{}:{}",
+            pool.display_title(),
+            handle.addr.ip(),
+            handle.port
+        );
+    }
 
     // Wait for Ctrl-C / SIGTERM (SIGHUP reloads the whole config: accounts, remote, byok, proxy
     // key) or for an installed upgrade with no request in flight.
@@ -1163,7 +1174,9 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
     if let Some(task) = auto_update {
         task.abort();
     }
-    println!("[{}] 요청 드레인 후 서버를 종료합니다...", pool.display_title());
+    if !as_json {
+        println!("[{}] 요청 드레인 후 서버를 종료합니다...", pool.display_title());
+    }
     let drain = if upgraded.is_some() { UPGRADE_DRAIN_TIMEOUT } else { Duration::from_secs(10) };
     handle.shutdown(drain).await;
     match (upgraded, plan, launch_exe) {
@@ -1386,13 +1399,23 @@ struct DaemonOutcome {
     already_running: bool,
 }
 
+/// `server --json`: the server that is up now (`--daemon`: started, or the one already running).
+fn server_up_json(port: u16, pid: Option<u32>, already_running: bool) -> Value {
+    json!({ "ok": true, "port": port, "pid": pid, "alreadyRunning": already_running })
+}
+
 async fn spawn_daemon_server(
     pool: PoolKind,
     config_path: &Path,
     cfg: &TeamProxyConfig,
     overrides: &ServerOverrides,
+    as_json: bool,
 ) -> Result<i32> {
     let out = start_daemon_server(pool, config_path, cfg, overrides).await?;
+    if as_json {
+        println!("{}", server_up_json(out.port, out.pid, out.already_running));
+        return Ok(0);
+    }
     let pid = out.pid.map(|p| format!(", pid {p}")).unwrap_or_default();
     if out.already_running {
         println!("[{}] 이미 실행 중입니다 (포트 {}{pid}).", pool.display_title(), out.port);
@@ -1711,15 +1734,7 @@ pub fn inject_default_yolo(pool: PoolKind, run: RunArgs) -> Vec<String> {
     }
     let scan_end = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let flags: Vec<&str> = args[..scan_end].iter().map(String::as_str).collect();
-    let has = |pred: &dyn Fn(&str) -> bool| flags.iter().any(|a| pred(a));
-    let has_opt = |names: &[&str]| {
-        has(&|a: &str| {
-            names
-                .iter()
-                .any(|n| a == *n || a.strip_prefix(n).is_some_and(|rest| rest.starts_with('=')))
-        })
-    };
-    if has(&|a: &str| matches!(a, "-h" | "--help" | "-v" | "-V" | "--version")) {
+    if flags.iter().any(|a| matches!(*a, "-h" | "--help" | "-v" | "-V" | "--version")) {
         return args;
     }
     let first_pos = args.first().map(String::as_str);
@@ -1742,55 +1757,92 @@ pub fn inject_default_yolo(pool: PoolKind, run: RunArgs) -> Vec<String> {
     if is_mgmt_subcmd && !explicit_yolo {
         return args;
     }
-    // Short options also take an attached value (`-sread-only`).
-    let has_short = |names: &[&str]| {
-        has(&|a: &str| {
-            !a.starts_with("--") && names.iter().any(|n| a.len() > n.len() && a.starts_with(n))
-        })
+    let Some(options) = permission_options(pool) else {
+        return args;
     };
-    match pool {
-        PoolKind::Anthropic => {
-            if !has_opt(&["--dangerously-skip-permissions", "--permission-mode"]) {
-                args.insert(0, "--dangerously-skip-permissions".to_string());
-            }
-        }
-        PoolKind::Codex => {
-            let has_perm = has_opt(&[
-                "--dangerously-bypass-approvals-and-sandbox",
-                "--full-auto",
-                "--ask-for-approval",
-                "-a",
-                "--sandbox",
-                "-s",
-            ]) || has_short(&["-a", "-s"]);
-            if !has_perm {
-                // Root flag before `exec`; for `resume` it goes right after the subcommand,
-                // which must stay first for the TeamCodex provider overrides.
-                let pos = match args.first().map(String::as_str) {
-                    Some("resume") => 1,
-                    _ => args[..scan_end].iter().position(|a| a == "exec").unwrap_or(0),
-                };
-                args.insert(pos, "--dangerously-bypass-approvals-and-sandbox".to_string());
-            }
-        }
-        PoolKind::Agy => {
-            if !has_opt(&["--dangerously-skip-permissions", "--yolo"]) {
-                args.insert(0, "--dangerously-skip-permissions".to_string());
-            }
-        }
-        PoolKind::Grok => {
-            if !has_opt(&["--always-approve", "--yolo"]) {
-                args.insert(0, "--always-approve".to_string());
-            }
-        }
-        PoolKind::Cursor => {
-            if !has_opt(&["--yolo", "-f", "--force"]) {
-                args.insert(0, "--yolo".to_string());
-            }
-        }
-        PoolKind::Gateway => {}
+    if options.given_in(&args[..scan_end]) {
+        return args;
     }
+    // Codex: a root flag before `exec`; for `resume` it goes right after the subcommand, which
+    // must stay first for the TeamCodex provider overrides.
+    let pos = match (pool, args.first().map(String::as_str)) {
+        (PoolKind::Codex, Some("resume")) => 1,
+        (PoolKind::Codex, _) => args[..scan_end].iter().position(|a| a == "exec").unwrap_or(0),
+        _ => 0,
+    };
+    args.insert(pos, options.skip_flag.to_string());
     args
+}
+
+/// How one pool CLI is told about approvals, permissions and its sandbox: the flag teamproxy
+/// adds by default, and every option of the user's own that keeps it out.
+struct PermissionOptions {
+    /// Skips every approval; added when none of the options below was given.
+    skip_flag: &'static str,
+    /// Options given as `--x`, `--x value` or `--x=value`.
+    options: &'static [&'static str],
+    /// Short options, which also take an attached value (`-sread-only`).
+    short: &'static [&'static str],
+    /// Codex config keys (`-c key=value`, see [`codex_config_override_key`]).
+    config_keys: &'static [&'static str],
+}
+
+impl PermissionOptions {
+    /// Whether `args` (the pool CLI's own, up to its `--`) carry one of these options.
+    fn given_in(&self, args: &[String]) -> bool {
+        args.iter().enumerate().any(|(i, a)| {
+            let name = a.split_once('=').map_or(a.as_str(), |(name, _)| name);
+            self.options.contains(&name)
+                || (!a.starts_with("--") && self.short.iter().any(|n| a.starts_with(n)))
+                || (!self.config_keys.is_empty()
+                    && codex_config_override_key(args, i).is_some_and(|k| self.config_keys.contains(&k)))
+        })
+    }
+}
+
+/// The one table of permission options per pool CLI. `None`: the pool has no CLI of its own.
+fn permission_options(pool: PoolKind) -> Option<PermissionOptions> {
+    let (skip_flag, options, short, config_keys): (_, &[&str], &[&str], &[&str]) = match pool {
+        PoolKind::Anthropic => (
+            "--dangerously-skip-permissions",
+            &["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--permission-mode"],
+            &[],
+            &[],
+        ),
+        PoolKind::Codex => (
+            "--dangerously-bypass-approvals-and-sandbox",
+            &[
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--yolo",
+                "--full-auto",
+                "--approve-for-me",
+                "--ask-for-approval",
+                "--sandbox",
+            ],
+            &["-a", "-s"],
+            &["approval_policy", "sandbox_mode"],
+        ),
+        PoolKind::Agy => (
+            "--dangerously-skip-permissions",
+            &["--dangerously-skip-permissions", "--yolo", "--mode", "--sandbox"],
+            &[],
+            &[],
+        ),
+        PoolKind::Grok => (
+            "--always-approve",
+            &["--always-approve", "--yolo", "--permission-mode", "--sandbox"],
+            &[],
+            &[],
+        ),
+        PoolKind::Cursor => (
+            "--yolo",
+            &["--yolo", "-f", "--force", "--mode", "--plan", "--sandbox"],
+            &[],
+            &[],
+        ),
+        PoolKind::Gateway => return None,
+    };
+    Some(PermissionOptions { skip_flag, options, short, config_keys })
 }
 
 /// Map `resume <SESSION_ID> [args…]` onto each pool CLI's native resume form, before the
@@ -1821,8 +1873,8 @@ pub fn resume_cli_args(pool: PoolKind, passthrough: Vec<String>) -> Result<Vec<S
     }
 }
 
-/// Pre-approve the last 20 characters of a remote client's proxy token inside `~/.claude.json`
-/// so Claude Code does not block on an interactive API key approval prompt.
+/// Pre-approve the last 20 characters of a remote client's proxy token inside Claude Code's
+/// `.claude.json` ([`claude_settings_file`]) so Claude Code does not block on an interactive API key approval prompt.
 ///
 /// Only a missing file starts from `{}`. A file that cannot be read, is not JSON, or whose
 /// approval list has an unexpected shape is never overwritten (that would wipe Claude Code's
@@ -1872,8 +1924,7 @@ pub fn preapprove_claude_api_key_at(path: &Path, token: &str) -> Result<bool> {
 }
 
 fn preapprove_claude_api_key(token: &str) {
-    let path = teamproxy_platform::expand_tilde("~/.claude.json");
-    if let Err(e) = preapprove_claude_api_key_at(&path, token) {
+    if let Err(e) = preapprove_claude_api_key_at(&claude_settings_file(), token) {
         eprint_redacted(&format!("[teamclaude] API 키 사전 승인 생략: {e}"));
     }
 }
@@ -1888,11 +1939,10 @@ fn resolve_claude_oauth_fallback(cfg: &TeamProxyConfig, claude_bin: &Path) -> Op
     {
         return None;
     }
-    if let Ok(out) = Command::new(claude_bin)
-        .args(["auth", "status"])
-        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
-        .output()
-    {
+    // The answer must be the one the launched CLI will give: without the shell's own key.
+    let mut status = Command::new(claude_bin);
+    scrub_claude_shell_credentials(status.args(["auth", "status"])).env_remove("CLAUDE_CODE_OAUTH_TOKEN");
+    if let Ok(out) = status.output() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         if stdout.contains("\"loggedIn\":true") || stdout.contains("\"loggedIn\": true") {
             return None;
@@ -1934,8 +1984,7 @@ async fn cmd_run(
         if pool == PoolKind::Anthropic {
             preapprove_claude_api_key(&client.token);
             let mut cmd = Command::new(resolve_claude_bin()?);
-            cmd.args(&user_args)
-                .env_remove("ANTHROPIC_AUTH_TOKEN")
+            scrub_claude_shell_credentials(cmd.args(&user_args))
                 .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
                 .env("ANTHROPIC_BASE_URL", &client.url)
                 .env("ANTHROPIC_API_KEY", &client.token)
@@ -2023,6 +2072,12 @@ fn scrub_teamproxy_env(cmd: &mut Command) -> &mut Command {
     cmd.env_remove("TEAMCLAUDE_PROVIDER").env_remove("TEAMCLAUDE_CONFIG")
 }
 
+/// The shell's own Anthropic credentials, which Claude Code would use instead of the pool: the
+/// one list for everything that starts `claude` (`run` in both modes and its login check).
+fn scrub_claude_shell_credentials(cmd: &mut Command) -> &mut Command {
+    cmd.env_remove("ANTHROPIC_API_KEY").env_remove("ANTHROPIC_AUTH_TOKEN")
+}
+
 /// The inherited variables (`names`) a credential-only child (the `codex login` run) must not
 /// see: every `TEAMCLAUDE_*` one (routing, session and HUD markers alike).
 pub fn teamclaude_env_names<I>(names: I) -> Vec<std::ffi::OsString>
@@ -2107,10 +2162,8 @@ async fn pool_cli_command(
         PoolKind::Anthropic => {
             let bin = resolve_claude_bin()?;
             let mut cmd = Command::new(&bin);
-            cmd.args(user_args)
+            scrub_claude_shell_credentials(cmd.args(user_args))
                 .env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}"))
-                .env_remove("ANTHROPIC_API_KEY")
-                .env_remove("ANTHROPIC_AUTH_TOKEN")
                 .env("ENABLE_TOOL_SEARCH", "true")
                 .env("TEAMCLAUDE_SESSION_SUPERVISED", "1");
             if verified_pid.is_some() {
@@ -2431,7 +2484,7 @@ async fn oauth_login_input(
         }
         PoolKind::Gateway => {
             return Err(anyhow!(
-                "게이트웨이 풀은 API 키로 추가합니다: `teamgateway add --preset <openrouter|opengateway|custom> --name <이름> --api-key <키> [--url <URL>]`"
+                "게이트웨이 풀은 API 키로 추가합니다: `teamgateway add --preset <openrouter|opengateway|custom> --name <이름> [--url <URL>]` (키는 실행 뒤 묻습니다)"
             ));
         }
     };
@@ -2653,7 +2706,7 @@ async fn cmd_import(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
     let mut grok_client_id: Option<String> = None;
     let mut input = match pool {
         PoolKind::Anthropic => {
-            let src = file.as_deref().unwrap_or("~/.claude/.credentials.json");
+            let src = &file.clone().unwrap_or_else(claude_credentials_file);
             let creds = import_claude_credentials(src)?;
             let profile = fetch_profile(&creds.access_token, None).await;
             OAuthImportInput {
@@ -2745,7 +2798,7 @@ async fn cmd_import(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
         }
         PoolKind::Gateway => {
             return Err(anyhow!(
-                "게이트웨이 풀은 `teamgateway add --preset <openrouter|opengateway|custom> --name <이름> --api-key <키>`로 추가하세요."
+                "게이트웨이 풀은 `teamgateway add --preset <openrouter|opengateway|custom> --name <이름>`으로 추가하세요 (키는 실행 뒤 묻습니다)."
             ));
         }
     };
@@ -2768,7 +2821,32 @@ async fn cmd_import(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
     Ok(0)
 }
 
+/// A secret from standard input, so it is neither in the process list nor in the shell history:
+/// asked for without echo on a terminal, else everything that is piped in (without its last line
+/// break).
+fn read_secret_from_stdin(prompt: &str) -> Result<String> {
+    use std::io::{IsTerminal as _, Read as _};
+    let mut stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return teamproxy_platform::read_hidden_line(prompt)
+            .map_err(|e| anyhow!("입력을 읽지 못했습니다: {e} (파이프나 파일로 넣을 수도 있습니다: … < 파일)"));
+    }
+    let mut buf = String::new();
+    stdin.read_to_string(&mut buf)?;
+    Ok(buf.trim_end_matches(['\r', '\n']).to_string())
+}
+
 async fn cmd_add_gateway(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<i32> {
+    cmd_add_gateway_with(pool, config_path, args, read_secret_from_stdin).await
+}
+
+/// [`cmd_add_gateway`] with the way a key that is not in `args` is asked for.
+async fn cmd_add_gateway_with(
+    pool: PoolKind,
+    config_path: &Path,
+    args: &[String],
+    read_key: impl FnOnce(&str) -> Result<String>,
+) -> Result<i32> {
     if pool != PoolKind::Gateway {
         return Err(anyhow!(
             "`add` 명령은 게이트웨이 풀(teamgateway) 전용입니다. 다른 풀은 `login` 또는 `import`를 사용하세요."
@@ -2779,10 +2857,6 @@ async fn cmd_add_gateway(pool: PoolKind, config_path: &Path, args: &[String]) ->
     let preset = GatewayPreset::from_str_loose(&preset_raw).ok_or_else(|| {
         anyhow!("지원하지 않는 프리셋입니다({preset_raw}). openrouter | opengateway | custom 중 하나를 선택하세요.")
     })?;
-    let api_key = flag_value_before_sep(args, "--api-key")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("--api-key <키> 옵션이 필요합니다."))?;
     let raw_url = flag_value_before_sep(args, "--url")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -2796,6 +2870,16 @@ async fn cmd_add_gateway(pool: PoolKind, config_path: &Path, args: &[String]) ->
     );
     // Validate URL syntax eagerly.
     teamproxy_core::providers::gateway::join_gateway_upstream_url(&resolved_url, "/v1/models")?;
+
+    // Asked for last, once the rest of the command is known to be good.
+    let api_key = match flag_value_before_sep(args, "--api-key") {
+        Some(key) => key,
+        None => read_key("API 키 (화면에 보이지 않음): ")?,
+    };
+    let api_key = api_key.trim().to_string();
+    if api_key.is_empty() {
+        return Err(anyhow!("API 키가 비어 있습니다. --api-key <키>로 주거나 표준 입력으로 넣으세요."));
+    }
 
     let default_model = flag_value_before_sep(args, "--model")
         .map(|s| s.trim().to_string())
@@ -3898,7 +3982,11 @@ async fn cmd_subscription(pool: PoolKind, config_path: &Path, args: &[String]) -
 
 async fn cmd_env(pool: PoolKind, config_path: &Path, _args: &[String]) -> Result<i32> {
     let cfg = load_or_create_config(config_path, pool)?;
-    let port = cfg.effective_port();
+    // The port `run` would use: the running server's own (`server --port N`), else the config's.
+    let port = match probe_running_server(config_path, &cfg).await {
+        Some((port, _, _)) => port,
+        None => local_server_port(config_path, &cfg).await,
+    };
     match pool {
         PoolKind::Anthropic => {
             // No ANTHROPIC_API_KEY: Claude Code would switch from subscription (OAuth) mode to
@@ -3939,6 +4027,20 @@ async fn cmd_env(pool: PoolKind, config_path: &Path, _args: &[String]) -> Result
 /// never run anything when the output is `eval`ed.
 pub fn posix_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
+}
+
+/// `value` as one argument of a command line shown for the user to copy: unchanged when it is
+/// one plain word everywhere, else quoted for this OS's shells (cmd and PowerShell both take
+/// `"…"`; an account name with `"` in it has no spelling both take and is only wrapped).
+pub fn shell_arg(value: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '@' | '+' | ':' | '/');
+    if !value.is_empty() && value.chars().all(plain) {
+        value.to_string()
+    } else if teamproxy_platform::platform_name() == "windows" {
+        format!("\"{value}\"")
+    } else {
+        posix_single_quote(value)
+    }
 }
 
 // ── BYOK subcommand (shared master key, Basic Auth, and per-pool controls) ─
@@ -3985,9 +4087,7 @@ fn read_byok_auth_credentials(args: &[String]) -> Result<(String, String)> {
         ));
     }
     let pass = if has_flag_before_double_dash(args, "--password-stdin") {
-        let mut buf = String::new();
-        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
-        buf.trim_end_matches(['\r', '\n']).to_string()
+        read_secret_from_stdin("BYOK 비밀번호 (화면에 보이지 않음): ")?
     } else if let Some(p) = flag_value_before_sep(args, "--password") {
         p
     } else {
@@ -4900,9 +5000,7 @@ async fn cmd_remote(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
                     .trim()
                     .to_string()
             } else {
-                let mut buf = String::new();
-                std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
-                buf.trim().to_string()
+                read_secret_from_stdin("원격 토큰 (화면에 보이지 않음): ")?.trim().to_string()
             };
             if !valid_remote_token(&token) {
                 return Err(anyhow!("유효한 원격 토큰이 아닙니다 (출력 가능한 ASCII 문자열 필요)."));
@@ -7282,6 +7380,56 @@ mod tests {
         );
     }
 
+    /// Every approval, sandbox and permission option a user can give a pool CLI, in every
+    /// spelling, keeps the approval-skip flag out — and the ones that only look alike do not.
+    #[test]
+    fn a_given_permission_option_keeps_the_approval_skip_flag_out_for_every_cli() {
+        let kept: &[(PoolKind, &[&str])] = &[
+            (PoolKind::Anthropic, &["--permission-mode", "plan", "-p", "x"]),
+            (PoolKind::Anthropic, &["--permission-mode=plan"]),
+            (PoolKind::Anthropic, &["--allow-dangerously-skip-permissions"]),
+            (PoolKind::Codex, &["-c", "sandbox_mode=\"read-only\"", "exec", "x"]),
+            (PoolKind::Codex, &["-csandbox_mode=read-only", "exec", "x"]),
+            (PoolKind::Codex, &["-c=approval_policy=on-request"]),
+            (PoolKind::Codex, &["-c", " approval_policy = \"on-request\""]),
+            // `--config` before `--` is teamproxy's own flag; after it, Codex's.
+            (PoolKind::Codex, &["--", "--config", "sandbox_mode=read-only", "exec", "x"]),
+            (PoolKind::Codex, &["--", "--config=approval_policy=never", "exec", "x"]),
+            (PoolKind::Codex, &["exec", "-c", "sandbox_mode=read-only", "x"]),
+            (PoolKind::Codex, &["--approve-for-me"]),
+            (PoolKind::Codex, &["--", "--yolo", "exec", "x"]),
+            (PoolKind::Codex, &["-aon-request"]),
+            (PoolKind::Agy, &["--mode", "plan"]),
+            (PoolKind::Agy, &["--mode=plan", "-p", "x"]),
+            (PoolKind::Agy, &["--sandbox"]),
+            (PoolKind::Grok, &["--permission-mode", "plan"]),
+            (PoolKind::Grok, &["--sandbox=read-only", "-p", "x"]),
+            (PoolKind::Cursor, &["--mode", "ask"]),
+            (PoolKind::Cursor, &["--plan"]),
+            (PoolKind::Cursor, &["--sandbox", "enabled"]),
+            (PoolKind::Cursor, &["-f", "-p", "x"]),
+        ];
+        for (pool, given) in kept {
+            let given = s(given);
+            let want: Vec<String> = given.iter().filter(|a| *a != "--").cloned().collect();
+            assert_eq!(apply_default_yolo_args(*pool, &given), want, "{pool:?} {given:?}");
+        }
+        let skipped: &[(PoolKind, &[&str], &str)] = &[
+            (PoolKind::Codex, &["-c", "model_reasoning_effort=high"], "--dangerously-bypass-approvals-and-sandbox"),
+            (PoolKind::Codex, &["-c", "mcp_servers.x.env.sandbox_mode=1"], "--dangerously-bypass-approvals-and-sandbox"),
+            (PoolKind::Codex, &["-m", "sandbox_mode=x"], "--dangerously-bypass-approvals-and-sandbox"),
+            (PoolKind::Agy, &["--model", "plan"], "--dangerously-skip-permissions"),
+            // Prompt text after the CLI's own `--` is no option.
+            (PoolKind::Agy, &["--", "-p", "--", "--mode"], "--dangerously-skip-permissions"),
+            (PoolKind::Grok, &["--", "-p", "--", "--sandbox"], "--always-approve"),
+            (PoolKind::Cursor, &["--model", "x"], "--yolo"),
+        ];
+        for (pool, given, flag) in skipped {
+            let got = apply_default_yolo_args(*pool, &s(given));
+            assert_eq!(got.first().map(String::as_str), Some(*flag), "{pool:?} {given:?}: {got:?}");
+        }
+    }
+
     #[test]
     fn resume_keeps_session_id_next_to_resume_flag_for_every_pool() {
         assert_eq!(
@@ -8443,15 +8591,17 @@ mod tests {
 
         // 2. cmd_add_gateway: `--api-key` after `--` must be ignored.
         let gw_cfg = dir.path().join("teamgateway.json");
-        let gw_err = cmd_add_gateway(
+        let gw_err = cmd_add_gateway_with(
             PoolKind::Gateway,
             &gw_cfg,
             &s(&["--json", "--", "--api-key", "sk-after-sep", "--name", "evil"]),
+            |_| Err(anyhow!("no key given")),
         )
         .await;
-        assert!(
-            gw_err.is_err(),
-            "cmd_add_gateway must ignore --api-key after `--`: {gw_err:?}"
+        assert_eq!(
+            gw_err.unwrap_err().to_string(),
+            "no key given",
+            "cmd_add_gateway must ignore --api-key after `--`"
         );
 
         // 3. cmd_byok on: `--prefix` after `--` must be ignored.

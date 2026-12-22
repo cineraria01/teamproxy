@@ -5,7 +5,7 @@
 //! anything; [`evaluate`] turns those facts into checks. The rules live in pure functions so
 //! they are unit-tested without a real server, service or PATH.
 
-use crate::commands::{canonical_current_exe, config_dir_arg, has_flag_before_double_dash};
+use crate::commands::{canonical_current_exe, config_dir_arg, has_flag_before_double_dash, shell_arg};
 use teamproxy_platform::SELF_LINK_NAME;
 use crate::statusline::probe_running_server;
 use serde_json::{json, Value};
@@ -428,6 +428,7 @@ pub fn check_remote(pool: PoolKind, cfg: &TeamProxyConfig) -> Option<Check> {
 /// The command that recovers an account in `reason`.
 pub fn recovery_command(pool: PoolKind, name: &str, reason: &str) -> String {
     let cli = pool.cli_name();
+    let name = shell_arg(name);
     if describe_error_reason_ko(reason).needs_reauth {
         return format!("{cli} reauth {name}");
     }
@@ -1165,6 +1166,29 @@ mod tests {
         assert_eq!(check_accounts(p, &fine, true)[0].level, Level::Ok);
         assert_eq!(check_accounts(p, &fine, false)[0].level, Level::Info);
         assert_eq!(check_accounts(p, &[], false)[0].fix.as_deref(), Some("teamclaude login"));
+    }
+
+    /// The recovery command is meant to be copied: a name that is not one plain shell word is
+    /// quoted, every other name stays as it is.
+    #[test]
+    fn recovery_commands_quote_names_a_shell_would_split() {
+        let p = PoolKind::Codex;
+        let quoted = |name: &str| {
+            if teamproxy_platform::platform_name() == "windows" { format!("\"{name}\"") } else { format!("'{name}'") }
+        };
+        for name in ["me (work)", "a b", "x;y", "$HOME", "a&b", "#1"] {
+            let q = quoted(name);
+            assert_eq!(recovery_command(p, name, "auth-revoked"), format!("teamcodex reauth {q}"));
+            let disabled = recovery_command(p, name, "subscription-disabled");
+            assert!(disabled.contains(&format!("subscription {q} ok")), "{disabled}");
+            assert!(disabled.contains(&format!("disable {q})")), "{disabled}");
+            let ended = recovery_command(p, name, "subscription-ended");
+            assert!(ended.starts_with(&format!("teamcodex disable {q} ")), "{ended}");
+            assert!(ended.contains(&format!("subscription {q} clear")), "{ended}");
+        }
+        for name in ["lt-1", "me@x.com", "codex_2", "회사-1"] {
+            assert_eq!(recovery_command(p, name, "auth-revoked"), format!("teamcodex reauth {name}"));
+        }
     }
 
     #[test]
