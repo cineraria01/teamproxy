@@ -268,7 +268,7 @@ where
     let mode = state.theme_mode;
     let p = theme::palette(mode);
     let restarting = state.self_update.restarting;
-    let can_restart = !state.quitting && !restarting && state.self_update.pending_auto_update.is_none();
+    let can_restart = state.can_restart_for_update();
     // While restarting, the busy strip right under this banner spins with the same job
     // ("업데이트 적용을 위해 재시작하는 중..."), so the button only changes its label.
     let actions = row![]

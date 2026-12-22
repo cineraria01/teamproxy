@@ -236,6 +236,13 @@ pub const QUIT_INSTALL_GRACE: std::time::Duration = std::time::Duration::from_se
         + QUIT_CLEANUP_HEADROOM.as_secs(),
 );
 
+/// How long an exit waits for the running action (`busy_action`): the longest one server restart
+/// takes — the old server's stop grace, its port, the replacement — plus the cleanup margin.
+fn quit_action_grace() -> Duration {
+    let waits = teamproxy_server::lifecycle::LifecycleTimeouts::default();
+    waits.supervisor_drain_grace() + waits.stop + waits.supervisor_ready_timeout() + QUIT_CLEANUP_HEADROOM
+}
+
 /// Lines of install log a dashboard / modal preview shows.
 pub const CLI_LOG_PREVIEW_LINES: usize = 4;
 /// Lines of install log the Install tab's log viewer shows.
@@ -1553,6 +1560,10 @@ pub struct AppState {
     pub cli_auto_install_queue: std::collections::VecDeque<PoolKind>,
     /// The app is exiting and waits for cancelled installs to clean up (no new install starts).
     pub quitting: bool,
+    /// The runtime was told to exit.
+    pub exit_sent: bool,
+    /// The login autostart of the pools (`--minimized`) is still starting them.
+    pub autostart_running: bool,
     /// TeamProxy's own updater (banner, sidebar card, install-tab card).
     pub self_update: SelfUpdateUi,
     /// Google screen "Gemini 웹 MCP" card.
@@ -1637,6 +1648,8 @@ impl AppState {
             cli_auto_install_pending: false,
             cli_auto_install_queue: std::collections::VecDeque::new(),
             quitting: false,
+            exit_sent: false,
+            autostart_running: false,
             self_update: SelfUpdateUi::default(),
             gemini_mcp: GeminiMcpUi::default(),
             codex_dot: CodexDotUi::default(),
@@ -1672,6 +1685,7 @@ impl AppState {
             tasks.push(iced::font::load(bytes).map(Message::FontLoaded));
         }
         if start_minimized {
+            state.autostart_running = true;
             tasks.push(Task::perform(
                 backend::autostart_active_pool_servers(),
                 Message::AutostartPoolsFinished,
@@ -1997,9 +2011,7 @@ impl AppState {
     /// the one-time notice; pool servers hand over on their own via `BinaryUpgradeWatcher`.
     /// Relaunch and exit run in [`Self::finish_restart_for_update`] once the preference write ends.
     fn start_restart_for_update(&mut self) -> Task<Message> {
-        if self.quitting
-            || self.self_update.restarting
-            || self.self_update.pending_auto_update.is_some()
+        if !self.can_restart_for_update()
             || self.self_update.is_installing()
             || self.self_update.ready_version().is_none()
         {
@@ -2046,7 +2058,7 @@ impl AppState {
         };
         self.self_update.restarting = false;
         let Some(reason) = failure else {
-            return self.quit_app();
+            return self.finish_quit_after_relaunch();
         };
         self.quitting = false;
         self.busy_action = None;
@@ -2257,8 +2269,10 @@ impl AppState {
 
     /// Every way the app exits goes through here: cancel all running CLI installs first (the
     /// installer runner stops the script — SIGTERM, then SIGKILL after 2 s — and removes its
-    /// scratch dir), so no installer is orphaned. With installs running the exit waits until they
-    /// all report back, at most [`QUIT_INSTALL_GRACE`]; otherwise it exits at once.
+    /// scratch dir), so no installer is orphaned. The exit then waits until they all report back, at
+    /// most [`QUIT_INSTALL_GRACE`], and until the running action ends, at most
+    /// [`quit_action_grace`] — a server restart cut in half leaves its pool off. With neither it
+    /// exits at once; [`AppState::update`] sends the exit once the last of them is done.
     pub fn quit_app(&mut self) -> Task<Message> {
         // The prepared handler must release the lock and relaunch before any exit path runs.
         if self.self_update.restarting {
@@ -2269,22 +2283,60 @@ impl AppState {
         for flag in self.cli_install_cancel.values() {
             flag.store(true, Ordering::SeqCst);
         }
-        if !self.any_cli_install_running() {
-            return iced::exit();
+        // A login or an add-account submission belongs to its modal and ends with it.
+        self.close_add_modal();
+        if self.exit_is_clear() {
+            return self.exit_now();
         }
-        let hide = match self.window_id {
-            Some(id) => window::set_mode(id, window::Mode::Hidden),
-            None => Task::none(),
+        let (hide, limit) = match self.busy_action.clone() {
+            // This can take a while: the window stays, saying what the exit waits for.
+            Some(action) => {
+                self.push_toast(
+                    format!("「{}」 작업이 끝나면 앱을 종료합니다.", action.trim_end_matches('.')),
+                    false,
+                );
+                (Task::none(), quit_action_grace())
+            }
+            None => {
+                self.window_hidden = true;
+                let hide = self.window_id.map(|id| window::set_mode(id, window::Mode::Hidden));
+                (hide.unwrap_or_else(Task::none), QUIT_INSTALL_GRACE)
+            }
         };
-        self.window_hidden = true;
         Task::batch([
             hide,
             // The timer is created inside the future, on the runtime that polls it.
             Task::perform(
-                async { tokio::time::sleep(QUIT_INSTALL_GRACE).await },
+                async move { tokio::time::sleep(limit).await },
                 |_| Message::ExitAfterInstallCancel,
             ),
         ])
+    }
+
+    /// Whether 「지금 재시작하여 적용」 may end this process now. Not in the middle of an action or
+    /// of the login autostart: what they had left to start would never be started.
+    pub fn can_restart_for_update(&self) -> bool {
+        !self.quitting
+            && !self.self_update.restarting
+            && self.self_update.pending_auto_update.is_none()
+            && self.busy_action.is_none()
+            && !self.autostart_running
+    }
+
+    /// The new GUI runs: the "restarting" text is no action to wait for.
+    fn finish_quit_after_relaunch(&mut self) -> Task<Message> {
+        self.busy_action = None;
+        self.quit_app()
+    }
+
+    /// Nothing is left that an exit waits for.
+    fn exit_is_clear(&self) -> bool {
+        self.busy_action.is_none() && !self.any_cli_install_running()
+    }
+
+    fn exit_now(&mut self) -> Task<Message> {
+        self.exit_sent = true;
+        iced::exit()
     }
 
     fn next_external_cli_seq(&mut self) -> u64 {
@@ -2826,6 +2878,16 @@ impl AppState {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        // While an update restart is being prepared, its own handler decides about the exit.
+        let exit_waits = self.quitting && !self.self_update.restarting;
+        let task = self.apply(message);
+        if exit_waits && !self.exit_sent && self.exit_is_clear() {
+            return self.exit_now();
+        }
+        task
+    }
+
+    fn apply(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::FontLoaded(_) => Task::none(),
             Message::WindowOpened(id) => {
@@ -2902,7 +2964,7 @@ impl AppState {
                 TrayCommand::QuitApp => self.quit_app(),
             },
             Message::QuitApp => self.quit_app(),
-            Message::ExitAfterInstallCancel => iced::exit(),
+            Message::ExitAfterInstallCancel => self.exit_now(),
             Message::ToggleAlwaysOn(enable) => {
                 self.busy_action = Some(if enable {
                     "항상 켜두기 설정 및 활성 풀 시작 중...".to_string()
@@ -4023,12 +4085,7 @@ impl AppState {
             }
             Message::CliInstallFinished(pool, res) => {
                 self.apply_cli_install_finished(pool, res);
-                // An exit waiting for cancelled installs goes as soon as the last one is done.
-                if self.quitting && !self.self_update.restarting && !self.any_cli_install_running() {
-                    iced::exit()
-                } else {
-                    self.start_next_queued_cli_install()
-                }
+                self.start_next_queued_cli_install()
             }
             Message::SetCliPreflightSkipped(skipped) => {
                 if let Some(ref mut modal) = self.add_modal {
@@ -4139,6 +4196,7 @@ impl AppState {
                 self.refresh_after_action()
             }
             Message::AutostartPoolsFinished(res) => {
+                self.autostart_running = false;
                 // Background boot autostart never sets `busy_action` or `modal_busy_owned`,
                 // so completing it must not prematurely clear an active user action.
                 match res {
@@ -5818,6 +5876,99 @@ mod tests {
             st.modal_login_preflight(),
             Some(LoginPreflight::JustInstalled { .. })
         ));
+    }
+
+    /// A server restart is "stop, then start" inside this process: ending it in between leaves the
+    /// pool off. Every exit waits for the running action, up to a limit that covers a restart.
+    #[test]
+    fn an_exit_waits_for_the_running_action() {
+        for finished in [Ok("재시작했습니다".to_string()), Err("실패".to_string())] {
+            for quit in [
+                Message::QuitApp,
+                Message::TrayEvent(TrayCommand::QuitApp),
+                Message::WindowCloseRequested(window::Id::unique()),
+            ] {
+                let mut st = AppState::initial();
+                let _ = st.update(Message::RestartServer);
+                assert!(st.update(quit).units() > 0, "the limit is running");
+                assert!(st.quitting && !st.exit_sent, "ended in the middle of a restart");
+                assert!(st.toast.as_ref().is_some_and(|t| t.message.contains("서버 재시작 중")));
+                let _ = st.update(Message::DismissToast);
+                assert!(!st.exit_sent);
+                let _ = st.update(Message::ActionFinished(finished.clone()));
+                assert!(st.exit_sent, "the action is done");
+            }
+        }
+        // The limit itself, for an action that never reports back.
+        let mut st = AppState::initial();
+        let _ = st.update(Message::ToggleAlwaysOn(true));
+        let _ = st.update(Message::QuitApp);
+        let _ = st.update(Message::ExitAfterInstallCancel);
+        assert!(st.exit_sent);
+        // Nothing running, or only an add-account submission, which ends with its modal: at once.
+        let mut st = AppState::initial();
+        let _ = st.update(Message::QuitApp);
+        assert!(st.exit_sent);
+        let mut st = AppState::initial();
+        st.set_modal_busy("API 키 계정 추가 중...");
+        let _ = st.update(Message::QuitApp);
+        assert!(st.exit_sent);
+    }
+
+    /// With a cancelled install and an action both running, the exit waits for the later one.
+    #[test]
+    fn an_exit_waits_for_both_an_install_and_an_action() {
+        for install_first in [true, false] {
+            let mut st = AppState::initial();
+            let _ = st.update(Message::StartCliInstall(PoolKind::Grok));
+            let _ = st.update(Message::RestartServer);
+            let _ = st.update(Message::QuitApp);
+            let mut cancelled = cli_result(PoolKind::Grok, false, None);
+            cancelled.cancelled = true;
+            let mut done = vec![
+                Message::ActionFinished(Ok("재시작했습니다".to_string())),
+                Message::CliInstallFinished(PoolKind::Grok, Ok(cancelled)),
+            ];
+            if install_first {
+                done.reverse();
+            }
+            for (left, message) in [(1, done.remove(0)), (0, done.remove(0))] {
+                let _ = st.update(message);
+                assert_eq!(st.exit_sent, left == 0, "install first: {install_first}, left: {left}");
+            }
+        }
+    }
+
+    /// The update relaunch ends this process too: not while an action or the login autostart runs.
+    #[test]
+    fn restart_for_update_is_refused_while_an_action_runs() {
+        let mut st = update_state(true);
+        st.self_update.stage = UpdateStage::Ready { version: "2.0.21".to_string() };
+        let _ = st.update(Message::RestartServer);
+        assert!(!st.can_restart_for_update());
+        assert_eq!(st.update(Message::RestartForUpdate).units(), 0);
+        assert!(!st.self_update.restarting && !st.quitting);
+        assert_eq!(st.busy_action.as_deref(), Some("서버 재시작 중..."));
+        let _ = st.update(Message::ActionFinished(Ok("재시작했습니다".to_string())));
+
+        st.autostart_running = true;
+        assert_eq!(st.update(Message::RestartForUpdate).units(), 0);
+        let _ = st.update(Message::AutostartPoolsFinished(Ok("활성 풀 대기 중".to_string())));
+
+        assert!(st.can_restart_for_update());
+        let _ = st.update(Message::RestartForUpdate);
+        assert!(st.self_update.restarting);
+        // Its own busy text does not hold the exit that follows the relaunch.
+        st.self_update.restarting = false;
+        let _ = st.finish_quit_after_relaunch();
+        assert!(st.exit_sent);
+    }
+
+    #[test]
+    fn quit_action_grace_covers_a_whole_server_restart() {
+        let waits = teamproxy_server::lifecycle::LifecycleTimeouts::default();
+        let restart = teamproxy_server::lifecycle::SERVER_STOP_GRACE + waits.stop + waits.ready;
+        assert!(quit_action_grace() > restart, "{:?} <= {restart:?}", quit_action_grace());
     }
 
     #[test]
