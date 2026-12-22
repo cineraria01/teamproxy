@@ -541,8 +541,10 @@ pub fn build_codex_proxy_args(
         out.push("--no-daemon".to_string());
     }
     if user_args.first().map(String::as_str) == Some("resume") {
-        out.extend(user_args.iter().cloned());
+        // Before Codex's own `--`: everything after it is prompt text.
+        out.extend(user_args[..sep_pos].iter().cloned());
         out.extend(overrides);
+        out.extend(user_args[sep_pos..].iter().cloned());
     } else {
         out.extend(overrides);
         out.extend(user_args.iter().cloned());
@@ -843,6 +845,16 @@ mod tests {
         .unwrap();
         assert_eq!(from_file.caller_key, "filekey");
         assert!(resolve_codex_router_with(Some(&json!("http://[::1]:4202/v1")), None, None, no_secret).is_err());
+    }
+
+    #[test]
+    fn resume_overrides_go_before_codex_own_double_dash() {
+        let user: Vec<String> = ["resume", "sess-1", "--", "fix it"].map(str::to_string).to_vec();
+        let args = build_codex_proxy_args(3457, &user, None, &[]);
+        let sep = args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(args[sep + 1..], ["fix it".to_string()]);
+        assert_eq!(args[1..3], user[..2]);
+        assert_eq!(args[3..sep].iter().filter(|a| *a == "-c").count(), 2, "{args:?}");
     }
 
     #[test]
