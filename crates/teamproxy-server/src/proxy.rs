@@ -4562,10 +4562,11 @@ async fn forward_request(
                 {
                     continue;
                 }
-                // (2) Every account 5xx'd: upstream overload. Back off and retry the fleet.
+                // (2) Every account 5xx'd: upstream overload. Back off and retry the fleet — unless
+                // the upstream names a wait past the backoff cap, which is the client's to take.
                 let policy = &overload;
-                if overload_retries < policy.max_retries {
-                    let retry_ms = parse_retry_after_ms(&headers, now_ms());
+                let retry_ms = parse_retry_after_ms(&headers, now_ms());
+                if overload_retries < policy.max_retries && retry_ms <= policy.cap_ms {
                     let wait_ms = retry_ms.max(policy.backoff_ms(overload_retries));
                     overload_retries += 1;
                     tokio::time::sleep(Duration::from_millis(wait_ms)).await;
@@ -4575,18 +4576,20 @@ async fn forward_request(
                     }
                     continue;
                 }
-                // (3) Backoff budget spent: surface the 5xx rather than hold the client forever.
+                // (3) No backoff left to take: surface the 5xx (and the wait it names) rather than
+                // hold the client.
                 let _ = body;
-                return json_response(
-                    status,
-                    json!({
-                        "type": "error",
-                        "error": {
-                            "type": "overloaded_error",
-                            "message": format!("Upstream overloaded (HTTP {}). Retried {}x.", status.as_u16(), overload_retries)
-                        }
-                    }),
-                );
+                let answer = json!({
+                    "type": "error",
+                    "error": {
+                        "type": "overloaded_error",
+                        "message": format!("Upstream overloaded (HTTP {}). Retried {}x.", status.as_u16(), overload_retries)
+                    }
+                });
+                return match retry_ms {
+                    0 => json_response(status, answer),
+                    ms => json_response_with_retry(status, answer, ms.div_ceil(1000)),
+                };
             }
             AttemptOutcome::NetworkError { msg, not_sent } => {
                 drop(slot);
