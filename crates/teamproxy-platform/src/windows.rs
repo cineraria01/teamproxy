@@ -748,6 +748,10 @@ pub fn process_start_token(pid: u32) -> Option<String> {
     query_win_process(pid).map(|info| win_start_token(&info))
 }
 
+pub fn process_start_token_for_old_builds(_pid: u32) -> Option<String> {
+    None
+}
+
 pub(crate) fn process_start_token_for(pid: u32, recorded: &str) -> Option<String> {
     if pid == 0 {
         return None;

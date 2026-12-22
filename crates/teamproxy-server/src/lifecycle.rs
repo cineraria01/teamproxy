@@ -522,7 +522,7 @@ impl LocalServerProbe {
 /// The identity `state` must prove, `None` when it names no pool or no pid.
 fn state_identity(state: &ServerStateFile) -> Option<ProcessIdentity> {
     let pool = PoolKind::from_str_loose(&state.provider)?;
-    server_process_identity(pool, state.pid, state.start_token.as_deref())
+    server_process_identity(pool, state.pid, state.identity_token())
 }
 
 async fn verified_server_state(ops: &SharedOps, config_path: &Path) -> Option<ServerStateFile> {
@@ -1608,6 +1608,7 @@ mod tests {
                 provider: "anthropic".into(),
                 started_at: "2026-12-10T00:00:00.000Z".into(),
                 start_token: Some(format!("tok-{pid}")),
+                start_token_utc: None,
                 lifecycle_id: None,
                 config_path: Some(cfg.to_string_lossy().to_string()),
                 supervision,

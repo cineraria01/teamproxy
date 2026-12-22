@@ -1234,8 +1234,13 @@ pub struct ServerStateFile {
     pub port: u16,
     pub provider: String,
     pub started_at: String,
+    /// Start token in the form builds up to 2.0.45 compare as text (see [`server_start_tokens`]).
+    /// Whoever verifies the process reads [`ServerStateFile::identity_token`] instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_token: Option<String>,
+    /// The token this build verifies, written only where it differs from `start_token` (macOS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_token_utc: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1252,6 +1257,41 @@ pub struct ServerStateFile {
         deserialize_with = "deserialize_identity_proof"
     )]
     pub identity_proof: Option<u8>,
+}
+
+impl ServerStateFile {
+    /// The start token the recorded process must prove (blank ones count as absent).
+    pub fn identity_token(&self) -> Option<&str> {
+        [&self.start_token_utc, &self.start_token]
+            .into_iter()
+            .flatten()
+            .map(|token| token.trim())
+            .find(|token| !token.is_empty())
+    }
+}
+
+/// [`ServerStateFile::start_token`] and [`ServerStateFile::start_token_utc`] of server process
+/// `pid`. An app of an older build may stay open for days beside a server that updated itself; it
+/// drops a record whose `startToken` is not the text it reads itself, and with it the only way to
+/// stop that server.
+pub fn server_start_tokens(pid: u32) -> (Option<String>, Option<String>) {
+    start_tokens_for_record(
+        teamproxy_platform::process_start_token(pid),
+        teamproxy_platform::process_start_token_for_old_builds(pid),
+    )
+}
+
+fn start_tokens_for_record(
+    current: Option<String>,
+    old_builds: Option<String>,
+) -> (Option<String>, Option<String>) {
+    match old_builds {
+        Some(old) => {
+            let utc = current.filter(|c| *c != old);
+            (Some(old), utc)
+        }
+        None => (current, None),
+    }
 }
 
 /// `identityProof`: `null` → not advertised; a `u8` number → that version; anything else (a
@@ -1911,6 +1951,7 @@ mod tests {
             provider: "anthropic".into(),
             started_at: "2026-12-19T00:00:00.000Z".into(),
             start_token: None,
+            start_token_utc: None,
             lifecycle_id: Some("life-1".into()),
             config_path: None,
             supervision: None,
@@ -1931,6 +1972,52 @@ mod tests {
         assert!(!legacy_text.contains("identityProof"), "{legacy_text}");
         let new_reader: ServerStateFile = parse_json_text(&legacy_text).unwrap();
         assert_eq!(new_reader.identity_proof, None);
+    }
+
+    /// A macOS server that updated itself runs beside the app of an older build until its user
+    /// restarts it: that app compares `startToken` with the local `ps lstart` it reads.
+    #[test]
+    fn server_state_start_token_verifies_in_old_and_new_builds() {
+        let local = "Wed Dec 23 08:47:09 2026";
+        let utc = "utc:Tue Dec 22 23:47:09 2026";
+        let written = |current: Option<&str>, old_builds: Option<&str>| {
+            let (start_token, start_token_utc) =
+                start_tokens_for_record(current.map(str::to_string), old_builds.map(str::to_string));
+            serde_json::to_string(&ServerStateFile {
+                pid: 7,
+                port: 3456,
+                provider: "anthropic".into(),
+                started_at: "t".into(),
+                start_token,
+                start_token_utc,
+                lifecycle_id: None,
+                config_path: None,
+                supervision: None,
+                identity_proof: None,
+            })
+            .unwrap()
+        };
+        let read = |text: &str| -> ServerStateFile { parse_json_text(text).unwrap() };
+
+        let mac = read(&written(Some(utc), Some(local)));
+        assert_eq!(mac.start_token.as_deref(), Some(local), "what an old build compares");
+        assert_eq!(mac.identity_token(), Some(utc), "what this build verifies");
+
+        // Linux and Windows: byte for byte what older builds wrote.
+        let linux = written(Some("linux:boot:42"), None);
+        assert_eq!(
+            linux,
+            r#"{"pid":7,"port":3456,"provider":"anthropic","startedAt":"t","startToken":"linux:boot:42"}"#
+        );
+        assert_eq!(read(&linux).identity_token(), Some("linux:boot:42"));
+        // A record of an older build has the one field; an unreadable start leaves neither.
+        assert_eq!(read(&written(Some(local), None)).identity_token(), Some(local));
+        assert_eq!(read(&written(None, None)).identity_token(), None);
+        // One of the two reads failing never loses the other.
+        assert_eq!(read(&written(Some(utc), None)).identity_token(), Some(utc));
+        assert_eq!(read(&written(None, Some(local))).identity_token(), Some(local));
+        let blank = r#"{"pid":7,"port":1,"provider":"x","startedAt":"t","startToken":"tok","startTokenUtc":" "}"#;
+        assert_eq!(read(blank).identity_token(), Some("tok"));
     }
 
     #[test]

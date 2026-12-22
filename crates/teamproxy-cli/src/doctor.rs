@@ -1012,6 +1012,7 @@ mod tests {
             provider: "anthropic".into(),
             started_at: String::new(),
             start_token: None,
+            start_token_utc: None,
             lifecycle_id: None,
             config_path: None,
             supervision: None,

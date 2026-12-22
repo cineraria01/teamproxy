@@ -1135,6 +1135,13 @@ pub fn process_start_token(pid: u32) -> Option<String> {
     imp::process_start_token(pid)
 }
 
+/// The start token builds up to 2.0.45 read for `pid`, where it differs from
+/// [`process_start_token`] (macOS: `ps lstart` in the Mac's own time zone), for a record they
+/// compare as text; `None` on Linux and Windows.
+pub fn process_start_token_for_old_builds(pid: u32) -> Option<String> {
+    imp::process_start_token_for_old_builds(pid)
+}
+
 /// Whether the process that has `pid` now is the one whose start token was `recorded` (by this
 /// or an older build). `None` when that cannot be told: no such process, its start cannot be
 /// read, or an old macOS record that only another time zone could explain.

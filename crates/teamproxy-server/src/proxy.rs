@@ -1351,12 +1351,14 @@ pub async fn start_proxy_server(
     let mut owns_state_file = false;
     if write_state_files {
         if let Some(ref cfg_path) = config_path {
+            let (start_token, start_token_utc) = teamproxy_core::config::server_start_tokens(std::process::id());
             let state = ServerStateFile {
                 pid: std::process::id(),
                 port: bound_port,
                 provider: pool.as_provider_str().to_string(),
                 started_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                start_token: teamproxy_platform::process_start_token(std::process::id()),
+                start_token,
+                start_token_utc,
                 lifecycle_id: Some(lifecycle_id.clone()),
                 config_path: Some(cfg_path.to_string_lossy().to_string()),
                 supervision: Some(supervision),

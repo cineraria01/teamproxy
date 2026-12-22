@@ -1086,6 +1086,7 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
         )
         .await?;
         let pid = std::process::id();
+        let (start_token, start_token_utc) = teamproxy_core::config::server_start_tokens(pid);
         let _ = teamproxy_core::config::write_server_state(
             config_path,
             &teamproxy_core::config::ServerStateFile {
@@ -1093,7 +1094,8 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
                 port: bound_port,
                 provider: pool.as_provider_str().to_string(),
                 started_at: chrono::Utc::now().to_rfc3339(),
-                start_token: teamproxy_platform::process_start_token(pid),
+                start_token,
+                start_token_utc,
                 lifecycle_id: Some(relay_lifecycle_id(pid, remote_client)),
                 config_path: Some(config_path.to_string_lossy().to_string()),
                 supervision: Some(current_process_supervision(pool).to_server_supervision()),
@@ -7778,6 +7780,7 @@ mod tests {
             provider: "anthropic".to_string(),
             started_at: "2026-01-01T00:00:00Z".to_string(),
             start_token: None,
+            start_token_utc: None,
             lifecycle_id: lid,
             config_path: None,
             supervision: None,
@@ -8455,6 +8458,7 @@ mod tests {
                     provider: pool.as_provider_str().to_string(),
                     started_at: "2026-12-16T00:00:00Z".into(),
                     start_token: Some(format!("tok-{}", self.next_pid)),
+                    start_token_utc: None,
                     lifecycle_id: None,
                     config_path: Some(config_path.to_string_lossy().to_string()),
                     supervision: Some(teamproxy_core::config::ServerSupervision::DaemonChild),

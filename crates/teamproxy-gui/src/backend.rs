@@ -7078,6 +7078,7 @@ mod tests {
                 provider: "anthropic".to_string(),
                 started_at: "2026-12-19T00:00:00Z".to_string(),
                 start_token: None,
+                start_token_utc: None,
                 lifecycle_id: Some(STATE_LIFE.to_string()),
                 config_path: Some(cfg_path.to_string_lossy().to_string()),
                 supervision: None,

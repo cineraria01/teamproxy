@@ -667,6 +667,10 @@ pub fn process_start_token(pid: u32) -> Option<String> {
     process_start_token_for(pid, "utc:")
 }
 
+pub fn process_start_token_for_old_builds(pid: u32) -> Option<String> {
+    process_lstart(pid, crate::LstartZone::System)
+}
+
 pub(crate) fn process_start_token_for(pid: u32, recorded: &str) -> Option<String> {
     crate::mac_start_token_for(recorded, |zone| process_lstart(pid, zone))
 }

@@ -602,6 +602,10 @@ pub fn process_start_token(pid: u32) -> Option<String> {
     Some(format!("linux:{boot}:{starttime}"))
 }
 
+pub fn process_start_token_for_old_builds(_pid: u32) -> Option<String> {
+    None
+}
+
 /// Every build recorded the one form of [`process_start_token`].
 pub(crate) fn process_start_token_for(pid: u32, _recorded: &str) -> Option<String> {
     process_start_token(pid)

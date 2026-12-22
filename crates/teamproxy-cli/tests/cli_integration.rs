@@ -1324,6 +1324,7 @@ fn statusline_uses_port_from_server_state_file() {
             provider: "anthropic".to_string(),
             started_at: "2026-12-10T00:00:00Z".to_string(),
             start_token: None,
+            start_token_utc: None,
             lifecycle_id: None,
             config_path: Some(cfg_path.to_string_lossy().to_string()),
             supervision: None,
