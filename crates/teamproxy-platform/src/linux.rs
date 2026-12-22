@@ -162,8 +162,12 @@ pub fn service_definition(label: &str) -> ServiceDefinition {
 }
 
 /// What the unit at `path` runs, given the `TEAMCLAUDE_CONFIG` value it sets. Without one the server
-/// opens the defaults of the config dir whose `systemd/user` holds the unit.
-fn definition_of_unit_at(path: &Path, config: Option<String>) -> ServiceDefinition {
+/// opens the defaults of the config dir whose `systemd/user` holds the unit — unless the unit also
+/// reads `env_files`, which may set it unseen.
+fn definition_of_unit_at(path: &Path, config: Option<String>, env_files: bool) -> ServiceDefinition {
+    if config.is_none() && env_files {
+        return ServiceDefinition::Unknown;
+    }
     let config_dir = path
         .parent()
         .filter(|dir| dir.ends_with("systemd/user"))
@@ -178,7 +182,8 @@ fn unit_file_definition(path: &Path) -> ServiceDefinition {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ServiceDefinition::Absent,
         Err(_) => return ServiceDefinition::Unknown,
     };
-    definition_of_unit_at(path, unit_env_value(&text, crate::SERVICE_CONFIG_ENV))
+    let env_files = text.lines().any(|l| l.trim().strip_prefix("EnvironmentFile=").is_some_and(|v| !v.trim().is_empty()));
+    definition_of_unit_at(path, unit_env_value(&text, crate::SERVICE_CONFIG_ENV), env_files)
 }
 
 /// [`service_definition`] over an explicit unit file and `systemctl` runner (the test seam): what
@@ -190,8 +195,9 @@ fn unit_definition(
     own_unit: &Path,
     systemctl: &dyn Fn(&[&str]) -> SystemctlResult,
 ) -> ServiceDefinition {
-    let shown =
-        systemctl(&["--user", "show", "-p", "LoadState", "-p", "FragmentPath", "-p", "Environment", label]);
+    let shown = systemctl(&[
+        "--user", "show", "-p", "LoadState", "-p", "FragmentPath", "-p", "Environment", "-p", "EnvironmentFiles", label,
+    ]);
     let run = match &shown {
         Ok(run) if run.success => run,
         _ if systemctl_unavailable(&shown) => return unit_file_definition(own_unit),
@@ -205,7 +211,8 @@ fn unit_definition(
         ("not-found", _) => unit_file_definition(own_unit),
         ("loaded", loaded_from) => {
             let config = env_list_value(property("Environment"), crate::SERVICE_CONFIG_ENV);
-            definition_of_unit_at(Path::new(loaded_from), config)
+            let env_files = !property("EnvironmentFiles").is_empty();
+            definition_of_unit_at(Path::new(loaded_from), config, env_files)
         }
         _ => ServiceDefinition::Unknown,
     }
@@ -1811,7 +1818,7 @@ mod tests {
         assert_eq!(define(&fake, &own_missing), real_config);
         assert_eq!(
             fake.calls.borrow().as_slice(),
-            ["--user show -p LoadState -p FragmentPath -p Environment teamclaude"]
+            ["--user show -p LoadState -p FragmentPath -p Environment -p EnvironmentFiles teamclaude"]
         );
         for (shown, path) in [
             (r#"A=1 "TEAMCLAUDE_CONFIG=/home/u/my cfg/c.json" B=2"#, "/home/u/my cfg/c.json"),
@@ -1835,6 +1842,20 @@ mod tests {
             let fake = FakeSystemctl::new(move |_| answer());
             assert_eq!(define(&fake, &own_missing), ServiceDefinition::Absent);
             assert_eq!(define(&fake, &real), real_config);
+        // An `EnvironmentFile=` may set the config where `Environment` shows none: nobody may claim
+        // that unit. One that only adds to a stated config changes nothing.
+        let with_file = |env: &str| {
+            let shown = format!(
+                "Environment={env}\nEnvironmentFiles=/etc/default/teamclaude (ignore_errors=yes)\n\
+                 LoadState=loaded\nFragmentPath={unit}\n"
+            );
+            FakeSystemctl::new(move |_| ok(&shown))
+        };
+        assert_eq!(define(&with_file("TEAMCLAUDE_PROVIDER=anthropic"), &own_missing), ServiceDefinition::Unknown);
+        assert_eq!(define(&with_file("TEAMCLAUDE_CONFIG=/real/teamclaude.json"), &own_missing), real_config);
+        let from_file = write_unit("envfile", "[Service]\nEnvironmentFile=-/etc/default/teamclaude\nExecStart=/x server\n");
+        assert_eq!(unit_file_definition(&from_file), ServiceDefinition::Unknown);
+
         }
         // Any other failure says nothing about the unit, so nobody may claim it.
         for answer in [|| failed("Access denied"), || ok("LoadState=masked\nFragmentPath=\n")] {
