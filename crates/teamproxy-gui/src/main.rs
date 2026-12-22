@@ -126,6 +126,8 @@ fn main_window_settings() -> window::Settings {
 }
 
 pub fn main() -> iced::Result {
+    // Before an update can replace the running file.
+    let _ = backend::launch_exe();
     // Initialize pure-Rust TLS provider before any HTTPS calls.
     teamproxy_core::tls::ensure_crypto_provider();
     init_tracing();

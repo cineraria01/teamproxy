@@ -5316,6 +5316,13 @@ async fn cmd_install(pools: &[PoolKind], args: &[String]) -> i32 {
             return 1;
         }
     };
+    if let Err(e) = teamproxy_platform::check_registrable_exe(&exe) {
+        if as_json {
+            return emit_json_err("install_failed", &e.to_string());
+        }
+        eprint_redacted(&e.to_string());
+        return 1;
+    }
 
     let mut installed_pools = serde_json::Map::new();
     let mut service_failures: Vec<String> = Vec::new();

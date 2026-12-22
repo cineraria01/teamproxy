@@ -849,8 +849,7 @@ fn sync_preferences_with_os(mut prefs: GuiPreferences, os_autostart_active: bool
 /// 3) start proxy servers for every pool that has >= 1 configured account
 /// 4) persist `alwaysOn: true` in `~/.config/teamproxy-gui.json`
 pub async fn enable_always_on_mode() -> Result<AlwaysOnOutcome, String> {
-    let gui_exe = std::env::current_exe()
-        .map_err(|e| format!("GUI 실행 경로를 확인하지 못했습니다: {e}"))?;
+    let gui_exe = autostart_exe(launch_exe())?;
     run_blocking("OS 자동 실행 등록", move || {
         autostart_enable(&gui_exe).map_err(|e| format!("OS 자동 실행 등록 실패: {e}"))
     })
@@ -864,6 +863,20 @@ pub async fn enable_always_on_mode() -> Result<AlwaysOnOutcome, String> {
     let started = autostart_active_pool_servers().await;
     let saved = persist_gui_preferences(|p| p.always_on = true).await;
     Ok(finish_always_on(always_on_enabled_outcome(cli, started), saved))
+}
+
+/// The path this app was started from. `main` asks first: after an update has replaced the file,
+/// Linux names the running image `teamproxy-gui (deleted)`, while this path holds the new version.
+pub fn launch_exe() -> Option<&'static Path> {
+    static LAUNCH_EXE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    LAUNCH_EXE.get_or_init(|| std::env::current_exe().ok()).as_deref()
+}
+
+/// What login autostart runs: `launch`, once it is known to be there at the next login.
+fn autostart_exe(launch: Option<&Path>) -> Result<PathBuf, String> {
+    let exe = launch.ok_or("GUI 실행 경로를 확인하지 못했습니다.")?;
+    teamproxy_platform::check_registrable_exe(exe).map_err(|e| e.to_string())?;
+    Ok(exe.to_path_buf())
 }
 
 /// Once OS registration has changed, follow-up failures are partial outcomes.
@@ -4647,8 +4660,7 @@ async fn restart_local_server_for_mode_change(
 // ── Install / Uninstall CLI & OS Services ────────────────────────────────
 
 pub async fn install_cli_and_services(register_service: bool) -> Result<String, String> {
-    let cli_bin = find_teamproxy_cli_bin()
-        .ok_or_else(|| "teamproxy CLI 바이너리를 찾을 수 없습니다.".to_string())?;
+    let cli_bin = select_installable_cli_bin(find_teamproxy_cli_candidates())?;
     tokio::task::spawn_blocking(move || {
         install_cli_and_services_at(
             &cli_bin,
@@ -5764,38 +5776,45 @@ pub(crate) fn read_gemini_registration(path: &Path, exe: Option<&Path>) -> Gemin
 /// `~/.gemini/config/mcp_config.json` (not App Translocation, DMG, temp folder, or dev build).
 pub(crate) fn validate_mcp_cli_bin(exe: &Path) -> Result<(), String> {
     use teamproxy_core::updater::UnsupportedInstallReason as R;
-    match teamproxy_platform::inspect_self_update_target_for(exe) {
-        SelfUpdateTarget::Unsupported(R::ReadOnlyVolume)
-            if teamproxy_platform::is_package_manager_path(exe) =>
-        {
-            Ok(())
-        }
-        SelfUpdateTarget::Unsupported(reason) => Err(match reason {
+    match teamproxy_platform::transient_exe_reason(exe) {
+        Some(reason) => Err(match reason {
             R::MacAppTranslocation => "macOS 격리 실행(App Translocation) 경로는 MCP에 등록할 수 없습니다. TeamProxy.app을 응용 프로그램 폴더로 옮긴 뒤 다시 시도하세요.".to_string(),
             R::ReadOnlyVolume => "읽기 전용 볼륨(디스크 이미지 등)의 경로는 MCP에 등록할 수 없습니다. 응용 프로그램 폴더로 복사한 뒤 다시 시도하세요.".to_string(),
             R::TempFolder => "임시 폴더 경로의 바이너리는 MCP에 등록할 수 없습니다. 고정된 폴더에 설치한 뒤 다시 시도하세요.".to_string(),
             R::DevBuild => "개발 빌드(target/debug·target/release) 경로는 MCP에 등록할 수 없습니다. 정식 설치된 바이너리에서 다시 시도하세요.".to_string(),
             R::Unknown => "실행 파일 위치를 확인할 수 없어 MCP에 등록할 수 없습니다.".to_string(),
         }),
-        _ => Ok(()),
+        None => Ok(()),
     }
 }
 
 fn select_persistent_cli_bin(candidates: impl IntoIterator<Item = PathBuf>) -> Result<PathBuf, String> {
-    let mut first_err: Option<String> = None;
+    first_accepted_cli_bin(candidates, validate_mcp_cli_bin)
+        .unwrap_or_else(|| Err("TeamProxy CLI를 찾지 못했습니다. 설치 탭에서 CLI를 먼저 설치하세요.".to_string()))
+}
+
+/// The CLI binary that command links and OS services may name: the first candidate that lasts
+/// (an installed one on `PATH` stands in for the copy inside a disk image).
+fn select_installable_cli_bin(candidates: impl IntoIterator<Item = PathBuf>) -> Result<PathBuf, String> {
+    first_accepted_cli_bin(candidates, |exe| {
+        teamproxy_platform::check_registrable_exe(exe).map_err(|e| e.to_string())
+    })
+    .unwrap_or_else(|| Err("teamproxy CLI 바이너리를 찾을 수 없습니다.".to_string()))
+}
+
+/// The first candidate `check` accepts, else why it refused the first one (`None`: no candidate).
+fn first_accepted_cli_bin(
+    candidates: impl IntoIterator<Item = PathBuf>,
+    check: impl Fn(&Path) -> Result<(), String>,
+) -> Option<Result<PathBuf, String>> {
+    let mut first_err = None;
     for candidate in candidates {
-        match validate_mcp_cli_bin(&candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(err) => {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
-            }
+        match check(&candidate) {
+            Ok(()) => return Some(Ok(candidate)),
+            Err(err) => first_err = first_err.or(Some(Err(err))),
         }
     }
-    Err(first_err.unwrap_or_else(|| {
-        "TeamProxy CLI를 찾지 못했습니다. 설치 탭에서 CLI를 먼저 설치하세요.".to_string()
-    }))
+    first_err
 }
 
 pub(crate) fn write_gemini_registration_validated(
@@ -9513,6 +9532,25 @@ mod tests {
         let unreadable = FakeServices::new(Err("조회 거부".into()));
         assert!(uninstall_cli_and_services_at(&bin_dir, &cfg_dir, true, &unreadable).is_err());
         assert!(acted(&unreadable).is_empty(), "{:?}", unreadable.calls());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Neither a copy that will be gone (temp folder here; a disk image or App Translocation on
+    /// macOS) nor a replaced image Linux calls `… (deleted)` is registered; an installed CLI on
+    /// `PATH` stands in for the first, and a development build may still be installed.
+    #[test]
+    fn gui_registers_only_executables_that_will_still_be_there() {
+        let (dir, in_temp, _, _) = install_layout("lasting-exe");
+        let lasting = std::env::current_exe().unwrap(); // target/debug/deps/…: a development build
+        assert_eq!(autostart_exe(Some(&lasting)), Ok(lasting.clone()));
+        assert!(autostart_exe(Some(&in_temp)).unwrap_err().contains("임시 폴더"));
+        let replaced = lasting.with_file_name("teamproxy-gui (deleted)");
+        assert!(autostart_exe(Some(&replaced)).unwrap_err().contains("다시 켠 뒤"));
+        assert!(autostart_exe(None).is_err());
+
+        assert_eq!(select_installable_cli_bin([in_temp.clone(), lasting.clone()]), Ok(lasting));
+        assert!(select_installable_cli_bin([in_temp]).unwrap_err().contains("임시 폴더"));
+        assert!(select_installable_cli_bin([]).unwrap_err().contains("찾을 수 없습니다"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

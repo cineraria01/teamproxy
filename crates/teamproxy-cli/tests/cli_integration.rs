@@ -440,6 +440,25 @@ fn full_uninstall_removes_the_teamproxy_link_but_never_a_real_binary() {
     assert_eq!(std::fs::read(&link).unwrap(), b"real binary");
 }
 
+/// A binary run from a temp folder (or a disk image) will be gone: `install` links nothing to it.
+#[test]
+fn install_refuses_a_binary_that_will_not_last() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let bin = home.join(format!("teamproxy{}", std::env::consts::EXE_SUFFIX));
+    if std::fs::hard_link(bin_path(), &bin).is_err() {
+        std::fs::copy(bin_path(), &bin).unwrap();
+    }
+    let (bin_dir, cfg_dir) = (home.join("bin"), home.join("cfg"));
+    let args =
+        ["install", "--no-clis", "--json", "--bin-dir", bin_dir.to_str().unwrap(), "--config-dir", cfg_dir.to_str().unwrap()];
+    let out = run_isolated(&mut isolated_cli_command_with_bin(&bin, home, &args));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((out.status.code(), &v["done"]), (Some(1), &Value::Bool(true)), "{v}");
+    assert!(v.to_string().contains("임시 폴더"), "{v}");
+    assert!(!bin_dir.exists(), "no command was linked");
+}
+
 #[test]
 fn json_after_double_dash_is_not_teamproxys_and_errors_end_with_done() {
     let tmp = tempfile::tempdir().unwrap();

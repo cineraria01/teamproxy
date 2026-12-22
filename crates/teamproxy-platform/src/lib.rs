@@ -2584,6 +2584,55 @@ pub fn inspect_self_update_target_for(exe: &Path) -> SelfUpdateTarget {
     classify_self_update_target(exe, current_release_arch(), &facts)
 }
 
+/// Why the path `exe` does not last — it is gone once a disk image is ejected, the app quits, a
+/// temp folder is cleaned or a build is redone — so nothing that outlives this process may name it.
+/// `None` for a lasting install, package-managed ones (Homebrew, Nix) included. The one rule for
+/// command links, OS services, login autostart and the MCP / relay entries.
+pub fn transient_exe_reason(exe: &Path) -> Option<UnsupportedInstallReason> {
+    transient_reason_of(exe, &inspect_self_update_target_for(exe))
+}
+
+fn transient_reason_of(exe: &Path, target: &SelfUpdateTarget) -> Option<UnsupportedInstallReason> {
+    match target {
+        SelfUpdateTarget::Unsupported(UnsupportedInstallReason::ReadOnlyVolume) if is_package_manager_path(exe) => None,
+        SelfUpdateTarget::Unsupported(reason) => Some(*reason),
+        _ => None,
+    }
+}
+
+/// Refuse to register `exe` for commands, OS services or login autostart when it is not a file
+/// (Linux names a replaced binary `… (deleted)`) or does not last ([`transient_exe_reason`]).
+/// A development build may be installed: its folder stays.
+pub fn check_registrable_exe(exe: &Path) -> Result<()> {
+    if !exe.is_file() {
+        anyhow::bail!(
+            "실행 파일 {}이(가) 없어 등록하지 않았습니다. 방금 업데이트했다면 TeamProxy를 다시 켠 뒤 시도하세요.",
+            exe.display()
+        );
+    }
+    match transient_exe_reason(exe) {
+        Some(reason) => check_registrable_reason(reason),
+        None => Ok(()),
+    }
+}
+
+fn check_registrable_reason(reason: UnsupportedInstallReason) -> Result<()> {
+    use UnsupportedInstallReason as R;
+    match reason {
+        R::DevBuild => Ok(()),
+        R::MacAppTranslocation => anyhow::bail!(
+            "macOS 격리 실행(App Translocation) 경로는 앱을 끄면 사라져 등록하지 않았습니다. TeamProxy.app을 응용 프로그램 폴더로 옮긴 뒤 다시 켜서 시도하세요."
+        ),
+        R::ReadOnlyVolume => anyhow::bail!(
+            "읽기 전용 볼륨(디스크 이미지 등)의 경로는 꺼내면 사라져 등록하지 않았습니다. 응용 프로그램 폴더로 복사한 뒤 거기서 다시 시도하세요."
+        ),
+        R::TempFolder => anyhow::bail!(
+            "임시 폴더의 실행 파일은 언제든 지워질 수 있어 등록하지 않았습니다. 고정된 폴더로 옮긴 뒤 다시 시도하세요."
+        ),
+        R::Unknown => anyhow::bail!("실행 파일 위치를 확인할 수 없어 등록하지 않았습니다."),
+    }
+}
+
 /// Remove a Windows verbatim path prefix (`\\?\C:\…` → `C:\…`, `\\?\UNC\host\share` → `\\host\share`).
 /// Safe to call on every OS so pure path helpers behave identically in cross-OS tests.
 pub fn strip_windows_verbatim(path: &Path) -> PathBuf {
@@ -5381,6 +5430,37 @@ mod self_update_tests {
             }
         );
         assert_eq!(standalone_cli_target(bin, "x64"), standalone_cli_target_for(imp::INSTALL_OS, bin, "x64"));
+    }
+
+    /// Links, services and login autostart name an executable for good: not one from a disk image,
+    /// an App Translocation or a temp folder. Package-managed and development builds stay put.
+    #[test]
+    fn only_lasting_executables_are_registrable() {
+        let mac = facts(InstallOs::Macos, &["/tmp"], false, &[]);
+        let linux = facts(InstallOs::Linux, &["/tmp"], false, &[]);
+        let reason = |exe: &str, f: &InstallFacts| transient_reason_of(Path::new(exe), &classify(exe, f));
+        let translocated = "/private/var/folders/a/b/T/AppTranslocation/1F2E/d/TeamProxy.app/Contents/MacOS/teamproxy-gui";
+        for (exe, why) in [
+            ("/Volumes/TeamProxy/TeamProxy.app/Contents/MacOS/teamproxy", R::ReadOnlyVolume),
+            (translocated, R::MacAppTranslocation),
+            ("/tmp/x/teamproxy", R::TempFolder),
+        ] {
+            assert_eq!(reason(exe, &mac), Some(why), "{exe}");
+            assert!(check_registrable_reason(why).is_err(), "{exe}");
+        }
+        assert_eq!(reason("/Applications/TeamProxy.app/Contents/MacOS/teamproxy", &mac), None);
+        assert_eq!(reason("/opt/homebrew/Cellar/teamproxy/2.0.45/bin/teamproxy", &mac), None);
+        assert_eq!(reason("/usr/local/bin/teamproxy", &linux), None);
+        assert_eq!(reason("/home/u/tp/target/debug/teamproxy", &linux), Some(R::DevBuild));
+        assert!(check_registrable_reason(R::DevBuild).is_ok());
+
+        let dir = fresh_dir("registrable");
+        let exe = dir.0.join("teamproxy");
+        write(&exe, b"bin");
+        assert!(check_registrable_exe(&exe).unwrap_err().to_string().contains("임시 폴더"));
+        let replaced = std::env::current_exe().unwrap().with_file_name("teamproxy-gui (deleted)");
+        assert!(check_registrable_exe(&replaced).unwrap_err().to_string().contains("(deleted)"));
+        assert!(check_registrable_exe(&std::env::current_exe().unwrap()).is_ok());
     }
 
     #[test]
