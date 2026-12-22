@@ -8,8 +8,9 @@ use http::Method;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -80,7 +81,7 @@ use teamproxy_server::remote::{
     REMOTE_RELOAD_TIMEOUT,
 };
 use teamproxy_server::upgrade_watcher::{probe_binary_version, VersionProbe};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -4335,32 +4336,98 @@ fn tailscale_bin() -> PathBuf {
     resolve_binary_in_path("tailscale").unwrap_or(default)
 }
 
-/// Run `tailscale <args>` off the UI thread; stdout on success, a spawn failure or non-zero exit
-/// as an error.
+/// How long one `tailscale` call may take. Each is a request to the Tailscale daemon on this
+/// computer, except that `serve` waits for as long as the tailnet still has to approve Serve in
+/// a browser.
+const TAILSCALE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Run `tailscale <args>` for at most [`TAILSCALE_TIMEOUT`]; stdout on success, a spawn failure,
+/// a non-zero exit or a call that did not end in time as an error with what it printed.
 async fn run_tailscale_capture(args: &[String]) -> Result<String, String> {
-    let args = args.to_vec();
-    let ts = tailscale_bin();
-    let ts_for_task = ts.clone();
-    let what = args.first().cloned().unwrap_or_default();
-    let output = run_blocking("tailscale 실행", move || {
-        let mut cmd = Command::new(&ts_for_task);
-        teamproxy_platform::configure_hidden_command(&mut cmd);
-        cmd.args(&args)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("tailscale 실행 실패({}): {e}", ts_for_task.display()))
-    })
-    .await?;
-    if output.status.success() {
-        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    run_tailscale_until(&tailscale_bin(), args, tokio::time::sleep(TAILSCALE_TIMEOUT)).await
+}
+
+async fn run_tailscale_until(
+    ts: &Path,
+    args: &[String],
+    deadline: impl Future<Output = ()>,
+) -> Result<String, String> {
+    let what = args.first().map(String::as_str).unwrap_or_default();
+    let failed = |e: std::io::Error| format!("tailscale 실행 실패({}): {e}", ts.display());
+    let mut cmd = tokio::process::Command::new(ts);
+    teamproxy_platform::configure_hidden_tokio_command(&mut cmd);
+    let mut child = cmd
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(failed)?;
+    let stdout = PipeText::read(child.stdout.take());
+    let stderr = PipeText::read(child.stderr.take());
+    let status = tokio::select! {
+        status = child.wait() => Some(status.map_err(failed)?),
+        () = deadline => {
+            // Stopped and reaped here: nothing of this call is left running behind the error.
+            child.kill().await.map_err(failed)?;
+            None
+        }
+    };
+    let (stdout, stderr) = tokio::join!(stdout.finish(), stderr.finish());
+    if status.is_some_and(|s| s.success()) {
+        return Ok(stdout);
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
     let detail = [stderr.trim(), stdout.trim()]
         .into_iter()
-        .find(|s| !s.is_empty())
-        .unwrap_or("출력 없음");
-    Err(format!("tailscale {what} 실패 ({}, {}): {detail}", output.status, ts.display()))
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    Err(match status {
+        Some(status) => format!(
+            "tailscale {what} 실패 ({status}, {}): {}",
+            ts.display(),
+            detail.first().unwrap_or(&"출력 없음")
+        ),
+        None => format!(
+            "tailscale {what} 명령이 {}초 안에 끝나지 않아 중단했습니다. 아래에 승인 주소가 있으면 브라우저에서 승인한 뒤 다시 시도하세요: {}",
+            TAILSCALE_TIMEOUT.as_secs(),
+            if detail.is_empty() { "출력 없음".to_string() } else { detail.join("\n") }
+        ),
+    })
+}
+
+/// What a child process writes to one pipe, readable even when the pipe never closes.
+struct PipeText {
+    text: Arc<Mutex<Vec<u8>>>,
+    task: Option<AbortOnDrop<()>>,
+}
+
+impl PipeText {
+    /// How long [`PipeText::finish`] waits for the pipe to close once the process has ended; only
+    /// something else that still holds the pipe open can use it up.
+    const CLOSE_GRACE: Duration = Duration::from_secs(1);
+
+    fn read(pipe: Option<impl tokio::io::AsyncRead + Unpin + Send + 'static>) -> Self {
+        let text = Arc::new(Mutex::new(Vec::new()));
+        let sink = text.clone();
+        let task = pipe.map(|mut pipe| {
+            AbortOnDrop(tokio::spawn(async move {
+                let mut chunk = [0u8; 4096];
+                while let Ok(n @ 1..) = pipe.read(&mut chunk).await {
+                    sink.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..n]);
+                }
+            }))
+        });
+        Self { text, task }
+    }
+
+    async fn finish(self) -> String {
+        if let Some(mut task) = self.task {
+            let _ = tokio::time::timeout(Self::CLOSE_GRACE, &mut task.0).await;
+        }
+        let bytes = self.text.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
 }
 
 async fn run_tailscale(args: &[String]) -> Result<(), String> {
@@ -6671,7 +6738,7 @@ pub async fn codex_dot_reset_owner() -> Result<teamproxy_server::dot_adapter::Do
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
     #[test]
@@ -8678,6 +8745,42 @@ mod tests {
 
     const TS_STATUS_OWNER: &str =
         r#"{"Self":{"UserID":7},"User":{"7":{"LoginName":"Owner@Example.com"}}}"#;
+
+    /// Not a test of its own: the process [`a_tailscale_call_that_never_ends_is_stopped_and_shows_its_output`]
+    /// runs as `tailscale` (this test binary with `--skip=fake-serve:<file>`). Like `tailscale
+    /// serve` on a tailnet without Serve, it prints where to approve it and waits.
+    #[test]
+    fn fake_tailscale_serve_waiting_for_approval() {
+        let ready = std::env::args().find_map(|a| a.strip_prefix("--skip=fake-serve:").map(PathBuf::from));
+        let Some(ready) = ready else { return };
+        println!("pid={}\nServe is not enabled on your tailnet.\nTo enable, visit:", std::process::id());
+        println!("\n\thttps://login.tailscale.com/f/serve?node=nABC\n");
+        std::fs::write(ready, "").unwrap();
+        teamproxy_testkit::wait_until_blocking("the caller to stop this process", || false);
+    }
+
+    /// `tailscale serve` can wait for an approval nobody was asked for: the call ends at its
+    /// limit, the process is gone, and what it printed (the approval address) is in the error.
+    #[tokio::test]
+    async fn a_tailscale_call_that_never_ends_is_stopped_and_shows_its_output() {
+        let dir = unique_temp_dir("tailscale-wait");
+        let _guard = TempDirGuard(dir.clone());
+        let ready = dir.join("printed");
+        let args = [
+            "backend::tests::fake_tailscale_serve_waiting_for_approval".to_string(),
+            "--exact".to_string(),
+            "--nocapture".to_string(),
+            format!("--skip=fake-serve:{}", ready.display()),
+        ];
+        let limit = teamproxy_testkit::wait_until("the fake to print its address", || ready.exists());
+        let err = run_tailscale_until(&std::env::current_exe().unwrap(), &args, limit)
+            .await
+            .unwrap_err();
+        assert!(err.contains("https://login.tailscale.com/f/serve?node=nABC"), "{err}");
+        assert!(redact_log_line(&err).contains("https://login.tailscale.com/f/serve?node=nABC"), "{err}");
+        let pid = err.split("pid=").nth(1).unwrap().split_whitespace().next().unwrap();
+        assert!(!is_process_alive(pid.parse().unwrap()), "left running: {err}");
+    }
 
     /// PR #98 M4 ①: empty `allowLogins` + a detected login → registered (normalized) inside the
     /// locked update, then `serve` is on.
