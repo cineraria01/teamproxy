@@ -32,7 +32,7 @@ use tokio::sync::oneshot;
 #[cfg(not(test))]
 fn offline_detail(pool: PoolKind) -> PoolDetailSnapshot {
     let shared = backend::shared_byok_for_pool_readonly_in(&backend::gui_pool_configs(), pool);
-    let cfg_path = teamproxy_core::config::get_config_path(Some(pool));
+    let cfg_path = backend::get_config_path(Some(pool));
     backend::build_instant_offline_detail_with(pool, &cfg_path, shared)
 }
 

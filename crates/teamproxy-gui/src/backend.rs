@@ -23,8 +23,8 @@ use teamproxy_core::byok::{
     SharedByokConfig, DEFAULT_BYOK_PREFIX, DEFAULT_MAX_CONCURRENT, DEFAULT_MIN_USABLE_ACCOUNTS,
 };
 use teamproxy_core::config::{
-    atomic_config_update, get_config_path, get_quota_cache_path,
-    load_config, load_or_create_config, now_ms, plan_oauth_import, pool_config_path,
+    atomic_config_update, get_quota_cache_path,
+    load_config, load_or_create_config, now_ms, plan_oauth_import, pool_config_mismatch, pool_config_path,
     read_server_state, redact_log_line, relative_shared_byok_config,
     shared_byok_location_for_configs, load_config_readonly, AccountConfig,
     OAuthImportInput, PoolKind, RemoteClientConfig, RemoteConfig, ServerStateFile,
@@ -356,6 +356,57 @@ fn load_shared_byok_raw_at(path: &Path) -> Result<SharedByokConfig, String> {
             redact_log_line(&e.to_string())
         )
     })
+}
+
+/// `pool`'s config file in this app: the one answer behind every read, write and server start here.
+///
+/// It stands in for core's function of the same name, which answers for one pool per process
+/// (a CLI run, a server) and so gives `TEAMCLAUDE_CONFIG` to whichever pool asks. The app asks for
+/// all six; an inherited variable names one pool's file ([`env_config_pool`]) and the others keep
+/// their own.
+pub(crate) fn get_config_path(pool: Option<PoolKind>) -> PathBuf {
+    let env = |key: &str| std::env::var(key).ok();
+    config_path_for(
+        env("TEAMCLAUDE_CONFIG").as_deref(),
+        env("TEAMCLAUDE_PROVIDER").as_deref(),
+        &default_config_dir(),
+        pool.unwrap_or(PoolKind::Anthropic),
+    )
+}
+
+fn config_path_for(
+    env_config: Option<&str>,
+    env_provider: Option<&str>,
+    dir: &Path,
+    pool: PoolKind,
+) -> PathBuf {
+    env_config
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map(expand_tilde)
+        .filter(|file| env_config_pool(file, env_provider) == Some(pool))
+        .unwrap_or_else(|| pool_config_path(dir, pool))
+}
+
+/// The pool a config file named by `TEAMCLAUDE_CONFIG` belongs to: its `provider`, else (not
+/// written yet, unreadable, or without one) `TEAMCLAUDE_PROVIDER`, else the pool whose default
+/// file has that name, else Claude. `None` for a file the CLI refuses to use for that pool
+/// ([`pool_config_mismatch`]).
+fn env_config_pool(file: &Path, env_provider: Option<&str>) -> Option<PoolKind> {
+    let on_disk = load_config_readonly(file).ok().flatten();
+    let provider = on_disk.as_ref().and_then(|c| c.provider.as_deref());
+    let by_name = || {
+        let stem = file.file_stem()?.to_str()?;
+        PoolKind::ALL
+            .into_iter()
+            .find(|p| p.config_stem() == stem || p.legacy_config_stem() == Some(stem))
+    };
+    let pool = provider
+        .and_then(PoolKind::from_str_loose)
+        .or_else(|| env_provider.and_then(PoolKind::from_str_loose))
+        .or_else(by_name)
+        .unwrap_or(PoolKind::Anthropic);
+    (!pool_config_mismatch(provider, Some(pool), on_disk.is_some())).then_some(pool)
 }
 
 /// This computer's pool configs (`get_config_path` per pool), the ones its pool servers start from.
@@ -6544,7 +6595,8 @@ pub async fn gemini_relay_toggle_default_from_tray(
 // ── Codex ChatGPT Dot bridge controls ────────────────────────────────────
 
 fn codex_dot_dir_from_disk() -> (PathBuf, TeamProxyConfig, PathBuf) {
-    let cfg_path = get_config_path(Some(PoolKind::Codex));
+    // Core's rule, not this app's: `resolve_dot_dir` below compares the path with it.
+    let cfg_path = teamproxy_core::config::get_config_path(Some(PoolKind::Codex));
     let cfg = load_or_create_config(&cfg_path, PoolKind::Codex)
         .unwrap_or_else(|_| TeamProxyConfig::create_default(PoolKind::Codex));
     let dot_dir = teamproxy_core::dot_bridge::resolve_dot_dir(Some(&cfg), Some(&cfg_path));
@@ -7160,6 +7212,56 @@ mod tests {
         let outcome = describe_port_taken(PoolKind::Anthropic, foreign.port, &cfg).await;
         assert!(outcome.unwrap_err().contains("다른 프로세스"));
         foreign.assert_never_saw_key();
+    }
+
+    /// The app handles six pools at once: an inherited `TEAMCLAUDE_CONFIG` is one pool's file, and
+    /// every other pool keeps its own (else a gateway key would turn the Claude config into a
+    /// gateway one).
+    #[test]
+    fn an_inherited_config_variable_names_one_pools_file_only() {
+        let dir = unique_temp_dir("env-config");
+        let _guard = TempDirGuard(dir.clone());
+        let home = dir.join("config");
+        let resolve = |file: &Path, provider: Option<&str>| -> Vec<PoolKind> {
+            let env = file.to_string_lossy().to_string();
+            PoolKind::ALL
+                .into_iter()
+                .filter(|&pool| {
+                    let path = config_path_for(Some(&env), provider, &home, pool);
+                    assert!(path == file || path == pool_config_path(&home, pool), "{pool:?}: {path:?}");
+                    path == file
+                })
+                .collect()
+        };
+        for pool in PoolKind::ALL {
+            // By what the file says, whatever it is called.
+            let file = dir.join(format!("work-{}.json", pool.pool_key()));
+            let cfg = TeamProxyConfig::create_default(pool);
+            teamproxy_core::config::save_config_atomic(&file, &cfg).unwrap();
+            assert_eq!(resolve(&file, None), vec![pool]);
+            // A file that does not exist yet or cannot be read: by its default name.
+            let named = dir.join(format!("{}.json", pool.config_stem()));
+            assert_eq!(resolve(&named, None), vec![pool]);
+            std::fs::write(&named, "{ broken").unwrap();
+            assert_eq!(resolve(&named, None), vec![pool]);
+        }
+        // Nothing says whose it is: the provider variable, else Claude, like the CLI.
+        let unnamed = dir.join("mine.json");
+        assert_eq!(resolve(&unnamed, Some("grok")), vec![PoolKind::Grok]);
+        assert_eq!(resolve(&unnamed, None), vec![PoolKind::Anthropic]);
+        // The CLI refuses a dedicated pool's file without its provider; so does the app.
+        let nameless = dir.join("sub");
+        std::fs::create_dir_all(&nameless).unwrap();
+        let nameless = nameless.join("teamagy.json");
+        std::fs::write(&nameless, r#"{"accounts":[]}"#).unwrap();
+        assert_eq!(resolve(&nameless, None), vec![]);
+        // Unset or blank: every pool's own file.
+        for env in [None, Some("  ")] {
+            assert_eq!(
+                config_path_for(env, None, &home, PoolKind::Codex),
+                pool_config_path(&home, PoolKind::Codex)
+            );
+        }
     }
 
     /// The offline preview reads the shared BYOK file its pool's server checks but never
