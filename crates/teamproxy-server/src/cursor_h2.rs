@@ -865,13 +865,15 @@ async fn handle_cursor_h2_stream(
         send_dead_end(respond, ct, "unavailable", &message, Some(5));
         return;
     }
-    let retry_secs = if am.any_capped(Some(&tried), None) {
-        1 // only concurrency-capped: a slot frees soon
-    } else {
-        recovery
-            .map(|ms| (ms.max(0) as u64).div_ceil(1000).max(1))
-            .unwrap_or(60)
-    };
+    if am.any_capped(Some(&tried), None) {
+        // Only concurrency-capped: a slot frees soon, nobody is out of usage.
+        let message = "TeamBuild: every account is busy (at its concurrency limit). Retry in 1s.";
+        send_dead_end(respond, ct, "unavailable", message, Some(1));
+        return;
+    }
+    let retry_secs = recovery
+        .map(|ms| (ms.max(0) as u64).div_ceil(1000).max(1))
+        .unwrap_or(60);
     send_dead_end(
         respond,
         ct,
