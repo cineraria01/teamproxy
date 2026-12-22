@@ -113,7 +113,7 @@ teamproxy self-update --auto on|off|status  # 6시간 주기 자동 업데이트
 teamclaude login              # 브라우저 OAuth PKCE 로그인
 teamcodex login --device-auth # Codex 디바이스 코드 로그인
 teamgrok login                # xAI 디바이스 코드 로그인
-teamclaude import             # 기존 CLI 자격증명 가져오기
+teamclaude import             # 기존 CLI 자격증명 가져오기 (계정을 확인하지 못하면 저장하지 않고 까닭을 알림)
 teamgateway add --preset openrouter --name <이름>  # API 키 계정 추가 (키는 안 보이게 묻거나 표준 입력에서 읽음)
 eval "$(teamclaude env)"      # 실행 중 서버의 실제 포트로 환경변수 설정
 teamclaude status --json      # JSON 상태 조회
@@ -173,7 +173,7 @@ teamagy gemini-mcp relay default on|off|status [--account <계정>] [--model <�
 
 - **사용량 조회 및 표시**: `teamagy gemini-mcp accounts usage [<계정>] [--json]` 또는 GUI 「Gemini 웹 MCP」 카드의 「사용량 새로고침」 버튼으로 계정별 사용량을 읽고 저장합니다(CLI 종료 코드: 대상 계정 전부 실패 시 `1`·JSON에 `error: "usage_refresh_failed"`와 `message` 포함, 부분/전부 성공 시 `0`). 계정을 지정하지 않은 전체 새로고침은 등록된 모든 계정(꺼진 계정 포함, 단 로그인 이메일 미확인 계정은 제외)을 대상으로 조회해 사용자가 한도 해제 여부를 보고 다시 켤 수 있게 합니다. `accounts list` · `gemini_status` · `gemini_models` 및 GUI 카드에서 5시간(`5시간(Ses)`)·주간(`주간(Wk)`) 사용량 막대, 일일 남음, 잠긴 모드(및 충전·초기화 시각), 읽은 시각(30분 초과 시 흐리게 표시)을 함께 보여 줍니다. 배경 주기 조회는 하지 않으며, 각 턴 직후 같은 EGO 실행 안에서 자동으로 갱신하고(추가 브라우저 실행 없음, 턴 결과에 영향 없음) `accounts scan`이나 명시적 새로고침 시에만 갱신합니다.
 - **다계정 프로필 격리 및 한도 분류·페일오버**: EGO 프로필마다 독립 작업 공간을 쓰며 스캔 시 웹 에이전트(`/agent`)·일반 채팅(`/app`) 지원 여부를 자동 구분합니다. 한도 도달 오류는 일반 쿼리와 에이전트(Remy)로 나누어 초기화 시각(`한도 도달 · <초기화 시각>`)을 안내하고, 일시 과부하 오류와도 따로 구분합니다. 계정을 지정하지 않으면 우선순위 순으로 **전송 전** 오류(로그인 만료·한도 도달 등)에 대해서만 다음 활성 계정으로 전환하며(고정 대화가 있으면 사유와 함께 새 대화 시작), 요청을 **전송한 뒤에는 절대 재시도하지 않습니다**.
-- **보안·제어**: Antigravity가 직접 맡긴 작업만 보내고 한 번에 한 작업만 처리합니다(진행 중이면 바쁘다고 알려 줍니다). 등록을 해제하거나 Antigravity에서 끄면 진행 중인 작업도 다음 요청부터 보내지 않습니다. 로그인은 EGO에서 본인이 합니다. TeamProxy는 쿠키·세션을 읽거나 저장하지 않으며, 로그인 계정 바뀜 감지를 위해 이메일은 가림 표시와 SHA-256 해시만 저장하고 원문은 저장·노출하지 않습니다. 출처 고지는 `THIRD_PARTY_NOTICES.txt`에 있습니다.
+- **보안·제어**: Antigravity가 직접 맡긴 작업만 보내고 한 번에 한 작업만 처리합니다(진행 중이면 바쁘다고 알려 줍니다). 등록을 해제하거나 Antigravity에서 끄면 진행 중인 EGO 실행 하나만 마치고 더 보내지 않습니다. 로그인은 EGO에서 본인이 합니다. TeamProxy는 쿠키·세션을 읽거나 저장하지 않으며, 로그인 계정 바뀜 감지를 위해 이메일은 가림 표시와 SHA-256 해시만 저장하고 원문은 저장·노출하지 않습니다. 출처 고지는 `THIRD_PARTY_NOTICES.txt`에 있습니다.
 
 ---
 
