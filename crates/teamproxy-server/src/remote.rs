@@ -15,9 +15,13 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::convert::Infallible;
+use std::ffi::OsStr;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use teamproxy_core::account_manager::threshold_consistent_pct;
 use teamproxy_core::byok::{canonical_byok_pathname, constant_time_key_matches, has_unsafe_segments};
@@ -28,8 +32,10 @@ use teamproxy_core::config::{
 };
 use teamproxy_core::config::DEFAULT_MAX_REQUEST_BYTES;
 use teamproxy_core::tls::{build_http_client_with_timeouts, HttpTimeouts};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 use url::Url;
 
 /// Relay response body. Its error type is `io::Error` so an upstream failure mid-stream aborts
@@ -576,6 +582,101 @@ pub fn build_teamproxy_status(
         "requests": { "active": active_requests },
         "updatedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     })
+}
+
+// ── The Tailscale CLI ────────────────────────────────────────────────────
+
+/// How long one `tailscale` call may take. Each is a request to the Tailscale daemon on this
+/// computer, except that `serve` waits for as long as the tailnet still has to approve Serve in
+/// a browser.
+const TAILSCALE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The limit every real [`run_tailscale`] call gets.
+pub fn tailscale_limit() -> tokio::time::Sleep {
+    tokio::time::sleep(TAILSCALE_TIMEOUT)
+}
+
+/// Run `<ts> <args>` — the one way the CLI and the app run `tailscale`. Stdout on success; a spawn
+/// failure, a non-zero exit, or a call still running at `limit` ([`tailscale_limit`]) is an error
+/// with what it printed: for `serve` that is where to approve it.
+pub async fn run_tailscale<A: AsRef<OsStr>>(
+    ts: &Path,
+    args: &[A],
+    limit: impl Future<Output = ()>,
+) -> std::result::Result<String, String> {
+    let what = args.first().map(|a| a.as_ref().to_string_lossy()).unwrap_or_default();
+    let failed = |e: std::io::Error| format!("tailscale 실행 실패({}): {e}", ts.display());
+    let mut cmd = tokio::process::Command::new(ts);
+    teamproxy_platform::configure_hidden_tokio_command(&mut cmd);
+    let mut child = cmd
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(failed)?;
+    let stdout = PipeText::read(child.stdout.take());
+    let stderr = PipeText::read(child.stderr.take());
+    let status = tokio::select! {
+        status = child.wait() => Some(status.map_err(failed)?),
+        () = limit => {
+            // Stopped and reaped here: nothing of this call is left running behind the error.
+            child.kill().await.map_err(failed)?;
+            None
+        }
+    };
+    let (stdout, stderr) = tokio::join!(stdout.finish(), stderr.finish());
+    if status.is_some_and(|s| s.success()) {
+        return Ok(stdout);
+    }
+    let detail: Vec<&str> = [stderr.trim(), stdout.trim()].into_iter().filter(|s| !s.is_empty()).collect();
+    Err(match status {
+        Some(status) => format!(
+            "tailscale {what} 실패 ({status}, {}): {}",
+            ts.display(),
+            detail.first().unwrap_or(&"출력 없음")
+        ),
+        None => format!(
+            "tailscale {what} 명령이 {}초 안에 끝나지 않아 중단했습니다. 아래에 승인 주소가 있으면 브라우저에서 승인한 뒤 다시 시도하세요: {}",
+            TAILSCALE_TIMEOUT.as_secs(),
+            if detail.is_empty() { "출력 없음".to_string() } else { detail.join("\n") }
+        ),
+    })
+}
+
+/// What a child process writes to one pipe, readable even when the pipe never closes.
+struct PipeText {
+    text: Arc<Mutex<Vec<u8>>>,
+    /// The reading task; ended with this value.
+    reader: JoinSet<()>,
+}
+
+impl PipeText {
+    /// How long [`PipeText::finish`] waits for the pipe to close once the process has ended; only
+    /// something else that still holds the pipe open can use it up.
+    const CLOSE_GRACE: Duration = Duration::from_secs(1);
+
+    fn read(pipe: Option<impl AsyncRead + Unpin + Send + 'static>) -> Self {
+        let text = Arc::new(Mutex::new(Vec::new()));
+        let mut reader = JoinSet::new();
+        if let Some(mut pipe) = pipe {
+            let sink = text.clone();
+            reader.spawn(async move {
+                let mut chunk = [0u8; 4096];
+                while let Ok(n @ 1..) = pipe.read(&mut chunk).await {
+                    sink.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..n]);
+                }
+            });
+        }
+        Self { text, reader }
+    }
+
+    async fn finish(mut self) -> String {
+        let _ = tokio::time::timeout(Self::CLOSE_GRACE, self.reader.join_next()).await;
+        let bytes = self.text.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
 }
 
 // ── Remote client HTTP calls & local streaming relay ─────────────────────
@@ -1289,6 +1390,26 @@ mod tests {
             );
         }
         h
+    }
+
+    /// Not a test of its own: the `tailscale` of the test below, see [`teamproxy_testkit::StandIn`].
+    #[test]
+    fn stand_in_tailscale_serve_waiting_for_approval() {
+        teamproxy_testkit::StandIn::print_and_wait(
+            "Serve is not enabled on your tailnet.\nTo enable, visit:\n\n\thttps://login.tailscale.com/f/serve?node=nABC",
+        );
+    }
+
+    /// `tailscale serve` can wait for an approval nobody was asked for: the call ends at its
+    /// limit, the process is gone, and what it printed (the approval address) is in the error.
+    #[tokio::test]
+    async fn a_tailscale_call_that_never_ends_is_stopped_and_shows_its_output() {
+        let serve = teamproxy_testkit::StandIn::new("remote::tests::stand_in_tailscale_serve_waiting_for_approval");
+        let err = run_tailscale(&serve.program, &serve.args, serve.has_printed()).await.unwrap_err();
+        assert!(err.contains("https://login.tailscale.com/f/serve?node=nABC"), "{err}");
+        let shown = teamproxy_core::config::redact_log_line(&err);
+        assert!(shown.contains("https://login.tailscale.com/f/serve?node=nABC"), "{shown}");
+        assert!(!teamproxy_platform::is_process_alive(serve.pid()), "left running: {err}");
     }
 
     /// The page follows the server's 5h answer: a Claude card without a live window gets no 5h

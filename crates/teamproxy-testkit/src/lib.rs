@@ -57,6 +57,65 @@ where
     }
 }
 
+/// A program that prints something and then never ends, on every OS and without a script: the
+/// running test binary itself, told to run only one of its tests. That test's whole body is
+/// [`StandIn::print_and_wait`]; in a normal run it returns at once.
+pub struct StandIn {
+    pub program: std::path::PathBuf,
+    pub args: Vec<String>,
+    printed: std::path::PathBuf,
+}
+
+impl StandIn {
+    /// libtest ignores a `--skip` that matches no test, so it can carry the file to the stand-in.
+    const MARK: &'static str = "--skip=stand-in:";
+
+    /// `test`: full path of the test that calls [`StandIn::print_and_wait`].
+    pub fn new(test: &str) -> Self {
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let printed = std::env::temp_dir().join(format!(
+            "teamproxy-stand-in-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mark = format!("{}{}", Self::MARK, printed.display());
+        Self {
+            program: std::env::current_exe().expect("the running test binary"),
+            args: vec![test.to_string(), "--exact".to_string(), "--nocapture".to_string(), mark],
+            printed,
+        }
+    }
+
+    pub fn print_and_wait(text: &str) {
+        let Some(printed) = std::env::args().find_map(|a| a.strip_prefix(Self::MARK).map(str::to_string)) else {
+            return;
+        };
+        println!("{text}");
+        // Renamed into place: a reader never sees the file without the pid.
+        let partial = format!("{printed}.tmp");
+        std::fs::write(&partial, std::process::id().to_string()).unwrap();
+        std::fs::rename(&partial, &printed).unwrap();
+        wait_until_blocking("the stand-in to be stopped", || false);
+    }
+
+    /// Done once the stand-in has printed its text.
+    pub fn has_printed(&self) -> impl Future<Output = ()> {
+        let printed = self.printed.clone();
+        async move { wait_until("the stand-in to print", || printed.exists()).await }
+    }
+
+    /// Its process id, known once it [has printed](Self::has_printed).
+    pub fn pid(&self) -> u32 {
+        std::fs::read_to_string(&self.printed).unwrap().parse().unwrap()
+    }
+}
+
+impl Drop for StandIn {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.printed);
+    }
+}
+
 /// [`wait_until`] for synchronous tests (threads, child processes).
 pub fn wait_until_blocking(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();

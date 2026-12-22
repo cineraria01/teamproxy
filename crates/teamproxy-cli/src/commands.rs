@@ -7,6 +7,7 @@ use crate::statusline::{
 use anyhow::{anyhow, Result};
 use http::Method;
 use serde_json::{json, Value};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -91,7 +92,7 @@ use teamproxy_server::lifecycle::{
 };
 use teamproxy_server::remote::{
     apply_account_action_to_config, new_remote_token, normalize_client_url, parse_priority,
-    remote_call, start_remote_relay_tracked, start_remote_relay_with_timeouts, tied_with,
+    remote_call, start_remote_relay_tracked, start_remote_relay_with_timeouts, tailscale_limit, tied_with,
     valid_remote_token, RelayTimeouts,
 };
 use teamproxy_server::upgrade_watcher::{
@@ -4776,24 +4777,13 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
 
 // ── Remote Tailscale serve & client-mode commands ────────────────────────
 
-/// Run one `tailscale` command; a non-zero exit is an error carrying its stderr.
-fn run_tailscale(ts: &Path, args: &[&str]) -> Result<()> {
-    let mut cmd = Command::new(ts);
-    teamproxy_platform::configure_hidden_command(&mut cmd);
-    let out = cmd
-        .args(args)
-        .output()
-        .map_err(|e| anyhow!("tailscale 실행 실패({}): {e}", ts.display()))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(anyhow!(
-            "tailscale {} 실패 (종료 코드 {:?}): {}",
-            args.join(" "),
-            out.status.code(),
-            stderr.trim()
-        ));
-    }
-    Ok(())
+/// Run one `tailscale` command through the shared [`teamproxy_server::remote::run_tailscale`]; a
+/// non-zero exit or a call still running at `limit` is an error carrying what it printed.
+async fn run_tailscale(ts: &Path, args: &[&str], limit: impl Future<Output = ()>) -> Result<()> {
+    teamproxy_server::remote::run_tailscale(ts, args, limit)
+        .await
+        .map(|_| ())
+        .map_err(|e| anyhow!(e))
 }
 
 /// The login (`LoginName`) of the user this machine's tailscale is signed in as, from
@@ -4815,14 +4805,15 @@ pub fn parse_tailscale_self_login(status: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-fn detect_tailscale_login(ts: &Path) -> Option<String> {
-    let mut cmd = Command::new(ts);
-    teamproxy_platform::configure_hidden_command(&mut cmd);
-    let out = cmd.args(["status", "--json"]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let val: Value = serde_json::from_slice(&out.stdout).ok()?;
+async fn detect_tailscale_login(ts: &Path, limit: impl Future<Output = ()>) -> Option<String> {
+    tailscale_login_from(ts, &["status", "--json"], limit).await
+}
+
+/// The login in what `<ts> <args>` prints; `None` when it fails, says none, or is still running
+/// at `limit`.
+async fn tailscale_login_from(ts: &Path, args: &[&str], limit: impl Future<Output = ()>) -> Option<String> {
+    let out = teamproxy_server::remote::run_tailscale(ts, args, limit).await.ok()?;
+    let val: Value = serde_json::from_str(&out).ok()?;
     parse_tailscale_self_login(&val)
 }
 
@@ -4864,7 +4855,7 @@ async fn cmd_remote(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
             } else if !current_remote.allow_logins.is_empty() {
                 current_remote.allow_logins.clone()
             } else {
-                let login = detect_tailscale_login(&ts).ok_or_else(|| {
+                let login = detect_tailscale_login(&ts, tailscale_limit()).await.ok_or_else(|| {
                     anyhow!("허용할 Tailscale 로그인을 찾지 못했습니다. --allow-login <로그인>으로 지정하세요.")
                 })?;
                 vec![login]
@@ -4878,7 +4869,9 @@ async fn cmd_remote(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
                     &format!("--https={remote_port}"),
                     &format!("http://127.0.0.1:{local_port}"),
                 ],
-            )?;
+                tailscale_limit(),
+            )
+            .await?;
             let updated = atomic_config_update(config_path, pool, |cfg| {
                 let rem = cfg.remote.get_or_insert_with(RemoteConfig::default);
                 rem.enabled = true;
@@ -4923,7 +4916,7 @@ async fn cmd_remote(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
             })?;
             let applied = notify_running_server_sync(pool, config_path, &updated).await.applied_label();
             let ts = default_tailscale_bin();
-            run_tailscale(&ts, &["serve", &format!("--https={remote_port}"), "off"])?;
+            run_tailscale(&ts, &["serve", &format!("--https={remote_port}"), "off"], tailscale_limit()).await?;
             if as_json {
                 println!("{}", json!({ "ok": true, "enabled": false, "applied": applied }));
             } else {
@@ -7495,6 +7488,31 @@ mod tests {
             assert!(preapprove_claude_api_key_at(&path, token).is_err(), "{raw}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
         }
+    }
+
+    /// Not a test of its own: the `tailscale` of the test below, see [`teamproxy_testkit::StandIn`].
+    #[test]
+    fn stand_in_tailscale_waiting_for_approval() {
+        teamproxy_testkit::StandIn::print_and_wait("To enable, visit:\n\n\thttps://login.tailscale.com/f/serve?node=nABC");
+    }
+
+    /// `remote on` against a `tailscale` that waits for an approval: `serve` ends at its limit with
+    /// the approval address in the error; an unfinished `status` is only an undetected login.
+    #[tokio::test]
+    async fn remote_on_shows_where_to_approve_a_tailscale_that_keeps_waiting() {
+        let start = std::time::Instant::now();
+        let ts = || teamproxy_testkit::StandIn::new("commands::tests::stand_in_tailscale_waiting_for_approval");
+        let (serve, status) = (ts(), ts());
+        fn args(ts: &teamproxy_testkit::StandIn) -> Vec<&str> {
+            ts.args.iter().map(String::as_str).collect()
+        }
+        let err = run_tailscale(&serve.program, &args(&serve), serve.has_printed()).await.unwrap_err().to_string();
+        assert!(err.contains("https://login.tailscale.com/f/serve?node=nABC"), "{err}");
+        assert!(!teamproxy_platform::is_process_alive(serve.pid()));
+
+        assert_eq!(tailscale_login_from(&status.program, &args(&status), status.has_printed()).await, None);
+        assert!(!teamproxy_platform::is_process_alive(status.pid()));
+        assert!(start.elapsed() < teamproxy_testkit::HANG_GUARD, "ended by itself, not at the limit");
     }
 
     #[test]
