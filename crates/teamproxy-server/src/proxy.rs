@@ -97,10 +97,10 @@ use teamproxy_core::providers::cursor::{
 /// A first Connect envelope larger than this is not inspected (passed on as data).
 const CONNECT_FIRST_FRAME_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-/// Retry hint (s) for a TeamAgy pool answer that clears within seconds on its own — every
-/// account at its concurrency limit, or a token refresh that just failed — so a client never
-/// sleeps through another account's 7-day reset for it.
-const AGY_SHORT_RETRY_SECS: u64 = 5;
+/// Retry hint (s) for a pool answer that clears within seconds on its own — every account at its
+/// concurrency limit, or a token refresh that just failed — so a client never sleeps through
+/// another account's 7-day reset for it.
+const SHORT_RETRY_SECS: u64 = 5;
 /// Per-account, per-model cooldown after an Agy capacity / transient refusal (`MODEL_CAPACITY*`,
 /// `RATE_LIMIT_EXCEEDED`, pre-response 503 or connect failure) that names no retry delay: long
 /// enough for selection and session affinity to move to a healthy account, short enough never
@@ -3349,7 +3349,7 @@ async fn forward_request(
     let mut tried_5xx = HashSet::<u64>::new();
     let mut overload_retries = 0u32;
     let mut auth401 = HashMap::<u64, i64>::new();
-    // Agy accounts skipped for THIS request: their token expired and the refresh just failed.
+    // Accounts skipped for THIS request: their token expired and the refresh just failed.
     let mut stale_credential = HashSet::<u64>::new();
     let mut reset_credit_pass_spent = false;
     // Accounts already redeemed+retried once by the account policy in this request.
@@ -3440,16 +3440,10 @@ async fn forward_request(
             if !auth401.is_empty() {
                 let live = shared.account_manager.enabled_non_error_account_ids();
                 if live.iter().all(|id| auth401.contains_key(id)) {
-                    return match pool {
-                        PoolKind::Agy => json_response(
-                            StatusCode::UNAUTHORIZED,
-                            agy_auth_error_body("TeamAgy: every account failed authentication."),
-                        ),
-                        _ => json_response(
-                            StatusCode::UNAUTHORIZED,
-                            json!({ "type": "error", "error": { "type": "authentication_error", "message": "All attempted accounts rejected this request's authentication; the accounts stay in rotation." } }),
-                        ),
-                    };
+                    return pool_auth_error(
+                        pool,
+                        "every account rejected this request's authentication; the accounts stay in rotation.",
+                    );
                 }
             }
 
@@ -3510,26 +3504,57 @@ async fn forward_request(
                 }
             }
 
-            // Agy: why nothing could be acquired, judged from live state. Saturation and short
-            // cooldowns lift within seconds: never fail fast on, or answer with, another
-            // account's weekly reset for them.
-            let agy_reason = (pool == PoolKind::Agy).then(|| {
-                shared
-                    .account_manager
-                    .acquire_failure_reason(ex_opt, current_model.as_deref())
-            });
+            // 3. An account skipped only for a failed refresh of its expired token can serve
+            //    again once the refresh goes through: a short retryable answer. Checked first: it
+            //    is this request's own evidence, the reason below is the pool's.
+            if stale_credential.iter().any(|id| exclude.contains(id)) {
+                return pool_short_retry(pool, "an account's token expired and could not be refreshed.");
+            }
 
-            // 3. Continuity sleep vs fleet-wide fail-fast. A pool with no enabled or no
-            //    authenticated account does not heal by waiting: answered at once.
-            let agy_hopeless = matches!(
-                agy_reason,
-                Some(AcquireFailureReason::AllAuthError | AcquireFailureReason::NoEnabledAccounts)
-            );
-            if let Some(deadline) = continuity_deadline.filter(|_| !agy_hopeless) {
+            // 4. Why nothing could be acquired, judged from live state by one rule for every pool.
+            //    A request that has excluded every account is judged on the pool as a whole, minus
+            //    the accounts that refused its authentication: those have room but cannot serve it.
+            let live = shared.account_manager.enabled_non_error_account_ids();
+            if live.iter().all(|id| eff_exclude.contains(id)) {
+                eff_exclude.retain(|id| auth401.contains_key(id));
+            }
+            let reason = shared
+                .account_manager
+                .acquire_failure_reason(Some(&eff_exclude), current_model.as_deref());
+            match reason {
+                // Waiting heals neither: answered at once.
+                AcquireFailureReason::NoEnabledAccounts => {
+                    let cli = pool.cli_name();
+                    let message = if shared.account_manager.account_count() == 0 {
+                        format!("no account is signed in. Sign in with `{cli} login`.")
+                    } else {
+                        format!("every account is turned off. Turn one on (`{cli} enable <n>`) or sign in with `{cli} login`.")
+                    };
+                    return pool_auth_error(pool, &message);
+                }
+                AcquireFailureReason::AllAuthError => {
+                    let cli = pool.cli_name();
+                    return pool_auth_error(
+                        pool,
+                        &format!("no enabled account has a working login. Sign in again with `{cli} login` (see `{cli} status`)."),
+                    );
+                }
+                // A slot frees within seconds: never another account's reset, never a long wait.
+                AcquireFailureReason::AllCapped => {
+                    return pool_short_retry(pool, "every account is busy (at its concurrency limit).");
+                }
+                AcquireFailureReason::SwitchDraining
+                | AcquireFailureReason::ShortCooldown { .. }
+                | AcquireFailureReason::QuotaExhausted => {}
+            }
+
+            // 5. Continuity sleep vs fleet-wide fail-fast: only for a limit that lifts by itself,
+            //    or for the switch away from a limited account.
+            if let Some(deadline) = continuity_deadline {
                 let remaining_ms = deadline - now_ms();
-                let recovery = match agy_reason {
-                    Some(AcquireFailureReason::AllCapped) => None,
-                    Some(AcquireFailureReason::ShortCooldown { retry_ms }) => Some((retry_ms, None)),
+                let recovery = match reason {
+                    AcquireFailureReason::SwitchDraining => None,
+                    AcquireFailureReason::ShortCooldown { retry_ms } => Some((retry_ms, None)),
                     _ => shared
                         .account_manager
                         .soonest_recovery_ms(current_model.as_deref()),
@@ -3537,7 +3562,7 @@ async fn forward_request(
                 let fail_fast = recovery.as_ref().is_some_and(|&(rec_ms, _)| rec_ms > remaining_ms);
                 if !fail_fast && remaining_ms > 0 {
                     let sleep_ms = recovery
-                        .map(|(ms, _)| ms.clamp(200, continuity_max_sleep_ms as i64))
+                        .map(|(ms, _)| ms.clamp(200, (continuity_max_sleep_ms as i64).max(200)))
                         .unwrap_or(1000)
                         .min(remaining_ms) as u64;
                     tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
@@ -3548,14 +3573,17 @@ async fn forward_request(
                 }
             }
 
-            // 4. Dead end: replay saved upstream 429, else format pool-native 429/401. An Agy
-            //    pool that is only saturated or briefly cooling answers that live cause: a saved
-            //    429 may carry another account's quota reset days away.
-            let agy_short = matches!(
-                agy_reason,
-                Some(AcquireFailureReason::AllCapped | AcquireFailureReason::ShortCooldown { .. })
-            );
-            if let Some((st, hdrs, bytes)) = last_429.filter(|_| !agy_short) {
+            // 6. Dead end: replay saved upstream 429, else format pool-native 429. An Agy pool that
+            //    is only briefly cooling answers that live cause: a saved 429 may carry another
+            //    account's quota reset days away.
+            if reason == AcquireFailureReason::SwitchDraining {
+                return pool_short_retry(pool, "switching accounts once the current one has finished its requests.");
+            }
+            let agy_short = match reason {
+                AcquireFailureReason::ShortCooldown { retry_ms } if pool == PoolKind::Agy => Some(retry_ms),
+                _ => None,
+            };
+            if let Some((st, hdrs, bytes)) = last_429.filter(|_| agy_short.is_none()) {
                 return build_buffered_response(st, &hdrs, bytes);
             }
             let (rec_ms, plan_type) = shared
@@ -3576,29 +3604,8 @@ async fn forward_request(
                         retry_secs,
                     )
                 }
-                PoolKind::Agy => match agy_reason {
-                    // An account skipped only for a failed refresh of its expired token can serve
-                    // again once the refresh goes through: a short retryable answer, not a quota
-                    // one. Checked first: it is this request's own evidence, the reason below is
-                    // the pool's (which reads an all-excluded pool as a whole).
-                    _ if stale_credential.iter().any(|id| exclude.contains(id)) => {
-                        json_response_with_retry(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            agy_unavailable_body(&format!(
-                                "TeamAgy: an account's token expired and could not be refreshed. Retry in {AGY_SHORT_RETRY_SECS}s."
-                            )),
-                            AGY_SHORT_RETRY_SECS,
-                        )
-                    }
-                    Some(AcquireFailureReason::AllCapped) => json_response_with_retry(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        agy_retry_body(
-                            "TeamAgy: every account is at its concurrency limit.",
-                            AGY_SHORT_RETRY_SECS,
-                        ),
-                        AGY_SHORT_RETRY_SECS,
-                    ),
-                    Some(AcquireFailureReason::ShortCooldown { retry_ms }) => {
+                PoolKind::Agy => match agy_short {
+                    Some(retry_ms) => {
                         let secs = ((retry_ms + 999) / 1000).max(1) as u64;
                         json_response_with_retry(
                             StatusCode::TOO_MANY_REQUESTS,
@@ -3609,15 +3616,7 @@ async fn forward_request(
                             secs,
                         )
                     }
-                    Some(AcquireFailureReason::AllAuthError) => json_response(
-                        StatusCode::UNAUTHORIZED,
-                        agy_auth_error_body("TeamAgy: every enabled account is parked in an authentication error."),
-                    ),
-                    Some(AcquireFailureReason::NoEnabledAccounts) => json_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        agy_unavailable_body("TeamAgy: no account is enabled."),
-                    ),
-                    Some(AcquireFailureReason::QuotaExhausted) | None => {
+                    None => {
                         let agy_secs = shared
                             .account_manager
                             .agy_recovery_ms(current_model.as_deref())
@@ -3664,10 +3663,9 @@ async fn forward_request(
             exclude.insert(acct.id);
             continue;
         }
-        // Agy: a failed refresh of an already-expired token. Sending it would only earn 401s
-        // that count as auth evidence and park a healthy account `auth-revoked`: skip it.
-        if pool == PoolKind::Agy
-            && refreshed.is_err()
+        // A failed refresh of an already-expired token. Sending it would only earn 401s that
+        // count as auth evidence and park a healthy account `auth-revoked`: skip it.
+        if refreshed.is_err()
             && shared.account_manager.credential_expired(acct.id)
         {
             drop(slot);
@@ -4664,9 +4662,28 @@ fn agy_retry_body(message: &str, retry_secs: u64) -> Value {
     body
 }
 
-/// A google.rpc `UNAVAILABLE` 503 from TeamAgy itself.
-fn agy_unavailable_body(message: &str) -> Value {
-    json!({ "error": { "code": 503, "message": message, "status": "UNAVAILABLE" } })
+/// The proxy's own 401 (`message` without the pool's name), in the error shape the pool's
+/// clients read: somebody has to sign in or turn an account on.
+fn pool_auth_error(pool: PoolKind, message: &str) -> Response<BoxBody> {
+    let message = format!("{}: {message}", pool.display_title());
+    let body = match pool {
+        PoolKind::Agy => agy_auth_error_body(&message),
+        PoolKind::Grok => json!({ "error": message }),
+        _ => json!({ "type": "error", "error": { "type": "authentication_error", "message": message } }),
+    };
+    json_response(StatusCode::UNAUTHORIZED, body)
+}
+
+/// The proxy's own 503 for a cause that clears within seconds, in the error shape the pool's
+/// clients read, telling them to retry in [`SHORT_RETRY_SECS`].
+fn pool_short_retry(pool: PoolKind, message: &str) -> Response<BoxBody> {
+    let message = format!("{}: {message} Retry in {SHORT_RETRY_SECS}s.", pool.display_title());
+    let body = match pool {
+        PoolKind::Agy => json!({ "error": { "code": 503, "message": message, "status": "UNAVAILABLE" } }),
+        PoolKind::Grok => json!({ "error": message }),
+        _ => json!({ "type": "error", "error": { "type": "overloaded_error", "message": message } }),
+    };
+    json_response_with_retry(StatusCode::SERVICE_UNAVAILABLE, body, SHORT_RETRY_SECS)
 }
 
 /// Sleep until the shared (global 429) cooldown ends, bounded by the continuity deadline.
@@ -6861,13 +6878,10 @@ mod tests {
         assert_eq!(held.name, "agy-1");
 
         let (status, retry, body) = agy_generate(&proxy, GEMINI_BODY).await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
         let secs: u64 = retry.unwrap().parse().unwrap();
-        assert_eq!(secs, AGY_SHORT_RETRY_SECS);
-        assert_eq!(
-            body["error"]["details"][0]["retryDelay"],
-            format!("{AGY_SHORT_RETRY_SECS}s")
-        );
+        assert_eq!(secs, SHORT_RETRY_SECS);
+        assert_eq!(body["error"]["status"], "UNAVAILABLE");
         assert!(body["error"]["message"].as_str().unwrap().contains("concurrency limit"));
         assert_eq!(up.hits(GEN, "bearer agy-tok-1"), 0);
 
@@ -6895,8 +6909,8 @@ mod tests {
             assert!(am.set_enabled(n, false));
         }
         let (status, retry, body) = agy_generate(&proxy, GEMINI_BODY).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-        assert_eq!(body["error"]["status"], "UNAVAILABLE");
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert!(body["error"]["message"].as_str().unwrap().contains("turned off"), "{body}");
         assert!(retry.is_none());
         assert_eq!(up.seen.lock().unwrap().len(), 0, "nothing reaches the upstream");
 
@@ -7169,12 +7183,9 @@ mod tests {
 
         let (status, retry, body) = agy_generate(&proxy, GEMINI_BODY).await;
         assert_eq!(up.hits(GEN, "bearer agy-tok-2"), 1, "agy-2 answered its quota 429");
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
-        assert_eq!(retry.as_deref(), Some(AGY_SHORT_RETRY_SECS.to_string().as_str()));
-        assert_eq!(
-            body["error"]["details"][0]["retryDelay"],
-            format!("{AGY_SHORT_RETRY_SECS}s")
-        );
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(retry.as_deref(), Some(SHORT_RETRY_SECS.to_string().as_str()));
+        assert_eq!(body["error"]["status"], "UNAVAILABLE");
 
         am.release_account(held.id);
         proxy.shutdown(Duration::from_secs(2)).await;
@@ -7289,7 +7300,7 @@ mod tests {
         assert!(proxy.account_manager.set_enabled("agy-2", false));
         let (status, retry, body) = agy_generate(&proxy, GEMINI_BODY).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-        assert_eq!(retry.as_deref(), Some(AGY_SHORT_RETRY_SECS.to_string().as_str()));
+        assert_eq!(retry.as_deref(), Some(SHORT_RETRY_SECS.to_string().as_str()));
         assert_eq!(up.hits(GEN, "bearer agy-tok-1"), 0, "the expired token never left");
         let st = proxy.account_manager.get_status(true);
         let a1 = st["accounts"].as_array().unwrap().iter().find(|a| a["name"] == "agy-1").unwrap();

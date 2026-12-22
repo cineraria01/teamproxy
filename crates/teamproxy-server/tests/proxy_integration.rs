@@ -35,7 +35,7 @@ use teamproxy_core::server_identity::{
 use teamproxy_core::tls::build_http_client;
 use teamproxy_server::remote::start_remote_relay;
 use teamproxy_server::start_proxy_server;
-use teamproxy_testkit::{closed_port, raw_http, wait_until, wait_until_async, within, HANG_GUARD};
+use teamproxy_testkit::{closed_port, never_finishes, raw_http, wait_until, wait_until_async, within, HANG_GUARD};
 use tokio::net::{TcpListener, TcpStream};
 
 #[derive(Clone)]
@@ -3857,6 +3857,228 @@ async fn a_request_every_account_refused_is_a_prompt_401_even_in_continuity_mode
     assert_eq!(up.heads.lock().unwrap().len(), 2);
 
     proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+/// One request each pool forwards upstream: `(pool, path, body)`.
+const DEAD_END_REQUESTS: [(PoolKind, &str, &str); 5] = [
+    (PoolKind::Anthropic, "/v1/messages", r#"{"model":"claude-sonnet-4","messages":[]}"#),
+    (PoolKind::Codex, "/responses", r#"{"model":"gpt-5","input":"hi"}"#),
+    (PoolKind::Grok, "/v1/responses", r#"{"model":"grok-4","input":"hi"}"#),
+    (PoolKind::Gateway, "/v1/chat/completions", r#"{"model":"gpt-4o","messages":[]}"#),
+    (PoolKind::Cursor, "/aiserver.v1.DashboardService/GetUsage", "{}"),
+];
+
+/// A pool of `names` whose upstream must never be asked, with a continuity budget no test may
+/// spend (it would outlast the client's `HANG_GUARD`) and a queue that gives up at once.
+fn dead_end_config(pool: PoolKind, up: &RawUpstream, names: &[&str], tmp: &tempfile::TempDir) -> TeamProxyConfig {
+    let mut cfg = pool_config(pool, format!("http://127.0.0.1:{}", up.port), names, tmp);
+    if pool == PoolKind::Cursor {
+        hermetic_cursor_lane(&mut cfg, tmp);
+    }
+    cfg.continuity_mode = Some(pool == PoolKind::Codex);
+    cfg.continuity_max_wait_ms = Some(900_000);
+    cfg.overflow_queue_timeout_ms = Some(50);
+    cfg
+}
+
+/// POST `path` and return `(status, Retry-After seconds, the error text, the body)`. Every pool's
+/// error shape carries a readable text: `error` itself (Grok) or `error.message`.
+async fn dead_end(
+    proxy: &teamproxy_server::ProxyHandle,
+    path: &str,
+    body: &'static str,
+) -> (StatusCode, Option<u64>, String, Value) {
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
+    let r = client
+        .post(format!("{}{path}", proxy.base_url()))
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let status = r.status();
+    let retry = r.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok());
+    let v: Value = r.json().await.unwrap();
+    let text = v["error"].as_str().or(v["error"]["message"].as_str()).unwrap_or_default().to_string();
+    (status, retry, text, v)
+}
+
+/// A pool nobody can serve until somebody signs in (or turns an account on) says so at once, in
+/// every pool: never a usage limit, never a wait.
+#[tokio::test]
+async fn a_pool_without_a_working_account_is_a_prompt_401_naming_the_cause() {
+    let up = raw_upstream(|_, _| vec![Step::Send(json_reply("200 OK", "", "{}"))]).await;
+    for (pool, path, body) in DEAD_END_REQUESTS {
+        let tmp = tempfile::tempdir().unwrap();
+        let proxy = start_proxy_server(dead_end_config(pool, &up, &["a", "b"], &tmp), None, false).await.unwrap();
+        let am = proxy.account_manager.clone();
+        for (a, reason) in am.list_all_accounts().iter().zip(["auth-revoked", "refresh-failed"]) {
+            am.mark_authentication_error(a.id, reason);
+        }
+        let (status, _, text, v) = dead_end(&proxy, path, body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{pool:?}: {v}");
+        assert!(text.contains(&format!("{} login", pool.cli_name())), "{pool:?}: {v}");
+        assert!(!text.to_lowercase().contains("limit"), "{pool:?}: {v}");
+        assert_eq!(v["error"].is_string(), pool == PoolKind::Grok, "{pool:?} error shape: {v}");
+
+        for name in ["a", "b"] {
+            assert!(am.set_enabled(name, false));
+        }
+        let (status, _, text, v) = dead_end(&proxy, path, body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{pool:?}: {v}");
+        assert!(text.contains("turned off"), "{pool:?}: {v}");
+        proxy.shutdown(Duration::from_secs(2)).await;
+    }
+    assert!(up.heads.lock().unwrap().is_empty(), "nothing was sent upstream");
+    up.handle.abort();
+}
+
+/// Every account healthy but busy: a short retry, never "exhausted" with a made-up reset time,
+/// and never a continuity wait (a slot frees within seconds).
+#[tokio::test]
+async fn a_pool_that_is_only_busy_answers_503_with_a_short_retry() {
+    let up = raw_upstream(|_, _| vec![Step::Send(json_reply("200 OK", "", "{}"))]).await;
+    for (pool, path, body) in DEAD_END_REQUESTS {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = dead_end_config(pool, &up, &["a"], &tmp);
+        cfg.max_concurrent_per_account = Some(1);
+        let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+        let held = proxy.account_manager.acquire_account(None, 0, None, None, None).await.unwrap();
+        let (status, retry, text, v) = dead_end(&proxy, path, body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{pool:?}: {v}");
+        assert!(retry.is_some_and(|s| s <= 5), "{pool:?}: retry-after {retry:?}");
+        assert!(!text.contains("xhausted") && !text.contains("limit."), "{pool:?}: {v}");
+        proxy.account_manager.release_account(held.id);
+        proxy.shutdown(Duration::from_secs(2)).await;
+    }
+    assert!(up.heads.lock().unwrap().is_empty(), "nothing was sent upstream");
+    up.handle.abort();
+}
+
+/// Logins that need a new sign-in next to an account at its limit: waiting helps, so the answer is
+/// the limit (with its reset), whether the login was known bad or refused this very request.
+#[tokio::test]
+async fn a_pool_mixing_bad_logins_and_a_used_up_account_answers_the_limit() {
+    let up = raw_upstream(|head, _| {
+        if head.contains("bearer tok-bad") {
+            return vec![Step::Send(json_reply("401 Unauthorized", "", r#"{"error":{"type":"authentication_error"}}"#))];
+        }
+        let reset = now_ms() / 1000 + 3600;
+        vec![Step::Send(json_reply(
+            "429 Too Many Requests",
+            &format!(
+                "retry-after: 3600\r\nanthropic-ratelimit-unified-status: rejected\r\nanthropic-ratelimit-unified-5h-utilization: 1.0\r\nanthropic-ratelimit-unified-5h-reset: {reset}\r\n"
+            ),
+            r#"{"type":"error","error":{"type":"rate_limit_error","message":"used up"}}"#,
+        ))]
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = dead_end_config(PoolKind::Anthropic, &up, &["bad", "spent"], &tmp);
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let (_, path, body) = DEAD_END_REQUESTS[0];
+    // The bad login refuses this request, then the other account turns out to be used up.
+    let (status, _, text, v) = dead_end(&proxy, path, body).await;
+    assert_eq!((status, text.as_str()), (StatusCode::TOO_MANY_REQUESTS, "used up"), "{v}");
+    assert_eq!(up.heads.lock().unwrap().len(), 2);
+
+    // Both known from the start.
+    let bad = proxy.account_manager.list_all_accounts()[0].id;
+    proxy.account_manager.mark_authentication_error(bad, "auth-revoked");
+    let (status, retry, _, v) = dead_end(&proxy, path, body).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    assert!(retry.is_some_and(|s| s > 60), "the account's own reset, not a guess: {retry:?}");
+    assert_eq!(up.heads.lock().unwrap().len(), 2, "answered without asking upstream");
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+/// A Codex pool leaving a used-up account waits for that account's last answer (the next one has
+/// room but only one account serves at a time), as long as the continuity budget lasts.
+#[tokio::test]
+async fn a_codex_switch_waits_for_the_used_up_account_to_finish() {
+    let up = raw_upstream(|head, _| {
+        assert!(head.contains("bearer tok-b"), "{head}");
+        vec![Step::Send(json_reply("200 OK", "", r#"{"ok":true}"#))]
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = dead_end_config(PoolKind::Codex, &up, &["a", "b"], &tmp);
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let am = proxy.account_manager.clone();
+    let busy = am.acquire_account(None, 0, None, None, None).await.unwrap();
+    assert_eq!(busy.name, "a");
+    am.mark_rate_limited(busy.id, 3_600);
+    let (_, path, body) = DEAD_END_REQUESTS[1];
+    let mut waiting = Box::pin(dead_end(&proxy, path, body));
+    never_finishes("a request behind a draining switch", &mut waiting).await;
+    am.release_account(busy.id);
+    let (status, _, _, v) = within("the request after the switch", waiting).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+/// A lapsed token whose refresh cannot reach the endpoint: the account is only skipped for this
+/// request (its dead token is never sent), the answer is a short retry, and the next request
+/// works as soon as the endpoint does.
+#[tokio::test]
+async fn a_lapsed_token_that_cannot_be_refreshed_right_now_is_a_short_retry() {
+    let token_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reachable = token_up.clone();
+    let up = raw_upstream(move |head, _| {
+        if head.starts_with("post /token") {
+            return vec![Step::Send(if reachable.load(Ordering::SeqCst) {
+                json_reply("200 OK", "", r#"{"access_token":"tok-new","refresh_token":"rt-new","expires_in":3600}"#)
+            } else {
+                json_reply("503 Service Unavailable", "", "{}")
+            })];
+        }
+        assert!(head.contains("bearer tok-new"), "a lapsed token was sent: {head}");
+        vec![Step::Send(json_reply("200 OK", "", r#"{"ok":true}"#))]
+    })
+    .await;
+    for (pool, path, body) in DEAD_END_REQUESTS.into_iter().take(3) {
+        token_up.store(false, Ordering::SeqCst);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = dead_end_config(pool, &up, &["a"], &tmp);
+        let token_url = Some(format!("http://127.0.0.1:{}/token", up.port));
+        cfg.anthropic_token_url = token_url.clone();
+        cfg.codex_token_url = token_url.clone();
+        cfg.grok_token_url = token_url;
+        cfg.accounts[0].refresh_token = Some("rt-a".to_string());
+        cfg.accounts[0].expires_at = Some(now_ms() - 60_000);
+        let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+        let (status, retry, text, v) = dead_end(&proxy, path, body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{pool:?}: {v}");
+        assert!(retry.is_some_and(|s| s <= 5), "{pool:?}: retry-after {retry:?}");
+        assert!(text.contains("could not be refreshed"), "{pool:?}: {v}");
+        assert_eq!(account_status(&proxy, "a")["status"], "active", "{pool:?}");
+
+        token_up.store(true, Ordering::SeqCst);
+        let (status, _, _, v) = dead_end(&proxy, path, body).await;
+        assert_eq!(status, StatusCode::OK, "{pool:?}: {v}");
+        proxy.shutdown(Duration::from_secs(2)).await;
+    }
+    up.handle.abort();
+}
+
+/// `continuityMaxSleepMs` below the shortest re-check step is a legal setting, not a crash.
+#[tokio::test]
+async fn a_tiny_continuity_sleep_cap_never_breaks_the_request() {
+    let up = raw_upstream(|_, _| vec![Step::Send(json_reply("200 OK", "", r#"{"ok":true}"#))]).await;
+    for cap in [0, 100] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = dead_end_config(PoolKind::Codex, &up, &["a"], &tmp);
+        cfg.continuity_max_sleep_ms = Some(cap);
+        let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+        proxy.account_manager.mark_rate_limited(proxy.account_manager.list_all_accounts()[0].id, 1);
+        let (_, path, body) = DEAD_END_REQUESTS[1];
+        let (status, _, _, v) = dead_end(&proxy, path, body).await;
+        assert_eq!(status, StatusCode::OK, "cap {cap}: {v}");
+        proxy.shutdown(Duration::from_secs(2)).await;
+    }
     up.handle.abort();
 }
 

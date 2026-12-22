@@ -387,9 +387,10 @@ async fn b1_all_capped_answers_short_retry_not_another_accounts_weekly_reset() {
     finish(proxy, up).await;
 }
 
-/// No enabled account at all is a configuration state, not a quota: 503, never `pool exhausted`.
+/// No enabled account at all is a configuration state, not a quota: 401 (every pool's one rule for
+/// "somebody has to sign in or turn an account on"), never `pool exhausted`.
 #[tokio::test]
-async fn b1_no_enabled_accounts_answers_503_not_pool_exhausted() {
+async fn b1_no_enabled_accounts_answers_401_not_pool_exhausted() {
     let up = spawn_upstream(|seen| now_reply(StatusCode::OK, json!({ "ok": true, "auth": seen.auth }))).await;
     let dir = tempfile::tempdir().unwrap();
     let mut a = account("agy-1", "tok-1", 1);
@@ -399,7 +400,7 @@ async fn b1_no_enabled_accounts_answers_503_not_pool_exhausted() {
     let proxy = start_proxy_server(agy_config(&up, &dir, vec![a, b]), None, false).await.unwrap();
 
     let (status, _, body) = generate(&proxy, r#"{"model":"gemini-3-pro","request":{}}"#).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     let msg = body["error"]["message"].as_str().unwrap_or_default().to_ascii_lowercase();
     assert!(!msg.contains("pool exhausted"), "not a quota answer: {body}");
     assert!(up.seen().iter().all(|s| s.path != GENERATE_PATH));

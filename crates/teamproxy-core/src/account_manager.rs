@@ -173,6 +173,9 @@ pub fn threshold_consistent_pct(util: f64, switch_threshold: f64) -> i64 {
 pub enum AcquireFailureReason {
     /// Some account could serve the model but every such account is at `maxConcurrent`.
     AllCapped,
+    /// Single-active-account (Codex): an account can serve and has room, but the pool is moving
+    /// to it and the account it leaves still has requests in flight.
+    SwitchDraining,
     /// Every servable account is held only by a short-lived block (`rate_limited_until`,
     /// `capacity_cooldown`): the soonest one lifts in `retry_ms`.
     ShortCooldown { retry_ms: i64 },
@@ -1152,6 +1155,7 @@ impl AccountManager {
     /// Why `acquire_account(exclude, .., model, ..)` just returned `None`, judged on the live
     /// state in this order:
     /// - no enabled account → `NoEnabledAccounts`; every enabled one parked `Error` → `AllAuthError`;
+    /// - a single-active pool waiting for the account it switches away from → `SwitchDraining`;
     /// - among the accounts outside `exclude` (all live ones when `exclude` covers them all):
     ///   one can serve `model` and only lacks a slot (or drains a lapsed cooldown) → `AllCapped`;
     /// - else one is held only by short blocks (`rate_limited_until`, capacity cooldown, model
@@ -5323,6 +5327,26 @@ impl ManagerState {
         self.single_active_target(exclude, model, now).is_some()
     }
 
+    /// Single-active-account: the busy account cannot take this request at all (not merely full),
+    /// and another one will once the busy one has drained.
+    fn single_active_waits_for_switch(
+        &mut self,
+        exclude: Option<&HashSet<u64>>,
+        model: Option<&str>,
+        now: i64,
+    ) -> bool {
+        if !self.single_active_switch_pending(exclude, model, now) {
+            return false;
+        }
+        let Some(sid) = self.serving_busy_id() else {
+            // A removed serving account is still draining.
+            return self.single_active_target(exclude, model, now).is_some();
+        };
+        exclude.is_some_and(|e| e.contains(&sid))
+            || !self.is_available_by_id(sid, model, now)
+            || self.single_active_switching(now)
+    }
+
     /// Single-active-account: reserve a slot on `id`. An idle pool starts a new serving period
     /// under the current pick; a busy one is joined.
     fn single_active_serve(&mut self, id: u64) -> Option<AcquiredAccount> {
@@ -5355,6 +5379,9 @@ impl ManagerState {
         let live: Vec<u64> = enabled.iter().filter(|e| !e.1).map(|e| e.0).collect();
         if live.is_empty() {
             return AcquireFailureReason::AllAuthError;
+        }
+        if self.single_active_waits_for_switch(exclude, model, now) {
+            return AcquireFailureReason::SwitchDraining;
         }
         // The accounts this request may still use; when it has excluded every one of them the
         // answer describes the pool as a whole.
@@ -8773,6 +8800,29 @@ mod tests {
         am.clear_capacity_cooldown(ids[0], "gemini-3-pro");
         am.block_agy_group(ids[0], "gemini", 7 * DAY);
         assert_eq!(am.acquire_failure_reason(None, model), AcquireFailureReason::QuotaExhausted);
+    }
+
+    /// A Codex pool leaving an account that still has requests in flight is not "out of slots":
+    /// the next account has room. A full account that still serves is.
+    #[test]
+    fn a_draining_switch_is_told_apart_from_a_full_pool() {
+        let am = manager(PoolKind::Codex, vec![acct("codex", "c1"), acct("codex", "c2")]);
+        let ids = ids_of(&am);
+        {
+            let mut st = am.state.lock().unwrap();
+            st.serving_account_id = Some(ids[0]);
+            st.serving_home = Some(ids[0]);
+            st.accounts[0].inflight = st.accounts[0].max_concurrent;
+        }
+        assert_eq!(am.acquire_failure_reason(None, None), AcquireFailureReason::AllCapped);
+        am.mark_rate_limited(ids[0], 3_600);
+        assert_eq!(am.acquire_failure_reason(None, None), AcquireFailureReason::SwitchDraining);
+        // With nowhere to switch to, the limit itself is the cause.
+        am.mark_rate_limited(ids[1], 3_600);
+        assert!(matches!(
+            am.acquire_failure_reason(None, None),
+            AcquireFailureReason::ShortCooldown { .. }
+        ));
     }
 
     #[test]
