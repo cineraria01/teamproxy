@@ -36,6 +36,8 @@ pub struct ServiceConfig {
     pub env: Vec<(String, String)>,
     /// Log file path for stdout/stderr redirection.
     pub log_path: PathBuf,
+    /// How long the server gets to end by itself when it is stopped, before it may be killed.
+    pub stop_grace: std::time::Duration,
 }
 
 impl ServiceConfig {
@@ -189,6 +191,8 @@ pub(crate) mod launchd {
     <true/>
     <key>ThrottleInterval</key>
     <integer>{throttle}</integer>
+    <key>ExitTimeOut</key>
+    <integer>{exit_timeout}</integer>
     <key>Umask</key>
     <integer>63</integer>
     <key>StandardOutPath</key>
@@ -200,6 +204,7 @@ pub(crate) mod launchd {
 "#,
             label = xml_escape(&config.label),
             throttle = LAUNCHD_THROTTLE_INTERVAL_SECS,
+            exit_timeout = config.stop_grace.as_millis().div_ceil(1_000).max(1),
         )
     }
 
@@ -1152,7 +1157,7 @@ pub(crate) fn walk_descendant(
 }
 
 /// `true` when `expected.pid` is alive and matches `expected` (start token, command line substring)
-/// under the same rule [`terminate_verified_process`] applies — without signalling the process.
+/// under the same rule [`terminate_verified_process_with_grace`] applies — without signalling the process.
 pub fn process_identity_matches(expected: &ProcessIdentity) -> bool {
     is_process_alive(expected.pid) && imp::verify_process_identity(expected).is_ok()
 }
@@ -1222,14 +1227,10 @@ pub(crate) fn check_process_identity_outcome(
 /// Task Scheduler `RestartOnFailure` `PT1M` = 60s).
 pub const SUPERVISOR_RESTART_INTERVAL: std::time::Duration = imp::SUPERVISOR_RESTART_INTERVAL;
 
-/// Verify that `pid` matches `expected` identity and terminate it gracefully (or forcefully after timeout).
-pub fn terminate_verified_process(expected: &ProcessIdentity) -> Result<bool> {
-    imp::terminate_verified_process(expected)
-}
-
 /// Verify that `pid` matches `expected` identity and terminate it gracefully, waiting up to
-/// `grace` after SIGTERM before escalating to SIGKILL (on Windows, delegates to
-/// [`terminate_verified_process`]).
+/// `grace` after SIGTERM before escalating to SIGKILL (Windows has no graceful signal: the
+/// process tree is killed at once). Returns as soon as the process is gone; `Ok(false)` when it
+/// already was.
 pub fn terminate_verified_process_with_grace(
     expected: &ProcessIdentity,
     grace: std::time::Duration,
@@ -3557,6 +3558,7 @@ mod tests {
             args: Vec::new(),
             env: Vec::new(),
             log_path: dir.join("claude.log"),
+            stop_grace: Duration::from_secs(45),
         };
         // Fresh: directory and file are created before the service manager ever sees them.
         prepare_service_log(&config).unwrap();
@@ -3817,6 +3819,7 @@ mod tests {
                     ("TEAMCLAUDE_CONFIG".to_string(), value.to_string()),
                 ],
                 log_path: PathBuf::from("/Users/u/Library/Logs/teamproxy/claude.log"),
+                stop_grace: Duration::from_secs(45),
             };
             let plist = launchd::render_plist(&config);
             assert_eq!(
@@ -3839,6 +3842,7 @@ mod tests {
             args: Vec::new(),
             env: Vec::new(),
             log_path: PathBuf::from("/tmp/l.log"),
+            stop_grace: Duration::from_secs(45),
         });
         assert_eq!(launchd::plist_env_value(&no_env, SERVICE_CONFIG_ENV), None);
     }
@@ -3852,6 +3856,7 @@ mod tests {
             args: vec!["server".to_string()],
             env: Vec::new(),
             log_path: PathBuf::from("/Users/u/Library/Logs/teamproxy/claude.log"),
+            stop_grace: Duration::from_secs(45),
         });
         // 63 = 0o077: everything the job creates (incl. a recreated log) is owner-only.
         assert!(plist.contains("    <key>Umask</key>\n    <integer>63</integer>\n"), "{plist}");
@@ -3859,6 +3864,31 @@ mod tests {
         let umask = plist.find("<key>Umask</key>").unwrap();
         assert!(umask > plist.find("<key>KeepAlive</key>").unwrap());
         assert!(umask < plist.rfind("</dict>").unwrap());
+    }
+
+    /// launchd kills a stopped job after `ExitTimeOut` (20s without the key): the plist gives the
+    /// server its whole stop grace, and stopping the service waits for exactly that long.
+    #[test]
+    fn plist_gives_the_server_its_stop_grace_before_launchd_kills_it() {
+        let mut config = ServiceConfig {
+            pool: "claude".to_string(),
+            label: "com.teamproxy.claude".to_string(),
+            program: PathBuf::from("/bin/teamproxy"),
+            args: vec!["server".to_string()],
+            env: vec![(SERVICE_CONFIG_ENV.to_string(), "/c.json".to_string())],
+            log_path: PathBuf::from("/tmp/l.log"),
+            stop_grace: Duration::from_secs(45),
+        };
+        let plist = launchd::render_plist(&config);
+        assert!(plist.contains("    <key>ExitTimeOut</key>\n    <integer>45</integer>\n"), "{plist}");
+        let key = plist.find("<key>ExitTimeOut</key>").unwrap();
+        assert!(key > plist.find("<key>KeepAlive</key>").unwrap() && key < plist.rfind("</dict>").unwrap());
+        assert_eq!(launchd::exit_wait(Some(&plist)), config.stop_grace);
+        // Never shorter than asked for, and never `0` ("wait forever" to launchd).
+        config.stop_grace = Duration::from_millis(1_500);
+        assert_eq!(launchd::plist_exit_timeout_secs(&launchd::render_plist(&config)), Some(2));
+        config.stop_grace = Duration::ZERO;
+        assert_eq!(launchd::plist_exit_timeout_secs(&launchd::render_plist(&config)), Some(1));
     }
 
     #[test]

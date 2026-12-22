@@ -34,6 +34,15 @@ const POLL_INTERVAL: Duration = Duration::from_millis(150);
 /// The synchronous `POST /teamclaude/accounts/sync` call.
 const HTTP_SYNC_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// How long a stopped server gets before it may be killed, whoever stops it: its request drain
+/// plus the time [`crate::ProxyHandle::shutdown`] takes to bring rotated tokens to disk. A kill
+/// inside this window can log accounts out. Every Unix stop uses this one value: `stop`,
+/// `restart` (daemon, OS service or supervised), a daemon that never became ready, and the
+/// `ExitTimeOut` of the launchd plist (systemd's default of 90s is longer). A server that ends
+/// sooner is never waited for.
+pub const SERVER_STOP_GRACE: Duration =
+    UPGRADE_DRAIN_TIMEOUT.saturating_add(crate::proxy::TOKEN_SAVE_SHUTDOWN_WAIT);
+
 // ── Errors ───────────────────────────────────────────────────────────────
 
 /// Why a lifecycle action failed. `Display` is the Korean message shown to the user.
@@ -162,8 +171,9 @@ pub trait SpawnedServer: Send {
     fn pid(&self) -> Option<u32>;
     /// Let it run on after this call (the exit is still reaped).
     fn detach(self: Box<Self>);
-    /// Kill it if it is still alive, and reap it; `Some(pid)` when it was killed. Only this
-    /// handle's own unreaped child is touched, so the pid can never name a reused process.
+    /// Stop it if it is still alive ([`SERVER_STOP_GRACE`] like any other server), and reap it;
+    /// `Some(pid)` when it was stopped. Only this handle's own unreaped child is touched, so the
+    /// pid can never name a reused process. Blocks until it is gone.
     fn terminate(&mut self) -> Option<u32>;
 }
 
@@ -172,7 +182,8 @@ pub trait SpawnedServer: Send {
 pub trait LifecycleOps: Send + Sync {
     /// Alive and matching `id` (start token + command line), without signalling.
     fn identity_matches(&self, id: &ProcessIdentity) -> bool;
-    /// Terminate a process after re-checking `id`; `Ok(false)` when it was already gone.
+    /// Terminate a process after re-checking `id`, with the full [`SERVER_STOP_GRACE`];
+    /// `Ok(false)` when it was already gone.
     fn terminate_verified(&self, id: &ProcessIdentity) -> anyhow::Result<bool>;
     /// Terminate a process after re-checking `id`, waiting up to `grace` after SIGTERM before
     /// escalating to SIGKILL; `Ok(false)` when it was already gone.
@@ -279,9 +290,12 @@ impl SpawnedServer for SystemChild {
         if !matches!(self.child.try_wait(), Ok(None)) {
             return None;
         }
-        let killed = self.child.kill().is_ok();
+        let id = ProcessIdentity { pid: self.child.id(), start_token: None, command_contains: None };
+        // A server that came up without being recognised as ready may be refreshing tokens.
+        let stopped = teamproxy_platform::terminate_verified_process_with_grace(&id, SERVER_STOP_GRACE).is_ok()
+            || self.child.kill().is_ok();
         let _ = self.child.wait();
-        killed.then(|| self.child.id())
+        stopped.then_some(id.pid)
     }
 }
 
@@ -290,7 +304,7 @@ impl LifecycleOps for SystemOps {
         teamproxy_platform::process_identity_matches(id)
     }
     fn terminate_verified(&self, id: &ProcessIdentity) -> anyhow::Result<bool> {
-        teamproxy_platform::terminate_verified_process(id)
+        self.terminate_verified_graceful(id, SERVER_STOP_GRACE)
     }
     fn terminate_verified_graceful(
         &self,
@@ -424,6 +438,7 @@ pub fn service_config_for(
             ),
         ],
         log_path: server_log_path(pool),
+        stop_grace: SERVER_STOP_GRACE,
     }
 }
 
@@ -769,6 +784,20 @@ pub async fn stop_local_server_with(
     config_path: &Path,
     port: u16,
 ) -> Result<StopReport, LifecycleError> {
+    let timeouts = load_config(config_path)
+        .ok()
+        .flatten()
+        .map_or_else(LifecycleTimeouts::default, |cfg| LifecycleTimeouts::for_config(&cfg));
+    stop_server(ops, pool, config_path, port, timeouts).await
+}
+
+async fn stop_server(
+    ops: &SharedOps,
+    pool: PoolKind,
+    config_path: &Path,
+    port: u16,
+    timeouts: LifecycleTimeouts,
+) -> Result<StopReport, LifecycleError> {
     let state = read_server_state(config_path);
     let verified_state = verified_server_state(ops, config_path).await;
     let own = ownership(ops, pool, config_path, verified_state.as_ref()).await?;
@@ -799,17 +828,9 @@ pub async fn stop_local_server_with(
 
     // 3. The recorded process, only after it proves its identity (a reused pid never matches).
     if let Some(state) = state {
-        if let Some(id) = state_identity(&state) {
-            report.pid_terminated = blocking(ops, move |o| {
-                if o.identity_matches(&id) {
-                    o.terminate_verified(&id)
-                } else {
-                    Ok(false)
-                }
-            })
+        report.pid_terminated = terminate_recorded_server(ops, &state, timeouts)
             .await?
             .map_err(|e| os_err("서버 프로세스 중지 실패", e))?;
-        }
         // Stopped, already gone, or not ours: the record is stale either way.
         clear_server_state(config_path);
     }
@@ -822,12 +843,36 @@ pub async fn stop_local_server_with(
     Ok(report)
 }
 
+/// Signal the process `state` records — only after it proves its identity (a reused pid never
+/// matches) — and wait for it to end within [`LifecycleTimeouts::supervisor_drain_grace`]; `true`
+/// when it was stopped. The one way a server process is ended, whether nothing or a supervisor
+/// brings it back.
+async fn terminate_recorded_server(
+    ops: &SharedOps,
+    state: &ServerStateFile,
+    timeouts: LifecycleTimeouts,
+) -> Result<anyhow::Result<bool>, LifecycleError> {
+    let Some(id) = state_identity(state) else {
+        return Ok(Ok(false));
+    };
+    let grace = timeouts.supervisor_drain_grace();
+    blocking(ops, move |o| {
+        if o.identity_matches(&id) {
+            o.terminate_verified_graceful(&id, grace)
+        } else {
+            Ok(false)
+        }
+    })
+    .await
+}
+
 // ── Restart ──────────────────────────────────────────────────────────────
 
 /// Wait limits for restart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LifecycleTimeouts {
-    /// For the old server to release its port.
+    /// For the port to be released once the old server process has ended (its end itself is
+    /// waited for in [`LifecycleTimeouts::supervisor_drain_grace`]).
     pub stop: Duration,
     /// For the new server to come up.
     pub ready: Duration,
@@ -852,18 +897,14 @@ impl LifecycleTimeouts {
         }
     }
 
-    /// Graceful SIGTERM drain budget for Phase 1 of a [`RestartPlan::Supervisor`] restart.
-    ///
-    /// Production waits sum the server's in-flight request drain budget
-    /// ([`UPGRADE_DRAIN_TIMEOUT`]) and its post-drain rotated refresh-token persistence budget
-    /// ([`crate::proxy::TOKEN_SAVE_SHUTDOWN_WAIT`]) so SIGKILL cannot cut off an in-flight token
-    /// save; a shorter test-hook limit (`lifecycleWaitMs` below the default stop wait) is
-    /// honoured as-is.
+    /// How long a signalled server process gets before SIGKILL, on a plain stop as on a restart:
+    /// [`SERVER_STOP_GRACE`], or a shorter test-hook limit (`lifecycleWaitMs` below the default
+    /// stop wait) as-is.
     pub fn supervisor_drain_grace(&self) -> Duration {
         if self.stop < Self::default().stop {
             self.stop
         } else {
-            UPGRADE_DRAIN_TIMEOUT.saturating_add(crate::proxy::TOKEN_SAVE_SHUTDOWN_WAIT)
+            SERVER_STOP_GRACE
         }
     }
 
@@ -1011,8 +1052,8 @@ async fn spawn_and_wait_daemon(
     .await;
     if let Err(e @ LifecycleError::NotReady { .. }) = ready {
         // A daemon that never came up must not linger as an orphan holding the port
-        // (or coming up later behind a reported failure): kill the child we spawned.
-        if let Some(pid) = child.terminate() {
+        // (or coming up later behind a reported failure): stop the child we spawned.
+        if let Some(pid) = blocking(ops, move |_| child.terminate()).await? {
             if read_server_state(config_path).is_some_and(|s| s.pid == pid) {
                 clear_server_state(config_path);
             }
@@ -1100,24 +1141,12 @@ async fn launch_local_server(
         RestartPlan::Supervisor => {
             if intent == LaunchIntent::Restart {
                 if let Some(old_state) = verified_state {
-                    // Phase 1: signal the old process and let it complete its graceful drain
-                    // before escalating to SIGKILL (instead of the 2s cutoff of `terminate_verified`).
+                    // Phase 1: signal the old process and let it complete its graceful drain.
                     let old_pid = old_state.pid;
                     let old_token = old_state.start_token.clone();
-                    let drain_grace = timeouts.supervisor_drain_grace();
-                    let terminated = if let Some(id) = state_identity(&old_state) {
-                        blocking(ops, move |o| {
-                            if o.identity_matches(&id) {
-                                o.terminate_verified_graceful(&id, drain_grace)
-                            } else {
-                                Ok(false)
-                            }
-                        })
+                    let terminated = terminate_recorded_server(ops, &old_state, timeouts)
                         .await?
-                        .map_err(|e| os_err("감독 중인 서버 종료 요청 실패", e))?
-                    } else {
-                        false
-                    };
+                        .map_err(|e| os_err("감독 중인 서버 종료 요청 실패", e))?;
                     // Drop the old record only if the supervisor has not already replaced it.
                     if read_server_state(config_path).is_some_and(|s| {
                         s.pid == old_pid && s.start_token == old_token
@@ -1157,7 +1186,7 @@ async fn launch_local_server(
         }
         RestartPlan::Daemon => {
             if intent == LaunchIntent::Restart {
-                report.stopped = Some(stop_local_server_with(ops, pool, config_path, port).await?);
+                report.stopped = Some(stop_server(ops, pool, config_path, port, timeouts).await?);
                 wait_until_server_down_with(ops, config_path, port, timeouts.stop).await?;
             }
             report.port = spawn_and_wait_daemon(ops, pool, config_path, new_port, launch, timeouts.ready).await?;
@@ -1719,7 +1748,7 @@ mod tests {
         let r = stop_local_server_with(&ops, PoolKind::Anthropic, &cfg, port).await.unwrap();
         assert!(r.stopped && r.pid_terminated && r.service.is_none());
         assert_eq!(r.pid, Some(31));
-        assert_eq!(fake.calls(), ["detect_legacy", "terminate 31"]);
+        assert_eq!(fake.calls(), ["detect_legacy", "terminate_graceful 31"]);
         assert!(read_server_state(&cfg).is_none());
         // Its listener is closed (a probe of the freed port could meet another test's server).
         assert!(!fake.servers.lock().unwrap().contains_key(&31));
@@ -1739,6 +1768,31 @@ mod tests {
         assert!(stop_local_server_with(&ops, PoolKind::Anthropic, &cfg, port).await.unwrap().pid_terminated);
         let grace = UPGRADE_DRAIN_TIMEOUT.saturating_add(crate::proxy::TOKEN_SAVE_SHUTDOWN_WAIT);
         assert_eq!(*fake.graceful_terminates.lock().unwrap(), vec![(32, grace)]);
+    }
+
+    /// A daemon restart and the installed service definition carry the same grace as a stop; a
+    /// config with a short `lifecycleWaitMs` (test hook) bounds the stop too.
+    #[tokio::test]
+    async fn lifecycle_every_stop_uses_the_one_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_port = reserved_port();
+        let new_port = reserved_port();
+        let cfg = write_config(dir.path(), new_port, false);
+        let (fake, ops) = fake_ops(Fake { default_config: dir.path().join("default.json"), ..Fake::default() });
+        fake.add_server(33, Some(listen(old_port)));
+        record_state(&cfg, 33, old_port);
+        *fake.start_as.lock().unwrap() = Some((cfg.clone(), 34, new_port));
+        let launch = ServerLaunch::new("/bin/tp");
+        restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, old_port, &launch, PATIENT).await.unwrap();
+        assert_eq!(*fake.graceful_terminates.lock().unwrap(), vec![(33, SERVER_STOP_GRACE)]);
+        let service = service_config_for(PoolKind::Anthropic, "l".into(), launch.cli_bin.clone(), &cfg);
+        assert_eq!(service.stop_grace, SERVER_STOP_GRACE);
+
+        let mut hooked = load_config(&cfg).unwrap().unwrap();
+        hooked.lifecycle_wait_ms = Some(NEVER_HAPPENS.as_millis() as u64);
+        std::fs::write(&cfg, serde_json::to_string(&hooked).unwrap()).unwrap();
+        assert!(stop_local_server_with(&ops, PoolKind::Anthropic, &cfg, new_port).await.unwrap().pid_terminated);
+        assert_eq!(fake.graceful_terminates.lock().unwrap().last(), Some(&(34, NEVER_HAPPENS)));
     }
 
     #[tokio::test]
@@ -1780,7 +1834,7 @@ mod tests {
         let r = stop_local_server_with(&ops, PoolKind::Anthropic, &cfg, port).await.unwrap();
         assert!(r.stopped && r.pid_terminated && r.service.is_none());
         assert_eq!(r.legacy_stopped.len(), 1);
-        assert_eq!(fake.calls(), ["detect_legacy", "stop_legacy", "terminate 200"]);
+        assert_eq!(fake.calls(), ["detect_legacy", "stop_legacy", "terminate_graceful 200"]);
         assert!(read_server_state(&cfg).is_none());
     }
 
@@ -1802,7 +1856,7 @@ mod tests {
 
             let r = stop_local_server_with(&ops, PoolKind::Anthropic, &cfg, port).await.unwrap();
             assert!(r.stopped && r.pid_terminated && r.legacy_stopped.is_empty());
-            assert_eq!(fake.calls(), ["detect_legacy", "terminate 200"]);
+            assert_eq!(fake.calls(), ["detect_legacy", "terminate_graceful 200"]);
         }
     }
 
@@ -1893,7 +1947,7 @@ mod tests {
         assert_eq!(r.port, new_port, "the new server binds the configured port");
         assert!(r.stopped.as_ref().is_some_and(|s| s.pid_terminated));
         let spawn = format!("spawn claude server --config {}", cfg.display());
-        assert_eq!(fake.calls(), ["terminate 81", spawn.as_str()]);
+        assert_eq!(fake.calls(), ["terminate_graceful 81", spawn.as_str()]);
         // The old listener is closed (the restart waited for its port to go down).
         assert!(!fake.servers.lock().unwrap().contains_key(&81));
         assert_eq!(read_server_state(&cfg).map(|s| s.pid), Some(82));

@@ -575,7 +575,8 @@ pub struct ProxyHandle {
 
 /// Delay before retrying a refreshed-token save that failed.
 const TOKEN_SAVE_RETRY_MS: u64 = 60_000;
-/// How long shutdown waits for in-flight refreshed-token saves (the config lock times out at 30s).
+/// How long shutdown waits, once requests are drained, for running token refreshes and
+/// reset-credit redemptions and their saves together (the config lock times out at 30s).
 pub const TOKEN_SAVE_SHUTDOWN_WAIT: Duration = Duration::from_secs(35);
 
 /// Persists every successful OAuth refresh to the config file. Rotating providers (xAI, Codex)
@@ -1101,16 +1102,24 @@ impl ProxyHandle {
         if let Some(lane) = self.shared.cursor_lane.as_ref() {
             lane.kill_live_agents();
         }
-        for h in self.join_handles.drain(..) {
-            let _ = h.await;
-        }
-        // A refreshed token rotated just before shutdown must reach disk before a restart reloads it.
+        // One limit for everything after the drain, so the whole shutdown stays inside the grace
+        // whoever stops this process gives it (`crate::lifecycle::SERVER_STOP_GRACE`).
         let save_deadline = tokio::time::Instant::now() + TOKEN_SAVE_SHUTDOWN_WAIT;
-        while self.token_saves_pending.load(Ordering::Acquire) > 0
+        for h in self.join_handles.drain(..) {
+            let _ = tokio::time::timeout_at(save_deadline, h).await;
+        }
+        // A token rotated by a refresh that is still running, or not on disk yet, must reach disk
+        // before a restart reloads it. Read the running work first: a refresh schedules its save
+        // before it leaves that count.
+        while (self.account_manager.running_work() > 0
+            || self.token_saves_pending.load(Ordering::Acquire) > 0)
             && tokio::time::Instant::now() < save_deadline
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        // The background loop wrote its last snapshot when it stopped: keep the ledger of a
+        // reset credit redeemed since.
+        self.shared.warmup.flush_quota_snapshot().await;
         // Only the process that claimed the state file may remove it, and only while it is still
         // ours: a server that lost the port race, or one whose file a newer run already replaced,
         // must not strip the live server's discovery record.
@@ -4693,7 +4702,7 @@ async fn redeem_reset_credit(
         .redeem_codex_reset_credit(
             account_id,
             eligibility,
-            |acct| async move {
+            move |acct| async move {
                 consume_codex_reset_credit(
                     &acct.credential,
                     acct.account_id.as_deref(),
@@ -4703,7 +4712,7 @@ async fn redeem_reset_credit(
                 )
                 .await
             },
-            || warmup.save_quota_snapshot_now(),
+            move || warmup.save_quota_snapshot_now(),
         )
         .await
 }

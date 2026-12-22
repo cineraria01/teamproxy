@@ -35,7 +35,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -731,7 +731,7 @@ pub struct ResetCreditRedeemResult {
 /// Per-account single-flight slot for reset-credit redemption.
 #[derive(Default)]
 struct ResetCreditFlight {
-    lock: tokio::sync::Mutex<()>,
+    lock: Arc<tokio::sync::Mutex<()>>,
     generation: AtomicU64,
     last: Mutex<Option<ResetCreditRedeemResult>>,
 }
@@ -757,6 +757,34 @@ pub struct AccountManager {
     agy_recover_lock: Arc<tokio::sync::Mutex<()>>,
     reset_credit_flights: Arc<Mutex<HashMap<u64, Arc<ResetCreditFlight>>>>,
     sweep_in_flight: Arc<AtomicBool>,
+    /// Tasks started by [`AccountManager::run_to_end`] that have not ended yet.
+    running_work: Arc<AtomicUsize>,
+}
+
+/// Counts one [`AccountManager::run_to_end`] task until it ends in any way (finished, panicked
+/// or cancelled).
+struct RunningWork(Arc<AtomicUsize>);
+
+impl RunningWork {
+    fn begin(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(count.clone())
+    }
+}
+
+impl Drop for RunningWork {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// What one token refresh starts from (see `AccountManager::plan_refresh`).
+struct RefreshJob {
+    account_id: u64,
+    provider: PoolKind,
+    refresh_token: String,
+    prev_cred: String,
+    endpoints: RefreshEndpoints,
 }
 
 /// State lock that hands metadata events queued during the critical section to the
@@ -905,7 +933,38 @@ impl AccountManager {
             agy_recover_lock: Arc::new(tokio::sync::Mutex::new(())),
             reset_credit_flights: Arc::new(Mutex::new(HashMap::new())),
             sweep_in_flight: Arc::new(AtomicBool::new(false)),
+            running_work: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// The one place that runs work which must not end with its caller: a token refresh and a
+    /// reset-credit redemption. Once the endpoint has been asked, its answer (a rotated refresh
+    /// token, a spent credit) exists nowhere else, so `work` gets its own task and the caller —
+    /// an HTTP client that may hang up — only waits for the result. `work` owns whatever lock
+    /// serializes it: the lock is freed when the task ends in any way, a panic included (which
+    /// then continues in the caller). `None` only when the runtime itself stopped the task.
+    async fn run_to_end<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = T> + Send + 'static,
+    ) -> Option<T> {
+        let running = RunningWork::begin(&self.running_work);
+        let task = tokio::spawn(async move {
+            let _running = running;
+            work.await
+        });
+        match task.await {
+            Ok(out) => Some(out),
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(_) => None,
+        }
+    }
+
+    /// How many token refreshes and reset-credit redemptions are still running, whether or not
+    /// anyone waits for them. A refresh has handed its tokens to the `on_token_refresh` hook
+    /// before it leaves this count, so a shutdown that reads this first and the pending saves
+    /// second never sees both at zero in between.
+    pub fn running_work(&self) -> usize {
+        self.running_work.load(Ordering::Acquire)
     }
 
     fn lock_state(&self) -> StateGuard<'_> {
@@ -2586,7 +2645,8 @@ impl AccountManager {
     /// redemption's result); `None` is the operator path (no guards). Order: refresh the token,
     /// refuse an unusable credential (`token_refresh_failed`), stamp the durable "pending" intent
     /// and call `on_ledger`, `consume` with the fresh credential, fold the outcome in and call
-    /// `on_ledger` again. Returns `None` when no attempt was made.
+    /// `on_ledger` again. Returns `None` when no attempt was made. A redemption the leader was
+    /// cleared for runs to its end even when every caller is dropped (`run_to_end`).
     pub async fn redeem_codex_reset_credit<C, CF, L>(
         &self,
         account_id: u64,
@@ -2595,16 +2655,16 @@ impl AccountManager {
         on_ledger: L,
     ) -> Option<ResetCreditRedeemResult>
     where
-        C: FnOnce(AcquiredAccount) -> CF,
-        CF: Future<Output = ResetCreditOutcome>,
-        L: Fn(),
+        C: FnOnce(AcquiredAccount) -> CF + Send + 'static,
+        CF: Future<Output = ResetCreditOutcome> + Send + 'static,
+        L: Fn() + Send + 'static,
     {
         if self.pool_kind() != PoolKind::Codex {
             return None;
         }
         let flight = self.reset_credit_flight(account_id);
         let generation_before = flight.generation.load(Ordering::Acquire);
-        let guard = match flight.lock.try_lock() {
+        let guard = match flight.lock.clone().try_lock_owned() {
             Ok(g) => g,
             Err(_) => {
                 // Joinable in-flight redemption: only the request-side guards apply.
@@ -2613,7 +2673,7 @@ impl AccountManager {
                     let now = now_ms();
                     st.reset_credit_eligibility(account_id, elig, true, now).ok()?;
                 }
-                let g = flight.lock.lock().await;
+                let g = flight.lock.clone().lock_owned().await;
                 if flight.generation.load(Ordering::Acquire) != generation_before {
                     let shared = flight.last.lock().unwrap().clone();
                     if let Some(mut r) = shared {
@@ -2636,6 +2696,31 @@ impl AccountManager {
                 st.reset_credit_eligibility(account_id, elig, false, now).ok()?;
             }
         }
+        let this = self.clone();
+        self.run_to_end(async move {
+            let result = this.redeem_holding_flight(account_id, consume, on_ledger).await?;
+            *flight.last.lock().unwrap() = Some(result.clone());
+            flight.generation.fetch_add(1, Ordering::AcqRel);
+            drop(guard);
+            Some(result)
+        })
+        .await
+        .flatten()
+    }
+
+    /// The redemption itself, from the token refresh to the recorded outcome; its task holds the
+    /// account's flight lock.
+    async fn redeem_holding_flight<C, CF, L>(
+        &self,
+        account_id: u64,
+        consume: C,
+        on_ledger: L,
+    ) -> Option<ResetCreditRedeemResult>
+    where
+        C: FnOnce(AcquiredAccount) -> CF,
+        CF: Future<Output = ResetCreditOutcome>,
+        L: Fn(),
+    {
         let _ = self.ensure_token_fresh(account_id, false).await;
         let acct = {
             let mut st = self.lock_state();
@@ -2654,7 +2739,7 @@ impl AccountManager {
                 Err((a.status, a.name.clone()))
             }
         };
-        let result = match acct {
+        Some(match acct {
             Err((status, name)) => {
                 let outcome = ResetCreditOutcome {
                     ok: false,
@@ -2704,11 +2789,7 @@ impl AccountManager {
                     joined: false,
                 }
             }
-        };
-        *flight.last.lock().unwrap() = Some(result.clone());
-        flight.generation.fetch_add(1, Ordering::AcqRel);
-        drop(guard);
-        Some(result)
+        })
     }
 
     pub fn mark_reset_credit_pending(&self, account_id: u64) {
@@ -2806,9 +2887,8 @@ impl AccountManager {
         account_id: u64,
         force: bool,
     ) -> Result<Option<RefreshedTokens>, RefreshError> {
-        let lock = self.refresh_lock(account_id);
-        let _guard = lock.lock().await;
-        self.refresh_holding_lock(account_id, force).await
+        let guard = self.refresh_lock(account_id).lock_owned().await;
+        self.refresh_holding_lock(guard, account_id, force).await
     }
 
     /// Forced refresh after an upstream 401, coalesced across concurrent 401s on one account.
@@ -2822,8 +2902,7 @@ impl AccountManager {
         account_id: u64,
         failed_credential: &str,
     ) -> Result<Option<RefreshedTokens>, RefreshError> {
-        let lock = self.refresh_lock(account_id);
-        let _guard = lock.lock().await;
+        let guard = self.refresh_lock(account_id).lock_owned().await;
         {
             let st = self.lock_state();
             let Some(a) = st.account_by_id(account_id) else {
@@ -2833,52 +2912,71 @@ impl AccountManager {
                 return Ok(Some(live_tokens(a)));
             }
         }
-        self.refresh_holding_lock(account_id, true).await
+        self.refresh_holding_lock(guard, account_id, true).await
     }
 
-    /// The refresh itself; the caller holds the account's refresh lock.
+    /// Refresh the account if it is due, holding its refresh lock (`guard`) until the refresh
+    /// has ended. The refresh itself runs in its own task (`run_to_end`): a caller dropped
+    /// mid-refresh leaves it running, and the next caller waits on the lock for its result.
     async fn refresh_holding_lock(
         &self,
+        guard: tokio::sync::OwnedMutexGuard<()>,
         account_id: u64,
         force: bool,
     ) -> Result<Option<RefreshedTokens>, RefreshError> {
-        let (provider, account_type, refresh_token, prev_cred, endpoints) = {
-            let mut st = self.lock_state();
-            let now = now_ms();
-            let Some(a) = st.account_by_id_mut(account_id) else {
-                return Ok(None);
-            };
-            if a.account_type != "oauth" {
-                return Ok(None);
-            }
-            if a.provider == PoolKind::Cursor {
-                if a.status != AccountStatus::Error
-                    && a.expires_at
-                        .and_then(|e| normalize_expires_at(Some(e)))
-                        .is_some_and(|e| now >= e)
-                {
-                    st.mark_auth_error_by_id(account_id, "refresh-failed", now);
-                }
-                return Ok(None);
-            }
-            let Some(rt) = a.refresh_token.clone().filter(|s| !s.is_empty()) else {
-                return Ok(None);
-            };
-            if !force && !is_token_expiring_soon(a.expires_at, 5 * 60 * 1000) {
-                return Ok(None);
-            }
-            (
-                a.provider,
-                a.account_type.clone(),
-                rt,
-                a.credential.clone(),
-                st.endpoints.clone(),
-            )
-        };
-        if account_type != "oauth" {
+        let Some(job) = self.plan_refresh(account_id, force) else {
             return Ok(None);
-        }
+        };
+        let this = self.clone();
+        self.run_to_end(async move {
+            let _guard = guard;
+            this.run_refresh(job).await
+        })
+        .await
+        .unwrap_or_else(|| Err(RefreshError::new("token refresh stopped with the runtime")))
+    }
 
+    /// Whether the account needs a refresh now (`None` = nothing to refresh), and from what.
+    fn plan_refresh(&self, account_id: u64, force: bool) -> Option<RefreshJob> {
+        let mut st = self.lock_state();
+        let now = now_ms();
+        let a = st.account_by_id_mut(account_id)?;
+        if a.account_type != "oauth" {
+            return None;
+        }
+        if a.provider == PoolKind::Cursor {
+            if a.status != AccountStatus::Error
+                && a.expires_at
+                    .and_then(|e| normalize_expires_at(Some(e)))
+                    .is_some_and(|e| now >= e)
+            {
+                st.mark_auth_error_by_id(account_id, "refresh-failed", now);
+            }
+            return None;
+        }
+        let refresh_token = a.refresh_token.clone().filter(|s| !s.is_empty())?;
+        if !force && !is_token_expiring_soon(a.expires_at, 5 * 60 * 1000) {
+            return None;
+        }
+        Some(RefreshJob {
+            account_id,
+            provider: a.provider,
+            refresh_token,
+            prev_cred: a.credential.clone(),
+            endpoints: st.endpoints.clone(),
+        })
+    }
+
+    /// The refresh itself: ask the token endpoint, record the answer in memory and hand it to the
+    /// `on_token_refresh` hook. Runs only inside [`Self::run_to_end`].
+    async fn run_refresh(&self, job: RefreshJob) -> Result<Option<RefreshedTokens>, RefreshError> {
+        let RefreshJob {
+            account_id,
+            provider,
+            refresh_token,
+            prev_cred,
+            endpoints,
+        } = job;
         let res = match provider {
             PoolKind::Anthropic => {
                 refresh_access_token(&refresh_token, endpoints.anthropic_token_url.as_deref()).await
@@ -5746,7 +5844,7 @@ impl ManagerState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use teamproxy_testkit::{never_finishes, wait_until, wait_until_blocking, HANG_GUARD};
+    use teamproxy_testkit::{never_finishes, wait_until, wait_until_blocking, within, HANG_GUARD};
 
     /// Queue wait for an acquire the test releases a slot for: generous, so it never times out.
     const QUEUED_MS: u64 = HANG_GUARD.as_millis() as u64;
@@ -7571,7 +7669,7 @@ mod tests {
                         cfg: &cfg,
                         model: None,
                     }),
-                    |acct| {
+                    move |acct| {
                         let consumed = consumed.clone();
                         async move {
                             assert_eq!(acct.credential, "tok-a");
@@ -7786,6 +7884,48 @@ mod tests {
         assert!(am.ensure_token_fresh_if_matching(id, "at-2").await.is_err());
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         server.abort();
+    }
+
+    /// A refresh or redemption that panics ends for good: its caller sees the panic, and neither
+    /// the account's lock nor the count a shutdown waits on outlives it.
+    #[tokio::test]
+    async fn a_panicking_refresh_or_redemption_never_locks_the_account() {
+        let handler: TokenHandler = Arc::new(|rt: &str| {
+            let n: u32 = rt.trim_start_matches("rt-").parse().unwrap();
+            (200, format!(r#"{{"access_token":"at-{0}","refresh_token":"rt-{0}","expires_in":3600}}"#, n + 1))
+        });
+        let (url, _hits, server) = spawn_token_server(handler).await;
+        let am = grok_manager(
+            Some(&url),
+            vec![make_grok_account("grok-1", "at-1", "rt-1", now_ms() + 3_600_000)],
+        );
+        let id = ids_of(&am)[0];
+        am.on_token_refresh(|_| panic!("persister bug"));
+        let panicked = tokio::spawn({
+            let am = am.clone();
+            async move { am.ensure_token_fresh(id, true).await }
+        });
+        assert!(within("the panicking refresh", panicked).await.unwrap_err().is_panic());
+        assert_eq!(am.running_work(), 0);
+        am.on_token_refresh(|_| {});
+        let next = within("the refresh after a panic", am.ensure_token_fresh(id, true)).await;
+        assert_eq!(next.unwrap().unwrap().refresh_token.as_deref(), Some("rt-3"));
+        server.abort();
+
+        let am = manager(PoolKind::Codex, vec![acct("codex", "a")]);
+        let id = ids_of(&am)[0];
+        let panicked = tokio::spawn({
+            let am = am.clone();
+            async move { am.redeem_codex_reset_credit(id, None, |_| async { panic!("client bug") }, || {}).await }
+        });
+        assert!(within("the panicking redemption", panicked).await.unwrap_err().is_panic());
+        assert_eq!(am.running_work(), 0);
+        let next = within(
+            "the redemption after a panic",
+            am.redeem_codex_reset_credit(id, None, |_| async { reset_outcome("reset") }, || {}),
+        )
+        .await;
+        assert!(next.is_some_and(|r| r.reset && !r.joined));
     }
 
     #[test]

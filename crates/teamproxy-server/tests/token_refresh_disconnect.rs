@@ -15,7 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use teamproxy_core::account_manager::AccountManager;
 use teamproxy_core::codex_reset_credits::ResetCreditOutcome;
-use teamproxy_core::config::{load_config, now_ms, save_config_atomic, AccountConfig, PoolKind, TeamProxyConfig};
+use teamproxy_core::config::{
+    get_quota_cache_path, load_config, now_ms, save_config_atomic, AccountConfig, PoolKind, TeamProxyConfig,
+};
 use teamproxy_core::tls::build_http_client;
 use teamproxy_server::start_proxy_server;
 use teamproxy_testkit::{never_finishes, wait_until, within, HANG_GUARD};
@@ -231,6 +233,45 @@ async fn shutdown_waits_for_a_running_refresh_and_saves_its_token() {
     within("shutdown after the refresh ended", shutdown).await.unwrap();
     assert_eq!(disk_refresh_token(&path).as_deref(), Some("rt-2"));
     client.abort();
+}
+
+/// A credit spent while the server stops is on disk when it has stopped: the next run must not
+/// spend another one on the same account.
+#[tokio::test]
+async fn shutdown_waits_for_a_running_redemption_and_saves_its_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Codex);
+    cfg.shared_byok_config = Some(dir.path().join("teamproxy-byok.json").to_string_lossy().to_string());
+    cfg.proxy.port = 0;
+    cfg.proxy.host = Some("127.0.0.1".to_string());
+    cfg.active_warmup = Some(false);
+    cfg.accounts = vec![account("codex", now_ms() + 24 * 3_600_000)];
+    let path = dir.path().join("teamcodex.json");
+    save_config_atomic(&path, &cfg).unwrap();
+    let proxy = start_proxy_server(cfg, Some(path.clone()), false).await.unwrap();
+    let am = proxy.account_manager.clone();
+    let id = am.list_all_accounts()[0].id;
+    let gate = Arc::new(Semaphore::new(0));
+    let held = gate.clone();
+    let consume = move |_| async move {
+        let _permit = held.acquire().await.unwrap();
+        ResetCreditOutcome {
+            ok: true,
+            code: "reset".to_string(),
+            windows_reset: Some(1),
+            status: Some(200),
+            redeem_request_id: "r-1".to_string(),
+            error: None,
+        }
+    };
+    never_finishes("a redemption behind a held answer", am.redeem_codex_reset_credit(id, None, consume, || {})).await;
+
+    let mut shutdown = tokio::spawn(proxy.shutdown(Duration::ZERO));
+    never_finishes("shutdown while a redemption is running", &mut shutdown).await;
+    gate.add_permits(1);
+    within("shutdown after the redemption ended", shutdown).await.unwrap();
+    let saved: Value = serde_json::from_slice(&std::fs::read(get_quota_cache_path(&path)).unwrap()).unwrap();
+    assert_eq!(saved["accounts"][0]["quota"]["codexResetCreditLastOutcome"], "reset", "{saved}");
 }
 
 #[tokio::test]

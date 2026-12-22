@@ -24,6 +24,7 @@ pub const SUPERVISOR_RESTART_INTERVAL: Duration =
     Duration::from_secs(crate::launchd::LAUNCHD_THROTTLE_INTERVAL_SECS);
 
 const TERMINATE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How long a process that got SIGKILL has to disappear.
 const DEFAULT_TERMINATE_GRACE: Duration = Duration::from_secs(2);
 const SIGKILL_CONFIRM_POLLS: usize = 40;
 
@@ -190,7 +191,8 @@ impl LaunchdEnv for RealLaunchd {
     }
 
     fn wait_exit(&mut self, label: &str, pid: u32, timeout: Duration) -> Result<()> {
-        let deadline = Instant::now() + timeout;
+        // At `timeout` launchd sends SIGKILL: leave that kill the time to take effect.
+        let deadline = Instant::now() + timeout + DEFAULT_TERMINATE_GRACE;
         while is_process_alive(pid) {
             if Instant::now() >= deadline {
                 return Err(anyhow!(
@@ -556,11 +558,20 @@ pub fn service_definition_problem(_label: &str) -> Option<String> {
 
 pub fn service_restart(config: &ServiceConfig) -> Result<()> {
     let label = config.label.as_str();
-    let domain = gui_domain();
+    let target = format!("{}/{label}", gui_domain());
+    // End the old server within the config's grace first: `kickstart -k` gives it only the
+    // `ExitTimeOut` of the plist launchd has loaded, 20s in one installed before that key was
+    // written. `KeepAlive` brings it back; `kickstart` alone just skips the throttle wait.
+    let pid = launchctl_entries().ok().and_then(|entries| find_entry(&entries, label)?.pid);
+    let stopped = pid.is_some_and(|pid| {
+        let id = ProcessIdentity { pid, start_token: process_start_token(pid), command_contains: None };
+        terminate_verified_process_with_grace(&id, config.stop_grace).unwrap_or(false)
+    });
+    let args: &[&str] = if stopped { &["kickstart", &target] } else { &["kickstart", "-k", &target] };
     let out = Command::new("/bin/launchctl")
-        .args(["kickstart", "-k", &format!("{domain}/{label}")])
+        .args(args)
         .output()
-        .context("launchctl kickstart -k failed")?;
+        .context("launchctl kickstart failed")?;
     if !out.status.success() {
         service_stop(label)?;
         service_start(label)?;
@@ -806,10 +817,6 @@ pub fn terminate_verified_process_with_grace(
                 .and_then(|s| s.code())
         },
     )
-}
-
-pub fn terminate_verified_process(expected: &ProcessIdentity) -> Result<bool> {
-    terminate_verified_process_with_grace(expected, DEFAULT_TERMINATE_GRACE)
 }
 
 pub fn send_sighup(pid: u32) -> Result<bool> {
@@ -2919,6 +2926,7 @@ read -r line || echo "stdin=eof"
             args: vec!["server".into()],
             env: vec![("TEAMCLAUDE_PROVIDER".into(), "anthropic".into())],
             log_path: root.join("logs").join("teamclaude.log"),
+            stop_grace: Duration::from_secs(45),
         }
     }
 

@@ -1227,6 +1227,7 @@ mod tests {
             args: vec!["claude".to_string(), "server".to_string()],
             env: vec![("TEAMCLAUDE_CONFIG".to_string(), r"C:\Users\u\.config\teamclaude.json".to_string())],
             log_path: PathBuf::from(r"C:\Users\u\AppData\Local\teamproxy\logs\claude.log"),
+            stop_grace: std::time::Duration::from_secs(45),
         }
     }
 
@@ -1934,6 +1935,7 @@ if exist \"%LOG%\" for %%F in (\"%LOG%\") do if %%~zF GTR 10485760 move /y \"%LO
                 ("TEAMCLAUDE_PROVIDER".to_string(), "codex".to_string()),
             ],
             log_path: PathBuf::from(r"C:\Users\ciner\AppData\Local\teamproxy\logs\codex.log"),
+            stop_grace: std::time::Duration::from_secs(45),
         }
     }
 
@@ -2469,6 +2471,7 @@ set \"LOG=C:\\Users\\u\\AppData\\Local\\teamproxy\\logs\\gateway.log\"\r\n\
             args: vec!["gateway".to_string(), "server".to_string()],
             env: vec![("TEAMCLAUDE_PROVIDER".to_string(), "gateway".to_string())],
             log_path: PathBuf::from(r"C:\Users\u\AppData\Local\teamproxy\logs\gateway.log"),
+            stop_grace: std::time::Duration::from_secs(45),
         };
         let host = FakeHost::with_files(&[r"C:\Users\u\.local\bin\teamproxy.exe"]);
 

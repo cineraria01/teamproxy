@@ -19,6 +19,7 @@ const SYSTEMD_RESTART_SEC: u64 = 3;
 pub const SUPERVISOR_RESTART_INTERVAL: Duration = Duration::from_secs(SYSTEMD_RESTART_SEC);
 
 const TERMINATE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How long a process that got SIGKILL has to disappear.
 const DEFAULT_TERMINATE_GRACE: Duration = Duration::from_secs(2);
 const SIGKILL_CONFIRM_POLLS: usize = 40;
 
@@ -686,10 +687,6 @@ pub fn terminate_verified_process_with_grace(
                 .and_then(|s| s.code())
         },
     )
-}
-
-pub fn terminate_verified_process(expected: &ProcessIdentity) -> Result<bool> {
-    terminate_verified_process_with_grace(expected, DEFAULT_TERMINATE_GRACE)
 }
 
 pub fn send_sighup(pid: u32) -> Result<bool> {
@@ -1497,6 +1494,7 @@ mod tests {
                 ("TEAMCLAUDE_CONFIG".to_string(), env_value.to_string()),
             ],
             log_path: PathBuf::from("/home/u/.local/state/teamproxy/logs/claude.log"),
+            stop_grace: Duration::from_secs(45),
         }
     }
 
