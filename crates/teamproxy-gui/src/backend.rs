@@ -57,7 +57,7 @@ use teamproxy_core::providers::gateway::{
 use teamproxy_core::providers::grok::{login_grok_device, read_grok_auth_file};
 use teamproxy_core::server_identity::{new_identity_nonce, verify_identity_proof, IDENTITY_PATH};
 use teamproxy_core::auto_update::{applied_marker_path, auto_update_state_path, AutoUpdateGate};
-use teamproxy_core::tls::build_http_client;
+use teamproxy_core::tls::{build_http_client, build_http_client_with_timeouts, HttpTimeouts};
 use teamproxy_core::updater::{
     check_for_update, perform_self_update, ReleaseSourceConfig, SelfUpdateError,
     SelfUpdateOutcome, SelfUpdateTarget, UpdateEvent, UpdateInfo,
@@ -76,7 +76,8 @@ use teamproxy_server::lifecycle::{
     RestartReport, StopReport,
 };
 use teamproxy_server::remote::{
-    new_remote_token, normalize_client_url, remote_call, valid_remote_token,
+    new_remote_token, normalize_client_url, remote_call, valid_remote_token, REMOTE_CALL_TIMEOUT,
+    REMOTE_RELOAD_TIMEOUT,
 };
 use teamproxy_server::upgrade_watcher::{probe_binary_version, VersionProbe};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -3791,31 +3792,119 @@ pub async fn account_remove(pool: PoolKind, n: usize, name: String) -> Result<St
     Ok(format!("계정 \"{name}\"을 제거했습니다 ({}).", saved_suffix(synced)))
 }
 
+/// How long 「사용량 새로고침」 waits for a local server to re-measure every account: the same
+/// 30 seconds as the CLI's `reload`. A remote pool gets [`REMOTE_RELOAD_TIMEOUT`], also like the CLI.
+const LOCAL_RELOAD_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub async fn reload_pool(pool: PoolKind) -> Result<String, String> {
-    let cfg_path = get_config_path(Some(pool));
-    let cfg = load_config(&cfg_path)
+    reload_pool_at(&get_config_path(Some(pool)), pool, LOCAL_RELOAD_TIMEOUT).await
+}
+
+async fn reload_pool_at(
+    cfg_path: &Path,
+    pool: PoolKind,
+    local_limit: Duration,
+) -> Result<String, String> {
+    let cfg = load_config(cfg_path)
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-    let ep = resolve_pool_endpoint(&cfg_path, &cfg).await;
-    let client = local_http_client(8000).ok_or_else(|| "HTTP 클라이언트 생성 실패".to_string())?;
-    let resp = apply_control_auth(
+    let ep = resolve_pool_endpoint(cfg_path, &cfg).await;
+    let limit = if ep.is_remote { REMOTE_RELOAD_TIMEOUT } else { local_limit };
+    let whose = if ep.is_remote { "원격 서버" } else { "로컬 서버" };
+    let client = build_http_client_with_timeouts(
+        HttpTimeouts {
+            connect: Some(limit.min(REMOTE_CALL_TIMEOUT)),
+            read: None,
+            total: Some(limit),
+        },
+        false,
+    )
+    .map_err(|_| "HTTP 클라이언트 생성 실패".to_string())?;
+    let sent = apply_control_auth(
         client.post(format!("{}/teamproxy/reload", ep.base_url)),
         ep.api_key.as_deref(),
     )
     .send()
     .await;
-    match resp {
-        Ok(r) if r.status().is_success() => Ok("사용량·쿼터를 새로고침했습니다.".to_string()),
-        Ok(r) if r.status().as_u16() == 409 => {
-            if !ep.is_remote && sync_running_server(pool, &cfg_path, &cfg).await == SyncOutcome::RestartRequired {
-                return Err(
-                    "실행 중인 서버가 설정 동기화를 받지 않았습니다 — 서버를 재시작하세요.".to_string(),
-                );
-            }
-            Ok("설정 동기화를 완료했습니다 (첫 요청 이후 쿼터 워밍업이 활성화됩니다).".to_string())
+    let resp = match sent {
+        Ok(resp) => resp,
+        // The one offline case: nothing listens on this computer's port.
+        Err(e) if e.is_connect() && !e.is_timeout() && !ep.is_remote => {
+            return Ok("서버가 꺼져 있어 오프라인 설정에서 상태를 다시 읽었습니다.".to_string());
         }
-        _ => Ok("오프라인 설정에서 상태를 다시 읽었습니다.".to_string()),
+        Err(e) => return Err(reload_transport_error(whose, limit, &e)),
+    };
+    let status = resp.status();
+    let raw = resp.bytes().await.map_err(|e| reload_transport_error(whose, limit, &e))?;
+    let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    if status.is_success() {
+        return describe_reload(&body);
     }
+    if status == reqwest::StatusCode::CONFLICT {
+        if !ep.is_remote && sync_running_server(pool, cfg_path, &cfg).await == SyncOutcome::RestartRequired {
+            return Err(
+                "실행 중인 서버가 설정 동기화를 받지 않았습니다 — 서버를 재시작하세요.".to_string(),
+            );
+        }
+        return Ok("설정 동기화를 완료했습니다 (첫 요청 이후 쿼터 워밍업이 활성화됩니다).".to_string());
+    }
+    let hint = if status == reqwest::StatusCode::UNAUTHORIZED && !ep.is_remote {
+        " — 이 설정의 프록시 키로 확인되지 않은 서버입니다. 서버를 재시작하세요."
+    } else {
+        ""
+    };
+    Err(format!(
+        "사용량 새로고침 실패: {whose} HTTP {} · {}{hint}",
+        status.as_u16(),
+        describe_control_error(status.as_u16(), &body)
+    ))
+}
+
+fn reload_transport_error(whose: &str, limit: Duration, e: &reqwest::Error) -> String {
+    // Only the cause, never the full error text (it quotes the address and request details).
+    let cause = if e.is_connect() {
+        "연결 실패".to_string()
+    } else if e.is_timeout() {
+        format!("{}초 안에 답이 없음", limit.as_secs_f64())
+    } else {
+        "응답을 받지 못함".to_string()
+    };
+    format!("사용량 새로고침 실패: {whose} {cause}")
+}
+
+/// What a `200` of `/teamproxy/reload` says: the pass ran, but it may have measured only some of
+/// its accounts, or none (`measured` / `targets` / `unmeasured`), or have broken off (`error`).
+fn describe_reload(body: &Value) -> Result<String, String> {
+    const FAILED: &str = "사용량 새로고침 실패";
+    if let Some(error) = body.get("error").filter(|e| !e.is_null()) {
+        return Err(format!("{FAILED}: {}", error.as_str().map_or_else(|| error.to_string(), str::to_string)));
+    }
+    let count = |key: &str| body.get(key).and_then(Value::as_u64);
+    let (Some(measured), Some(targets)) = (count("measured"), count("targets")) else {
+        return Err(format!("{FAILED}: 서버의 응답을 읽을 수 없습니다."));
+    };
+    if targets == 0 {
+        return Ok("지금 사용량을 잴 수 있는 계정이 없습니다.".to_string());
+    }
+    let missed: Vec<String> = body
+        .get("unmeasured")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|u| {
+            let text = |key: &str| u.get(key).and_then(Value::as_str).unwrap_or("?");
+            format!("{}: {}", text("name"), text("reason"))
+        })
+        .collect();
+    let missed = if missed.is_empty() {
+        String::new()
+    } else {
+        redact_log_line(&format!(" · 못 잰 계정 — {}", missed.join(", ")))
+    };
+    if measured == 0 {
+        return Err(format!("{FAILED}: {targets}개 계정을 하나도 재지 못했습니다{missed}"));
+    }
+    Ok(format!("사용량·쿼터를 새로고침했습니다 ({measured}/{targets} 계정){missed}"))
 }
 
 // ── Shared BYOK Operations (All 6 Pools Unified) ─────────────────────────
@@ -7096,6 +7185,80 @@ mod tests {
         assert!(used.is_ok(), "{used:?}");
         let key_header = format!("x-api-key: {}", LOCAL_KEY.to_lowercase());
         assert_eq!(requests_with(&server, &[use_path, &key_header]), 1);
+    }
+
+    /// 「사용량 새로고침」 on a local pool whose server answers `/teamproxy/reload` with `reply`.
+    async fn reload_with(reply: (&'static str, Value)) -> Result<String, String> {
+        let (_dir, cfg_path) = identity_temp_cfg("reload");
+        let (status, body) = (reply.0, reply.1.to_string());
+        let server = RecordingPort::start(move |_, _| (status, body.clone())).await;
+        let cfg = identity_test_config(server.port, None);
+        teamproxy_core::config::save_config_atomic(&cfg_path, &cfg).unwrap();
+        let res = reload_pool_at(&cfg_path, PoolKind::Anthropic, teamproxy_testkit::HANG_GUARD).await;
+        assert_eq!(requests_with(&server, &["post /teamproxy/reload"]), 1);
+        res
+    }
+
+    /// Only a stopped local server means "offline": a refusal, a server error and an answer in
+    /// which nothing could be measured are failures, never a green toast.
+    #[tokio::test]
+    async fn reload_reports_a_refusal_an_error_and_a_pass_that_measured_nothing() {
+        let refused = reload_with(("401 Unauthorized", json!({"error": {"message": "bad key"}}))).await;
+        assert!(refused.as_ref().is_err_and(|e| e.contains("bad key")), "{refused:?}");
+        let broken = reload_with(("500 Internal Server Error", json!({}))).await;
+        assert!(broken.as_ref().is_err_and(|e| e.contains("HTTP 500")), "{broken:?}");
+        let none = reload_with(("200 OK", json!({
+            "targets": 2, "measured": 0, "total": 2,
+            "unmeasured": [{"name": "a", "reason": "HTTP 429"}, {"name": "b", "reason": "HTTP 429"}],
+        }))).await;
+        assert!(none.as_ref().is_err_and(|e| e.contains("a: HTTP 429")), "{none:?}");
+        let crashed = reload_with(("200 OK", json!({
+            "targets": 0, "measured": 0, "unmeasured": [], "error": "task panicked",
+        }))).await;
+        assert!(crashed.as_ref().is_err_and(|e| e.contains("task panicked")), "{crashed:?}");
+        let unreadable = reload_with(("200 OK", Value::Null)).await;
+        assert!(unreadable.is_err(), "{unreadable:?}");
+    }
+
+    #[tokio::test]
+    async fn reload_says_how_many_accounts_were_measured() {
+        let all = reload_with(("200 OK", json!({"targets": 2, "measured": 2, "unmeasured": [], "total": 2}))).await;
+        assert!(all.as_ref().is_ok_and(|m| m.contains("2/2")), "{all:?}");
+        let some = reload_with(("200 OK", json!({
+            "targets": 2, "measured": 1, "total": 2, "unmeasured": [{"name": "b", "reason": "HTTP 429"}],
+        }))).await;
+        assert!(some.as_ref().is_ok_and(|m| m.contains("1/2") && m.contains("b: HTTP 429")), "{some:?}");
+        let nobody = reload_with(("200 OK", json!({"targets": 0, "measured": 0, "unmeasured": [], "total": 0}))).await;
+        assert!(nobody.as_ref().is_ok_and(|m| m.contains("없습니다")), "{nobody:?}");
+    }
+
+    /// Nothing listens on the local port → the offline reading; a server that takes too long or a
+    /// remote pool that cannot be reached → an error.
+    #[tokio::test]
+    async fn reload_is_offline_only_when_the_local_server_is_down() {
+        let (_dir, cfg_path) = identity_temp_cfg("reload-down");
+        let mut cfg = identity_test_config(teamproxy_testkit::closed_port(), None);
+        let save = |cfg: &TeamProxyConfig| teamproxy_core::config::save_config_atomic(&cfg_path, cfg).unwrap();
+        let reload = |limit| reload_pool_at(&cfg_path, PoolKind::Anthropic, limit);
+        save(&cfg);
+        let down = reload(teamproxy_testkit::HANG_GUARD).await;
+        assert!(down.as_ref().is_ok_and(|m| m.contains("오프라인")), "{down:?}");
+
+        // Accepts connections (the kernel does) and never answers.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        cfg.proxy.port = silent.local_addr().unwrap().port();
+        save(&cfg);
+        let slow = reload(teamproxy_testkit::NEVER_HAPPENS).await;
+        assert!(slow.as_ref().is_err_and(|e| e.contains("안에 답")), "{slow:?}");
+
+        cfg.client = Some(RemoteClientConfig {
+            url: format!("http://127.0.0.1:{}", teamproxy_testkit::closed_port()),
+            token: "tok".to_string(),
+            extra: Default::default(),
+        });
+        save(&cfg);
+        let gone = reload(teamproxy_testkit::HANG_GUARD).await;
+        assert!(gone.as_ref().is_err_and(|e| e.contains("원격")), "{gone:?}");
     }
 
     /// The run a proof-advertising `.server.json` names is gone (nothing listens on its port):
