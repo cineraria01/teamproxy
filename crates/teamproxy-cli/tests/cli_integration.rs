@@ -1876,6 +1876,46 @@ fn codex_reauth_says_when_the_identity_cannot_be_checked() {
     assert!(text.contains("확인할 수 없어") && !text.contains("일치하지 않아"), "{text}");
 }
 
+/// An import whose account cannot be confirmed saves nothing — above all it does not replace the
+/// tokens of the account named with `--name`.
+#[test]
+fn claude_import_without_a_confirmed_identity_changes_nothing() {
+    let mock = MockServer::start(|_, _| (503, json!({ "error": "who@example.com" })));
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("teamclaude.json");
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+    cfg.proxy.port = closed_port();
+    cfg.anthropic_profile_url = Some(format!("{}/profile", mock.url()));
+    cfg.accounts = vec![AccountConfig {
+        name: "lt-1".into(),
+        account_type: "oauth".into(),
+        account_uuid: Some("uuid-1".into()),
+        refresh_token: Some("rt-1".into()),
+        ..Default::default()
+    }];
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let creds = tmp.path().join("credentials.json");
+    let import = |expires_at: i64| {
+        let login = json!({ "claudeAiOauth": { "accessToken": "secret-at", "refreshToken": "secret-rt", "expiresAt": expires_at } });
+        std::fs::write(&creds, login.to_string()).unwrap();
+        let args = ["claude", "import", "--name", "lt-1", "--file", creds.to_str().unwrap(), "--config", cfg_path.to_str().unwrap()];
+        let out = run_in(tmp.path(), &cfg_path, &args);
+        assert!(!out.status.success());
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(saved["accounts"].as_array().unwrap().len(), 1);
+        assert_eq!(saved["accounts"][0]["refreshToken"], "rt-1");
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!text.contains("secret") && !text.contains("who@"), "{text}");
+        text
+    };
+    let text = import(4_000_000_000_000);
+    assert!(text.contains("503") && text.contains("잠시 뒤"), "{text}");
+    assert_eq!(mock.seen().len(), 1);
+    let text = import(1_000);
+    assert!(text.contains("만료") && text.contains("다시 로그인"), "{text}");
+    assert_eq!(mock.seen().len(), 1, "an expired token is not even asked about");
+}
+
 #[test]
 fn codex_import_never_revokes_the_replaced_refresh_token() {
     // Any revoke call would land on this loopback mock (never on OpenAI).

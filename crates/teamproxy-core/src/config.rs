@@ -536,6 +536,8 @@ pub struct TeamProxyConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anthropic_usage_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anthropic_profile_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_token_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_revoke_url: Option<String>,

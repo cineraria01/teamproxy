@@ -384,6 +384,8 @@ pub struct AnthropicProfile {
     pub has_claude_max: Option<bool>,
     pub has_claude_pro: Option<bool>,
     pub error: Option<String>,
+    /// HTTP status of a refused lookup (`None`: no answer, or an unreadable one).
+    pub error_status: Option<u16>,
 }
 
 pub async fn fetch_profile(
@@ -421,6 +423,7 @@ pub async fn fetch_profile(
                 "HTTP {status}: {}",
                 redact_log_line(&text.chars().take(200).collect::<String>())
             )),
+            error_status: Some(status),
             ..Default::default()
         };
     }
@@ -465,6 +468,7 @@ pub async fn fetch_profile(
             .and_then(|a| a.get("has_claude_pro"))
             .and_then(|v| v.as_bool()),
         error: None,
+        error_status: None,
     }
 }
 

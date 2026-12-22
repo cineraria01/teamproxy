@@ -188,10 +188,11 @@ async fn cursor_rpc(token: &str, path: &str, upstream: &str) -> Result<Value> {
         .await?;
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
-        return Err(anyhow!(
-            "Cursor {} failed (HTTP {status})",
-            path.rsplit('/').next().unwrap_or(path)
-        ));
+        return Err(super::LookupStatusError {
+            what: format!("Cursor {}", path.rsplit('/').next().unwrap_or(path)),
+            status,
+        }
+        .into());
     }
     Ok(resp.json().await?)
 }

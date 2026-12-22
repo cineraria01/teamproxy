@@ -45,7 +45,7 @@ use teamproxy_core::providers::agy::{
     resolve_agy_bin, resolve_agy_oauth_client,
 };
 use teamproxy_core::providers::anthropic::{
-    claude_credentials_file, fetch_profile, import_credentials as import_claude_credentials,
+    claude_credentials_file, import_credentials as import_claude_credentials,
     login_anthropic_oauth_with_manual,
 };
 use teamproxy_core::providers::codex::{
@@ -4983,23 +4983,15 @@ async fn run_browser_login(
             )
             .await
             .map_err(|e| e.to_string())?;
-            let _ = tx.send(LoginStreamEvent::Status("계정 프로필을 조회하는 중...".to_string()));
-            let profile = fetch_profile(&tokens.access_token, None).await;
             OAuthImportInput {
                 preferred_name: clean_name,
                 provider: PoolKind::Anthropic,
                 source: oauth_source("login", reauth_target.is_some()),
-                account_uuid: profile.account_uuid,
+                account_uuid: None,
                 account_id: None,
-                email: profile.email,
+                email: None,
                 team_id: None,
-                plan_type: if profile.has_claude_max == Some(true) {
-                    Some("max".to_string())
-                } else if profile.has_claude_pro == Some(true) {
-                    Some("pro".to_string())
-                } else {
-                    None
-                },
+                plan_type: None,
                 tier_id: None,
                 project_id: None,
                 access_token: tokens.access_token,
@@ -5445,14 +5437,13 @@ pub async fn import_existing_cli_account(
         PoolKind::Anthropic => {
             let src = &file.clone().unwrap_or_else(claude_credentials_file);
             let creds = import_claude_credentials(src).map_err(|e| e.to_string())?;
-            let profile = fetch_profile(&creds.access_token, None).await;
             OAuthImportInput {
                 preferred_name: clean_name,
                 provider: PoolKind::Anthropic,
                 source: oauth_source("import", reauth_target.is_some()),
-                account_uuid: profile.account_uuid,
+                account_uuid: None,
                 account_id: None,
-                email: profile.email,
+                email: None,
                 team_id: None,
                 plan_type: creds.subscription_type,
                 tier_id: None,

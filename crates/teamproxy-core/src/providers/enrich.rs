@@ -3,10 +3,12 @@
 //! tier and project. Config writes stay with the caller (see [`EnrichOutcome`]).
 
 use super::agy::{load_agy_code_assist, refresh_agy_access_token, resolve_agy_bin, resolve_agy_oauth_client};
+use super::anthropic::fetch_profile;
 use super::cursor::{fetch_cursor_me, fetch_cursor_usage};
 use super::grok::{fetch_grok_user, refresh_grok_access_token};
-use super::RefreshedTokens;
+use super::{LookupStatusError, RefreshedTokens};
 use crate::config::{now_ms, OAuthImportInput, PoolKind, TeamProxyConfig};
+use crate::lifecycle::token_user_id;
 use anyhow::{anyhow, Result};
 
 /// How close to expiry a token may be before login/import refreshes it first.
@@ -32,9 +34,14 @@ pub fn expires_within(expires_at: Option<i64>, margin_ms: i64, now: i64) -> bool
 ///   Code Assist (Agy) or the xAI user (Grok).
 /// - Cursor: an expired token is rejected (nothing to refresh it with); `GetMe` and usage fill
 ///   identity and plan.
-/// - Anthropic / Codex / Gateway: nothing to add.
+/// - Anthropic: an expired token is rejected (refreshing it would log the Claude CLI it came from
+///   out); the profile fills identity and, when the login states none, the plan.
+/// - Codex: its tokens already name the account; Gateway: nothing to add.
 ///
-/// Metadata lookups that fail keep what `input` already had. `grok_client_id` is the OAuth
+/// This is also the one gate for "whose login is this": when the provider does not confirm the
+/// account, the result is an error and the caller saves nothing — a login stored without its
+/// identity became a duplicate, or replaced another account's token by name. Plan, usage and
+/// project lookups that fail only keep what `input` already had. `grok_client_id` is the OAuth
 /// client the imported Grok tokens were issued to (falls back to the config's).
 pub async fn enrich_oauth_input(
     pool: PoolKind,
@@ -73,7 +80,8 @@ pub async fn enrich_oauth_input(
             }
         }
         PoolKind::Grok => {
-            if expires_within(input.expires_at, IMPORT_REFRESH_MARGIN_MS, now_ms()) {
+            let refreshed = expires_within(input.expires_at, IMPORT_REFRESH_MARGIN_MS, now_ms());
+            if refreshed {
                 let refresh = input.refresh_token.clone().ok_or_else(|| {
                     anyhow!("Grok 토큰이 만료되었고 갱신 토큰이 없습니다. 다시 로그인하세요.")
                 })?;
@@ -84,17 +92,23 @@ pub async fn enrich_oauth_input(
                         .map_err(|e| anyhow!("Grok 토큰 갱신 실패: {e}"))?;
                 apply_refreshed(input, fresh);
             }
-            if let Ok(user) = fetch_grok_user(
+            let user = fetch_grok_user(
                 &input.access_token,
                 &cfg.effective_upstream(),
                 cfg.grok_client_version.as_deref(),
             )
-            .await
-            {
-                input.account_uuid = user.user_id.or(input.account_uuid.take());
-                input.email = user.email.or(input.email.take());
-                input.team_id = user.team_id.or(input.team_id.take());
-                input.plan_type = user.tier.or(input.plan_type.take());
+            .await;
+            match user {
+                Ok(user) if user.user_id.is_some() => {
+                    input.account_uuid = user.user_id;
+                    input.email = user.email.or(input.email.take());
+                    input.team_id = user.team_id.or(input.team_id.take());
+                    input.plan_type = user.tier.or(input.plan_type.take());
+                }
+                // The refresh above spent the token the Grok CLI still holds, so refusing now
+                // would lose the login for good: it is kept under the id the login itself states.
+                _ if refreshed && input.account_uuid.is_some() => {}
+                other => return Err(identity_unconfirmed(pool, lookup_status(&other))),
             }
         }
         PoolKind::Cursor => {
@@ -104,17 +118,75 @@ pub async fn enrich_oauth_input(
                 ));
             }
             let upstream = cfg.effective_upstream();
-            if let Ok(me) = fetch_cursor_me(&input.access_token, &upstream).await {
-                input.account_uuid = me.user_id.or(input.account_uuid.take());
-                input.email = me.email.or(input.email.take());
+            // `GetMe` states a numeric user id, the token's own subject is another value: standing
+            // one in for the other made the same user a second account.
+            match fetch_cursor_me(&input.access_token, &upstream).await {
+                Ok(me) if me.user_id.is_some() => {
+                    input.account_uuid = me.user_id;
+                    input.email = me.email.or(input.email.take());
+                }
+                other => return Err(identity_unconfirmed(pool, lookup_status(&other))),
             }
             if let Ok(usage) = fetch_cursor_usage(&input.access_token, &upstream).await {
                 input.plan_type = usage.plan_name.or(input.plan_type.take());
             }
         }
-        PoolKind::Anthropic | PoolKind::Codex | PoolKind::Gateway => {}
+        PoolKind::Anthropic => {
+            if expires_within(input.expires_at, 0, now_ms()) {
+                return Err(anyhow!(
+                    "Claude 로그인 토큰이 만료되어 어느 계정인지 확인할 수 없습니다. 저장하지 않았습니다. `claude`를 한 번 실행해 토큰을 갱신한 뒤 다시 가져오거나 `teamclaude login`으로 다시 로그인하세요."
+                ));
+            }
+            let profile = fetch_profile(&input.access_token, cfg.anthropic_profile_url.as_deref()).await;
+            if profile.account_uuid.as_deref().is_none_or(|u| u.trim().is_empty()) {
+                return Err(identity_unconfirmed(pool, profile.error_status));
+            }
+            input.account_uuid = profile.account_uuid;
+            input.email = profile.email.or(input.email.take());
+            input.plan_type = input.plan_type.take().or_else(|| {
+                let plan = match (profile.has_claude_max, profile.has_claude_pro) {
+                    (Some(true), _) => "max",
+                    (_, Some(true)) => "pro",
+                    _ => return None,
+                };
+                Some(plan.to_string())
+            });
+        }
+        PoolKind::Codex => {
+            let named = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+            let user = token_user_id(pool, input.id_token.as_deref(), &input.access_token);
+            if !named(&input.account_uuid) || !(user.is_some() || named(&input.email)) {
+                return Err(anyhow!(
+                    "Codex 로그인 토큰에 사용자 정보가 없어 어느 계정인지 확인할 수 없습니다. 저장하지 않았습니다. `teamcodex login`으로 다시 로그인하세요."
+                ));
+            }
+        }
+        PoolKind::Gateway => {}
     }
     Ok(outcome)
+}
+
+/// The HTTP status a failed account lookup got (`None`: no answer, or one without a user id).
+fn lookup_status<T>(lookup: &Result<T>) -> Option<u16> {
+    lookup.as_ref().err()?.downcast_ref::<LookupStatusError>().map(|e| e.status)
+}
+
+/// Why a login is not saved: the provider did not say whose it is. Names no account and quotes
+/// nothing of the answer.
+fn identity_unconfirmed(pool: PoolKind, status: Option<u16>) -> anyhow::Error {
+    let title = pool.display_title();
+    match status {
+        Some(code @ (401 | 403)) => anyhow!(
+            "{title} 로그인 토큰이 거부되어(HTTP {code}) 어느 계정인지 확인하지 못했습니다. 저장하지 않았습니다. `{} login`으로 다시 로그인하세요.",
+            pool.cli_name()
+        ),
+        Some(code) => anyhow!(
+            "{title} 계정 조회가 실패해(HTTP {code}) 어느 계정인지 확인하지 못했습니다. 저장하지 않았습니다. 잠시 뒤 다시 시도하세요."
+        ),
+        None => anyhow!(
+            "{title} 계정 조회에서 답을 받지 못해 어느 계정인지 확인하지 못했습니다. 저장하지 않았습니다. 잠시 뒤 다시 시도하세요."
+        ),
+    }
 }
 
 /// Fold a refresh result into the import input (a refresh that rotates nothing keeps the old values).
@@ -137,6 +209,8 @@ pub fn apply_refreshed(input: &mut OAuthImportInput, fresh: RefreshedTokens) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::test_support::{fake_jwt, spawn_mock, MockResponse};
+    use serde_json::json;
 
     fn input(provider: PoolKind, expires_at: Option<i64>) -> OAuthImportInput {
         OAuthImportInput {
@@ -194,7 +268,7 @@ mod tests {
         let err = enrich_oauth_input(PoolKind::Cursor, &cfg, &mut i, None).await.unwrap_err();
         assert!(err.to_string().contains("만료"), "{err}");
 
-        for pool in [PoolKind::Anthropic, PoolKind::Codex, PoolKind::Gateway] {
+        for pool in [PoolKind::Codex, PoolKind::Gateway] {
             let cfg = TeamProxyConfig::create_default(pool);
             let mut i = input(pool, Some(1));
             let before = format!("{i:?}");
@@ -202,5 +276,108 @@ mod tests {
             assert_eq!(out, EnrichOutcome::default());
             assert_eq!(format!("{i:?}"), before);
         }
+    }
+
+    fn config(pool: PoolKind, fields: serde_json::Value) -> TeamProxyConfig {
+        let mut all = serde_json::to_value(TeamProxyConfig::create_default(pool)).unwrap();
+        for (k, v) in fields.as_object().unwrap() {
+            all[k] = v.clone();
+        }
+        serde_json::from_value(all).unwrap()
+    }
+
+    /// A login whose own identity is unknown until the provider is asked.
+    fn unidentified(pool: PoolKind, expires_at: Option<i64>) -> OAuthImportInput {
+        OAuthImportInput {
+            account_uuid: None,
+            email: None,
+            plan_type: None,
+            access_token: "secret-at".into(),
+            ..input(pool, expires_at)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_login_whose_identity_lookup_fails_is_refused_with_the_reason() {
+        for (status, relogin) in [(401, true), (403, true), (500, false), (429, false)] {
+            let mock = spawn_mock(move |_| MockResponse::json(status, r#"{"who":"a@x.com"}"#)).await;
+            for pool in [PoolKind::Anthropic, PoolKind::Grok, PoolKind::Cursor] {
+                let cfg = config(pool, json!({ "upstream": mock.url(""), "anthropicProfileUrl": mock.url("/profile") }));
+                // The token's own subject is not the provider's user id: it never stands in for it.
+                let mut i = OAuthImportInput {
+                    access_token: fake_jwt(&json!({ "sub": "auth0|user_1" })),
+                    account_uuid: (pool != PoolKind::Anthropic).then(|| "auth0|user_1".into()),
+                    ..unidentified(pool, None)
+                };
+                let err = enrich_oauth_input(pool, &cfg, &mut i, None).await.unwrap_err().to_string();
+                assert!(err.contains("저장하지 않았습니다"), "{pool:?} {status}: {err}");
+                assert_eq!(err.contains("다시 로그인"), relogin, "{pool:?} {status}: {err}");
+                assert_eq!(err.contains("잠시 뒤"), !relogin, "{pool:?} {status}: {err}");
+                assert!(!err.contains("a@x.com") && !err.contains(&i.access_token), "{err}");
+            }
+        }
+    }
+
+    /// Refreshing spends the token the Grok CLI still holds: the new one must not be dropped just
+    /// because the lookup right after it failed.
+    #[tokio::test]
+    async fn a_refreshed_grok_login_is_kept_when_only_the_lookup_fails() {
+        let mock = spawn_mock(|req| match req.target.as_str() {
+            "/token" => MockResponse::json(200, r#"{"access_token":"at-2","refresh_token":"rt-2","expires_in":3600}"#),
+            _ => MockResponse::json(500, "{}"),
+        })
+        .await;
+        let cfg = config(PoolKind::Grok, json!({ "upstream": mock.url(""), "grokTokenUrl": mock.url("/token") }));
+        let mut i = input(PoolKind::Grok, Some(1));
+        enrich_oauth_input(PoolKind::Grok, &cfg, &mut i, None).await.unwrap();
+        assert_eq!((i.access_token.as_str(), i.refresh_token.as_deref()), ("at-2", Some("rt-2")));
+        assert_eq!(i.account_uuid.as_deref(), Some("u"));
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_identity_server_is_a_try_again_later() {
+        let url = format!("http://127.0.0.1:{}", teamproxy_testkit::closed_port());
+        for pool in [PoolKind::Anthropic, PoolKind::Grok, PoolKind::Cursor] {
+            let cfg = config(pool, json!({ "upstream": url, "anthropicProfileUrl": url }));
+            let err = enrich_oauth_input(pool, &cfg, &mut unidentified(pool, None), None).await.unwrap_err().to_string();
+            assert!(err.contains("잠시 뒤"), "{pool:?}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_claude_token_asks_for_a_new_login_without_a_request() {
+        let mock = spawn_mock(|_| MockResponse::json(200, "{}")).await;
+        let cfg = config(PoolKind::Anthropic, json!({ "anthropicProfileUrl": mock.url("/profile") }));
+        let mut i = unidentified(PoolKind::Anthropic, Some(1));
+        let err = enrich_oauth_input(PoolKind::Anthropic, &cfg, &mut i, None).await.unwrap_err().to_string();
+        assert!(err.contains("만료") && err.contains("다시 로그인"), "{err}");
+        assert!(mock.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_claude_profile_fills_identity_and_missing_plan() {
+        let mock = spawn_mock(|_| {
+            MockResponse::json(200, r#"{"account":{"uuid":"u-1","email":"a@x.com","has_claude_max":true}}"#)
+        })
+        .await;
+        let cfg = config(PoolKind::Anthropic, json!({ "anthropicProfileUrl": mock.url("/profile") }));
+        let mut i = unidentified(PoolKind::Anthropic, None);
+        enrich_oauth_input(PoolKind::Anthropic, &cfg, &mut i, None).await.unwrap();
+        assert_eq!((i.account_uuid.as_deref(), i.email.as_deref()), (Some("u-1"), Some("a@x.com")));
+        assert_eq!(i.plan_type.as_deref(), Some("max"));
+        // The plan the imported login states wins over the profile's flags.
+        let mut i = OAuthImportInput { plan_type: Some("team".into()), ..unidentified(PoolKind::Anthropic, None) };
+        enrich_oauth_input(PoolKind::Anthropic, &cfg, &mut i, None).await.unwrap();
+        assert_eq!(i.plan_type.as_deref(), Some("team"));
+    }
+
+    #[tokio::test]
+    async fn a_codex_login_that_names_nobody_is_refused() {
+        let cfg = TeamProxyConfig::create_default(PoolKind::Codex);
+        let mut i = OAuthImportInput { account_uuid: Some("ws-1".into()), ..unidentified(PoolKind::Codex, None) };
+        let err = enrich_oauth_input(PoolKind::Codex, &cfg, &mut i, None).await.unwrap_err().to_string();
+        assert!(err.contains("저장하지 않았습니다"), "{err}");
+        i.access_token = fake_jwt(&json!({ "https://api.openai.com/auth": { "chatgpt_user_id": "user-a" } }));
+        enrich_oauth_input(PoolKind::Codex, &cfg, &mut i, None).await.unwrap();
     }
 }

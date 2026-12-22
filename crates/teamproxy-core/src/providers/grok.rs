@@ -390,7 +390,7 @@ pub async fn fetch_grok_user(
         .await?;
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
-        return Err(anyhow!("xAI user lookup failed (HTTP {status})"));
+        return Err(super::LookupStatusError { what: "xAI user lookup".to_string(), status }.into());
     }
     let data: Value = resp.json().await?;
     Ok(GrokUser {

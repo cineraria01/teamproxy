@@ -124,6 +124,14 @@ pub struct RefreshedTokens {
     pub expires_at: Option<i64>,
 }
 
+/// A provider answered an account lookup with this HTTP status instead of a result.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{what} failed (HTTP {status})")]
+pub struct LookupStatusError {
+    pub what: String,
+    pub status: u16,
+}
+
 /// Typed refresh failure carrying terminal authentication and invalid-client flags.
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{message}")]
