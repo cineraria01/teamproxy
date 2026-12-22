@@ -318,6 +318,22 @@ async fn send_with_capacity(send: &mut h2::SendStream<Bytes>, mut data: Bytes, e
     true
 }
 
+/// [`send_with_capacity`] towards the client, bounded by the stream's idle timeout: a client that
+/// keeps its connection but stops reading (a suspended process) gets its stream reset, so it never
+/// holds the account slot. `false` when the stream is over.
+async fn send_to_client(send: &mut h2::SendStream<Bytes>, data: Bytes, idle: Duration, account: &str) -> bool {
+    if let Ok(sent) = tokio::time::timeout(idle, send_with_capacity(send, data, false)).await {
+        return sent;
+    }
+    tracing::warn!(
+        "[{}] \"{account}\": the client read nothing for {} ms — stream reset",
+        POOL.display_title(),
+        idle.as_millis()
+    );
+    send.send_reset(h2::Reason::CANCEL);
+    false
+}
+
 enum WriteStep {
     Data(Bytes),
     End,
@@ -768,7 +784,7 @@ async fn handle_cursor_h2_stream(
             return;
         };
         for chunk in held {
-            if !send_with_capacity(&mut client_send, chunk, false).await {
+            if !send_to_client(&mut client_send, chunk, idle, &acct.name).await {
                 return;
             }
         }
@@ -788,7 +804,7 @@ async fn handle_cursor_h2_stream(
             match next {
                 Some(Some(Ok(chunk))) => {
                     let len = chunk.len();
-                    if !send_with_capacity(&mut client_send, chunk, false).await {
+                    if !send_to_client(&mut client_send, chunk, idle, &acct.name).await {
                         return;
                     }
                     let _ = recv.flow_control().release_capacity(len);

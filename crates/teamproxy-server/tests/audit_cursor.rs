@@ -152,6 +152,8 @@ fn main() {
         h2_response_timeout_fails_over_then_unavailable,
         h2_stream_idle_fails_over_then_resets,
         h2_client_activity_keeps_idle_stream_alive,
+        h2_client_that_stops_reading_releases_the_slot,
+        h2_busy_pool_is_unavailable_not_exhausted,
         h2_success_refreshes_cursor_usage,
         openai_completion_runs_isolated_lane,
         openai_stream_maps_to_sse_with_usage,
@@ -993,6 +995,66 @@ async fn h2_stream_idle_fails_over_then_resets() {
     assert!(matches!(next, Some(Err(_))), "quiet stream reset, got {next:?}");
     assert_eq!(seen.0.lock().unwrap().len(), 2, "quiet before the first frame failed over");
     wait_inflight_zero(&relay.am, 2).await;
+    conn.abort();
+    relay.handle.abort();
+    up_task.abort();
+}
+
+/// A client that stops reading (a suspended process whose connection stays open) gives the account
+/// slot back after the idle timeout instead of holding it for as long as it is stopped.
+async fn h2_client_that_stops_reading_releases_the_slot() {
+    let handler: UpstreamHandler = Arc::new(|_req, mut respond, _seen| {
+        Box::pin(async move {
+            let mut send = respond.send_response(connect_ok(), false).unwrap();
+            // Far more than the client's flow-control window; queued by h2 until it is taken.
+            for _ in 0..64 {
+                let _ = send.send_data(data_frame(&[b'x'; 16 * 1024]), false);
+            }
+            let _ = std::future::poll_fn(|cx| send.poll_reset(cx)).await;
+        })
+    });
+    let (up, _seen, up_task) = spawn_h2_upstream(handler).await;
+    let relay = spawn_relay_with(&["tok-a"], &up, |c| c.stream_idle_timeout = Duration::from_millis(300)).await;
+    let (mut client, conn) = h2_client(relay.port).await;
+    let (resp_fut, mut send) = client
+        .send_request(rpc(relay.port, "/agent.v1.AgentService/Run", "application/connect+proto"), false)
+        .unwrap();
+    send.send_data(data_frame(b"go"), true).unwrap();
+    let resp = within("the response head", resp_fut).await.unwrap();
+    let mut body = resp.into_body(); // never read, never released: the window stays full
+    wait_inflight_zero(&relay.am, 1).await;
+    // What did arrive ends in a reset, not in a clean end of stream.
+    let mut last = None;
+    while let Some(next) = within("the rest of the cut stream", body.data()).await {
+        last = Some(next.is_err());
+        if last == Some(true) {
+            break;
+        }
+    }
+    assert_eq!(last, Some(true), "the cut stream must not look complete");
+    conn.abort();
+    relay.handle.abort();
+    up_task.abort();
+}
+
+/// Every account busy is not "out of usage": the client is told to retry shortly.
+async fn h2_busy_pool_is_unavailable_not_exhausted() {
+    let handler: UpstreamHandler = Arc::new(|_req, _respond, _seen| Box::pin(async {}));
+    let (up, seen, up_task) = spawn_h2_upstream(handler).await;
+    let relay = spawn_relay(&["tok-a"], &up).await;
+    while relay.am.acquire_account(None, 0, None, None, None).await.is_some() {}
+    let (mut client, conn) = h2_client(relay.port).await;
+    let (resp_fut, _) = client
+        .send_request(rpc(relay.port, "/agent.v1.AgentService/Run", "application/connect+proto"), true)
+        .unwrap();
+    let resp = within("the busy answer", resp_fut).await.unwrap();
+    assert_eq!(resp.headers().get("retry-after").unwrap(), "1");
+    let body = within("the busy end frame", read_all(&mut resp.into_body())).await;
+    assert_eq!(
+        peek_connect_frame(&body, "identity"),
+        Some(ConnectFramePeek::EndStream { error_code: Some("unavailable".into()) })
+    );
+    assert!(seen.0.lock().unwrap().is_empty());
     conn.abort();
     relay.handle.abort();
     up_task.abort();

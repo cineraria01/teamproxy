@@ -4094,25 +4094,25 @@ async fn forward_request(
                         }
                         _ => {}
                     }
-                    let (tx, rx) = mpsc::channel::<StreamItem>(32);
+                    let (client, rx) = ClientStream::new(&relay);
                     let relay = StreamRelay {
                         guards: guards.take(),
                         parse_usage: false,
                         ..relay
                     };
                     let prefixed = futures_util::stream::iter([Ok(Bytes::from(held))]).chain(stream);
-                    tokio::spawn(relay_passthrough(prefixed, tx, relay));
+                    tokio::spawn(relay_passthrough(prefixed, client, relay));
                     return build_stream_response(status, &headers, rx);
                 }
 
                 if !stream_recovery {
                     // Direct raw SSE passthrough (Codex / Agy / Grok / Cursor / streamRecovery=false).
-                    let (tx, rx) = mpsc::channel::<StreamItem>(32);
+                    let (client, rx) = ClientStream::new(&relay);
                     let relay = StreamRelay {
                         guards: guards.take(),
                         ..relay
                     };
-                    tokio::spawn(relay_passthrough(stream, tx, relay));
+                    tokio::spawn(relay_passthrough(stream, client, relay));
                     return build_stream_response(status, &headers, rx);
                 }
 
@@ -4165,12 +4165,12 @@ async fn forward_request(
                     return build_buffered_response(status, &headers, Bytes::from(framer.take_pending()));
                 };
 
-                let (tx, rx) = mpsc::channel::<StreamItem>(32);
+                let (client, rx) = ClientStream::new(&relay);
                 let relay = StreamRelay {
                     guards: guards.take(),
                     ..relay
                 };
-                tokio::spawn(relay_recovered(stream, framer, initial_bytes, tx, relay));
+                tokio::spawn(relay_recovered(stream, framer, initial_bytes, client, relay));
                 return build_stream_response(status, &headers, rx);
             }
             AttemptOutcome::ResponseTooLarge { status } => {
@@ -5079,6 +5079,53 @@ where
     }
 }
 
+/// The client side of a stream relay. A client that keeps its connection but stops reading is
+/// given the same time limits as a silent upstream: past them the stream is cut, so the account
+/// slot and the request counters never stay held by a suspended process.
+struct ClientStream {
+    tx: mpsc::Sender<StreamItem>,
+    /// A slot of its own for the final error: a cut stream must not look like a complete one, and
+    /// the channel is full exactly when it is needed.
+    cut: Option<mpsc::OwnedPermit<StreamItem>>,
+    idle: Duration,
+    total_deadline: Option<tokio::time::Instant>,
+}
+
+impl ClientStream {
+    fn new(relay: &StreamRelay) -> (Self, mpsc::Receiver<StreamItem>) {
+        let (tx, rx) = mpsc::channel::<StreamItem>(33);
+        let cut = tx.clone().try_reserve_owned().ok();
+        (Self { tx, cut, idle: relay.idle, total_deadline: relay.total_deadline }, rx)
+    }
+
+    /// Send relayed bytes, bounded by the idle timeout and the stream's total deadline. `false`
+    /// when the client is gone or was cut off.
+    async fn send(&mut self, bytes: Bytes) -> bool {
+        let idle_end = tokio::time::Instant::now() + self.idle;
+        let deadline = self.total_deadline.map_or(idle_end, |d| d.min(idle_end));
+        self.send_by(Ok(Frame::data(bytes)), deadline).await
+    }
+
+    /// Send the stream's closing item. The total deadline may be what ends the stream, so only
+    /// the idle timeout bounds it.
+    async fn send_last(&mut self, item: StreamItem) -> bool {
+        self.send_by(item, tokio::time::Instant::now() + self.idle).await
+    }
+
+    async fn send_by(&mut self, item: StreamItem, deadline: tokio::time::Instant) -> bool {
+        match tokio::time::timeout_at(deadline, self.tx.send(item)).await {
+            Ok(sent) => sent.is_ok(),
+            Err(_) => {
+                warn!("Client stopped reading its stream: cut off to free the account slot");
+                if let Some(cut) = self.cut.take() {
+                    cut.send(Err(std::io::Error::other("client stopped reading the stream")));
+                }
+                false
+            }
+        }
+    }
+}
+
 /// Everything a stream relay task owns for the lifetime of the streamed answer: the account
 /// slot and the request counters are released only when the relay ends (completion, upstream
 /// failure, or client disconnect).
@@ -5146,14 +5193,14 @@ impl UsageRefresh {
 /// Raw SSE passthrough (no framing). A client disconnect stops reading upstream at once; an
 /// upstream failure (error, idle/total timeout) aborts the client body so the truncation is
 /// visible instead of looking like a clean end.
-async fn relay_passthrough<S>(mut stream: S, tx: mpsc::Sender<StreamItem>, relay: StreamRelay)
+async fn relay_passthrough<S>(mut stream: S, mut client: ClientStream, relay: StreamRelay)
 where
     S: futures_util::Stream<Item = reqwest::Result<Bytes>> + Unpin + Send + 'static,
 {
     let mut usage = UsageScanner::default();
     loop {
         let next = tokio::select! {
-            _ = tx.closed() => None,
+            _ = client.tx.closed() => None,
             r = next_chunk(&mut stream, relay.idle, relay.total_deadline) => Some(r),
         };
         let Some(next) = next else { break };
@@ -5162,7 +5209,7 @@ where
                 if relay.parse_usage {
                     usage.feed(&chunk, &relay.am, relay.acct_id);
                 }
-                if tx.send(Ok(Frame::data(chunk))).await.is_err() {
+                if !client.send(chunk).await {
                     break;
                 }
             }
@@ -5179,7 +5226,7 @@ where
                     relay.acct_name,
                     redact_log_line(&msg)
                 );
-                let _ = tx.send(Err(std::io::Error::other(msg))).await;
+                client.send_last(Err(std::io::Error::other(msg))).await;
                 break;
             }
         }
@@ -5195,7 +5242,7 @@ async fn relay_recovered<S>(
     mut stream: S,
     mut framer: SseFramer,
     initial: Vec<u8>,
-    tx: mpsc::Sender<StreamItem>,
+    mut client: ClientStream,
     relay: StreamRelay,
 ) where
     S: futures_util::Stream<Item = reqwest::Result<Bytes>> + Unpin + Send + 'static,
@@ -5204,14 +5251,14 @@ async fn relay_recovered<S>(
     if relay.parse_usage {
         usage.feed(&initial, &relay.am, relay.acct_id);
     }
-    if tx.send(Ok(Frame::data(Bytes::from(initial)))).await.is_err() {
+    if !client.send(Bytes::from(initial)).await {
         relay.finish();
         return;
     }
     let mut failure: Option<String> = None;
     loop {
         let next = tokio::select! {
-            _ = tx.closed() => None,
+            _ = client.tx.closed() => None,
             r = next_chunk(&mut stream, relay.idle, relay.total_deadline) => Some(r),
         };
         let Some(next) = next else {
@@ -5224,7 +5271,7 @@ async fn relay_recovered<S>(
                     if relay.parse_usage {
                         usage.feed(&out, &relay.am, relay.acct_id);
                     }
-                    if tx.send(Ok(Frame::data(Bytes::from(out)))).await.is_err() {
+                    if !client.send(Bytes::from(out)).await {
                         relay.finish();
                         return;
                     }
@@ -5241,7 +5288,7 @@ async fn relay_recovered<S>(
         // Complete stream: trailing bytes after the terminal event, for byte fidelity.
         let pending = framer.take_pending();
         if !pending.is_empty() {
-            let _ = tx.send(Ok(Frame::data(Bytes::from(pending)))).await;
+            client.send_last(Ok(Frame::data(Bytes::from(pending)))).await;
         }
     } else if !framer.passthrough {
         if let Some(ref msg) = failure {
@@ -5257,7 +5304,7 @@ async fn relay_recovered<S>(
         } else {
             "Upstream stream ended before terminal event."
         });
-        let _ = tx.send(Ok(Frame::data(Bytes::from(synth)))).await;
+        client.send_last(Ok(Frame::data(Bytes::from(synth)))).await;
     } else if let Some(msg) = failure {
         // Framing degraded to passthrough (an oversized frame): no synthetic event can be
         // injected safely, so the failure aborts the client body — a truncation the client
@@ -5268,7 +5315,7 @@ async fn relay_recovered<S>(
             relay.acct_name,
             redact_log_line(&msg)
         );
-        let _ = tx.send(Err(std::io::Error::other(msg))).await;
+        client.send_last(Err(std::io::Error::other(msg))).await;
     }
     if relay.parse_usage {
         usage.finish(&relay.am, relay.acct_id);

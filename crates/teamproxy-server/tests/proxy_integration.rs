@@ -4884,6 +4884,132 @@ async fn replay_safe_5xx_on_a_large_pool_spends_its_backoff_budget_and_stays_5xx
     up.handle.abort();
 }
 
+/// A 5xx that names a wait longer than the overload backoff may take is the client's to wait out:
+/// the 5xx goes back at once with its Retry-After, instead of a GET that sleeps for an hour.
+#[tokio::test]
+async fn a_replay_safe_5xx_naming_a_long_wait_is_answered_at_once_with_it() {
+    let up = raw_upstream(|_, _| {
+        vec![Step::Send(json_reply("503 Service Unavailable", "retry-after: 3600\r\n", "{}"))]
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = pool_config(
+        PoolKind::Anthropic,
+        format!("http://127.0.0.1:{}", up.port),
+        &["a", "b"],
+        &tmp,
+    );
+    fast_overload_backoff(&mut cfg);
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
+    let r = client.get(format!("{}/v1/models", proxy.base_url())).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(r.headers()["retry-after"], "3600");
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "overloaded_error");
+    assert_eq!(up.heads.lock().unwrap().len(), 2, "each account once, no backoff pass");
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+/// A client that stops reading its stream (a suspended process, its connection left open) gives
+/// the account slot back once the stream's time limit passes, and what it reads afterwards is
+/// visibly cut short.
+#[tokio::test]
+async fn a_client_that_stops_reading_its_stream_releases_the_slot() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // More than every socket buffer on the way can hold.
+    let filler = format!("event: ping\ndata: {{\"type\":\"ping\",\"pad\":\"{}\"}}\n\n", "x".repeat(1024)).repeat(1024);
+    let up = raw_upstream(move |head, _| {
+        if !head.starts_with("post ") {
+            return vec![Step::Send(json_reply("200 OK", "", "{}"))]; // the usage poll afterwards
+        }
+        let mut steps = vec![Step::Send(sse_head())];
+        steps.extend((0..64).map(|_| Step::Send(filler.clone().into_bytes())));
+        steps.push(Step::HoldUntilPeerClose);
+        steps
+    })
+    .await;
+    let mut streams = 0;
+    // Anthropic relays whole recovered frames, Codex passes the bytes through: two relays.
+    for (pool, path, body) in DEAD_END_REQUESTS.into_iter().take(2) {
+        for (idle_ms, total_ms) in [(1_000, None), (HANG_GUARD.as_millis() as u64, Some(1_000))] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut cfg = dead_end_config(pool, &up, &["a"], &tmp);
+            cfg.stream_idle_timeout_ms = Some(idle_ms);
+            cfg.stream_total_timeout_ms = total_ms;
+            let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+            // A fixed small receive buffer: the kernel stops taking bytes at once.
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_recv_buffer_size(16 * 1024).unwrap();
+            let mut client = socket.connect(SocketAddr::from(([127, 0, 0, 1], proxy.port))).await.unwrap();
+            client
+                .write_all(
+                    format!(
+                        "POST {path} HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            streams += 1;
+            wait_until("the upstream to be asked", || {
+                up.heads.lock().unwrap().iter().filter(|h| h.starts_with("post ")).count() == streams
+            })
+            .await;
+            wait_until("the stalled stream to release its slot and count", || {
+                account_status(&proxy, "a")["inflight"] == 0 && proxy.active_requests() == 0
+            })
+            .await;
+            let mut got = Vec::new();
+            let _ = within("the rest of the cut stream", client.read_to_end(&mut got)).await;
+            assert!(got.starts_with(b"HTTP/1.1 200"), "{pool:?}");
+            assert!(!got.ends_with(b"0\r\n\r\n"), "{pool:?}: the cut stream looks complete");
+            proxy.shutdown(Duration::from_secs(2)).await;
+        }
+    }
+    up.handle.abort();
+}
+
+/// A connection that never finishes its request head, or sits idle after an answer, is closed: an
+/// open bind would otherwise let anyone use up the file descriptors without a key.
+#[tokio::test]
+async fn a_connection_without_a_whole_request_head_is_closed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let up = raw_upstream(|_, _| vec![Step::Send(json_reply("200 OK", "", "{}"))]).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = pool_config(PoolKind::Anthropic, format!("http://127.0.0.1:{}", up.port), &["a"], &tmp);
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let (relay_port, relay_stop) =
+        start_remote_relay(proxy.base_url(), "token-for-idle-connections".to_string()).await.unwrap();
+    let mut open = Vec::new();
+    for port in [proxy.port, relay_port] {
+        for request in ["GET /v1/models HT", "GET /v1/models HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n"] {
+            let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            c.write_all(request.as_bytes()).await.unwrap();
+            if request.ends_with("\r\n\r\n") {
+                let mut buf = [0u8; 4096];
+                assert!(within("the answer", c.read(&mut buf)).await.unwrap() > 0);
+            }
+            open.push((port == proxy.port, request, c));
+        }
+    }
+    // Virtual time from here on: the deadline costs nothing, and without one this waits it out.
+    tokio::time::pause();
+    let limit = tokio::time::Instant::now() + 10 * HANG_GUARD;
+    for (own, request, mut c) in open {
+        let mut rest = Vec::new();
+        let closed = tokio::time::timeout_at(limit, c.read_to_end(&mut rest)).await;
+        assert!(closed.is_ok(), "still open (proxy itself: {own}): {request:?}");
+    }
+    tokio::time::resume();
+    let _ = relay_stop.send(true);
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
 #[tokio::test]
 async fn continuity_global_429_waits_out_its_deadline_and_replays_the_upstream_429() {
     let up = raw_upstream(|_, _| {
