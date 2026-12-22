@@ -6517,7 +6517,7 @@ async fn self_update_auto_runtime(
     target: &SelfUpdateTarget,
 ) -> Value {
     let checkers = tokio::task::spawn_blocking(move || {
-        live_checkers_at(&state_path, teamproxy_platform::process_start_token)
+        live_checkers_at(&state_path, teamproxy_platform::process_started_as)
     })
     .await
     .unwrap_or_default();

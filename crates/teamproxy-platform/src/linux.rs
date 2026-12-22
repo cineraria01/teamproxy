@@ -602,6 +602,11 @@ pub fn process_start_token(pid: u32) -> Option<String> {
     Some(format!("linux:{boot}:{starttime}"))
 }
 
+/// Every build recorded the one form of [`process_start_token`].
+pub(crate) fn process_start_token_for(pid: u32, _recorded: &str) -> Option<String> {
+    process_start_token(pid)
+}
+
 fn process_command_line(pid: u32) -> Option<String> {
     let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     if bytes.is_empty() {

@@ -1127,9 +1127,59 @@ pub fn is_process_alive(pid: u32) -> bool {
     imp::is_process_alive(pid)
 }
 
-/// Return a stable process start token (`ps lstart` on macOS, `linux:<boot_id>:<starttime>` on Linux, creation time on Windows).
+/// Return a stable process start token (`utc:<ps lstart in UTC>` on macOS,
+/// `linux:<boot_id>:<starttime>` on Linux, creation time in UTC on Windows).
+/// Compare a recorded one with [`process_started_as`], never as text: older builds recorded
+/// other forms.
 pub fn process_start_token(pid: u32) -> Option<String> {
     imp::process_start_token(pid)
+}
+
+/// Whether the process that has `pid` now is the one whose start token was `recorded` (by this
+/// or an older build). `None` when that cannot be told: no such process, its start cannot be
+/// read, or an old macOS record that only another time zone could explain.
+pub fn process_started_as(pid: u32, recorded: &str) -> Option<bool> {
+    imp::process_start_token_for(pid, recorded).map(|live| live == recorded)
+}
+
+/// Which clock `ps -o lstart=` shows a macOS process start in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum LstartZone {
+    Utc,
+    /// The zone set for the Mac, whatever this process's `TZ` says.
+    System,
+    /// This process's own `TZ`.
+    Inherited,
+}
+
+/// Live macOS start token to compare with `recorded`: `utc:<start in UTC>`, which no time zone
+/// changes. Builds up to 2.0.45 recorded the bare local time: such a record is compared in the
+/// Mac's zone and in this process's own. The same start seen from a third zone (the Mac has
+/// travelled since) gives `None` — unproven, not another process.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn mac_start_token_for(
+    recorded: &str,
+    lstart: impl Fn(LstartZone) -> Option<String>,
+) -> Option<String> {
+    let utc = lstart(LstartZone::Utc)?;
+    if !recorded.starts_with("utc:") {
+        for zone in [LstartZone::System, LstartZone::Inherited] {
+            if lstart(zone).is_some_and(|local| local == recorded) {
+                return Some(recorded.to_string());
+            }
+        }
+        // Zone offsets are whole quarter hours: they never change the rest of the clock time.
+        let within_quarter = |lstart: &str| {
+            let mut clock = lstart.split_whitespace().nth(3)?.split(':').skip(1);
+            let minute: u32 = clock.next()?.parse().ok()?;
+            Some((minute % 15, clock.next()?.parse::<u32>().ok()?))
+        };
+        if within_quarter(recorded).is_some_and(|r| within_quarter(&utc) == Some(r)) {
+            return None;
+        }
+    }
+    Some(format!("utc:{utc}"))
 }
 
 /// Read selected environment variables of a running same-user process (`ps eww` on macOS,
@@ -3940,6 +3990,51 @@ mod tests {
             ProcessIdentityCheck::Unreadable(_)
         ));
         assert!(check_process_identity_outcome(&ident(Some("t1"), None), || None, never).into_result().is_err());
+    }
+
+    /// One server start, as `ps` shows it in each zone: its record must verify whatever `TZ` the
+    /// reading shell has, and so must one an older build wrote in local time.
+    #[test]
+    fn mac_start_token_does_not_depend_on_the_time_zone() {
+        const UTC: &str = "Tue Dec 22 23:47:09 2026";
+        const SEOUL: &str = "Wed Dec 23 08:47:09 2026";
+        const KATHMANDU: &str = "Wed Dec 23 05:32:09 2026";
+        let live = |system: &'static str, inherited: &'static str| {
+            move |zone: LstartZone| {
+                Some(match zone {
+                    LstartZone::Utc => UTC,
+                    LstartZone::System => system,
+                    LstartZone::Inherited => inherited,
+                }
+                .to_string())
+            }
+        };
+        let token = format!("utc:{UTC}");
+        for shell in [live(SEOUL, SEOUL), live(SEOUL, UTC), live(KATHMANDU, KATHMANDU)] {
+            // Never the same text as an old record, so the two forms cannot be confused.
+            assert_eq!(mac_start_token_for(&token, shell).as_deref(), Some(token.as_str()));
+        }
+
+        // An old record: local time of the Mac, or of the `TZ` the server was started with.
+        assert_eq!(mac_start_token_for(SEOUL, live(SEOUL, UTC)).as_deref(), Some(SEOUL));
+        assert_eq!(mac_start_token_for(UTC, live(SEOUL, UTC)).as_deref(), Some(UTC));
+        // The Mac has moved since: only another zone explains the difference, so nothing is proven.
+        assert_eq!(mac_start_token_for(SEOUL, live(KATHMANDU, UTC)), None);
+        assert_eq!(mac_start_token_for(KATHMANDU, live(SEOUL, SEOUL)), None);
+        // No zone turns this into that start: another process.
+        for other in ["Wed Dec 23 08:47:10 2026", "Wed Dec 23 08:40:09 2026", "garbage", ""] {
+            assert_eq!(mac_start_token_for(other, live(SEOUL, SEOUL)).as_deref(), Some(token.as_str()), "{other}");
+        }
+        assert_eq!(mac_start_token_for(&token, |_| None), None, "no such process");
+    }
+
+    #[test]
+    fn process_started_as_tells_a_reused_pid_from_the_recorded_process() {
+        let pid = std::process::id();
+        let token = process_start_token(pid).unwrap();
+        assert_eq!(process_started_as(pid, &token), Some(true));
+        assert_eq!(process_started_as(pid, "the process that had this pid before"), Some(false));
+        assert_eq!(process_started_as(0, &token), None);
     }
 
     #[test]

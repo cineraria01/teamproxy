@@ -116,8 +116,8 @@ pub struct UpdateChecker {
 }
 
 impl UpdateChecker {
-    fn is_live(&self, start_token_of: impl Fn(u32) -> Option<String>) -> bool {
-        start_token_of(self.pid).is_some_and(|token| token == self.start_token)
+    fn is_live(&self, started_as: impl Fn(u32, &str) -> Option<bool>) -> bool {
+        started_as(self.pid, &self.start_token) == Some(true)
     }
 }
 
@@ -142,14 +142,19 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// The announced checkers still running (`start_token_of`: the OS lookup, a fake in tests).
-pub fn live_checkers_at(state_path: &Path, start_token_of: impl Fn(u32) -> Option<String>) -> Vec<UpdateChecker> {
+/// The announced checkers still running (`started_as`: [`teamproxy_platform::process_started_as`],
+/// a fake in tests).
+pub fn live_checkers_at(
+    state_path: &Path,
+    started_as: impl Fn(u32, &str) -> Option<bool>,
+) -> Vec<UpdateChecker> {
     let mut checkers = read_auto_update_state_at(state_path).checkers;
-    checkers.retain(|c| c.is_live(&start_token_of));
+    checkers.retain(|c| c.is_live(&started_as));
     checkers
 }
 
-/// Announce process `pid` as a checker called `name` and drop the entries of ended processes.
+/// Announce process `pid` (`own_token`: its start token) as a checker called `name` and drop the
+/// entries of ended processes.
 /// A process whose gate can never open (environment switch, install without a release archive)
 /// is not announced: turning the setting on would not make it check.
 pub fn announce_checker_at(
@@ -157,15 +162,16 @@ pub fn announce_checker_at(
     gate: &AutoUpdateGate,
     name: &str,
     pid: u32,
-    start_token_of: impl Fn(u32) -> Option<String>,
+    own_token: impl FnOnce() -> Option<String>,
+    started_as: impl Fn(u32, &str) -> Option<bool>,
 ) -> Result<bool> {
     if gate.disabled_by_env || !gate.install_supported() {
         return Ok(false);
     }
-    let start_token = start_token_of(pid).context("프로세스 시작 시각을 읽지 못했습니다")?;
+    let start_token = own_token().context("프로세스 시작 시각을 읽지 못했습니다")?;
     // The OS lookups can be slow: done before the lock, which other servers claim checks under.
     let mut ended = read_auto_update_state_at(state_path).checkers;
-    ended.retain(|c| !c.is_live(&start_token_of));
+    ended.retain(|c| !c.is_live(&started_as));
     let _lock = acquire_config_lock(state_path, STATE_RECORD_LOCK_TIMEOUT)?;
     let mut state = read_auto_update_state_at(state_path);
     state.checkers.retain(|c| c.pid != pid && !ended.contains(c));
@@ -178,7 +184,8 @@ pub fn announce_checker_at(
 /// only makes `self-update --auto status` miss this process.
 pub fn announce_this_process(state_path: &Path, gate: &AutoUpdateGate, name: &str) {
     let pid = std::process::id();
-    if let Err(e) = announce_checker_at(state_path, gate, name, pid, teamproxy_platform::process_start_token) {
+    let own_token = || teamproxy_platform::process_start_token(pid);
+    if let Err(e) = announce_checker_at(state_path, gate, name, pid, own_token, teamproxy_platform::process_started_as) {
         tracing::warn!("{}", redact_log_line(&format!("자동 업데이트 확인 프로세스 기록 실패: {e:#}")));
     }
 }
@@ -702,7 +709,7 @@ mod tests {
         p.gate.target = SelfUpdateTarget::LinuxStaticCli { bin_path: "/opt/tp/teamproxy".into(), arch: "x64".into() };
         let state = p.state.clone();
         let task = spawn_headless_auto_update_with(PoolKind::Agy, p).expect("supported install");
-        let live = || live_checkers_at(&state, teamproxy_platform::process_start_token);
+        let live = || live_checkers_at(&state, teamproxy_platform::process_started_as);
         wait_until("the loop's entry", || !live().is_empty()).await;
         task.abort();
         let entry = &live()[0];
@@ -718,11 +725,16 @@ mod tests {
         let gate = AutoUpdateGate { target: installed, ..p.gate.clone() };
         let running = |pid: u32| (pid < 100).then(|| format!("start-{pid}"));
         let names = |alive: &dyn Fn(u32) -> Option<String>| -> Vec<String> {
-            live_checkers_at(&p.state, alive).into_iter().map(|c| c.name).collect()
+            let started_as = |pid: u32, recorded: &str| alive(pid).map(|live| live == recorded);
+            live_checkers_at(&p.state, started_as).into_iter().map(|c| c.name).collect()
+        };
+        let announce = |gate: &AutoUpdateGate, name: &str, pid: u32, alive: &dyn Fn(u32) -> Option<String>| {
+            let started_as = |pid: u32, recorded: &str| alive(pid).map(|live| live == recorded);
+            announce_checker_at(&p.state, gate, name, pid, || alive(pid), started_as).unwrap()
         };
 
-        assert!(announce_checker_at(&p.state, &gate, "claude", 10, running).unwrap());
-        assert!(announce_checker_at(&p.state, &gate, APP_CHECKER, 11, running).unwrap());
+        assert!(announce(&gate, "claude", 10, &running));
+        assert!(announce(&gate, APP_CHECKER, 11, &running));
         assert_eq!(names(&running), ["claude", "app"]);
         // Ended, or the pid now belongs to another process.
         assert_eq!(names(&|pid| (pid == 11).then(|| "start-11".to_string())), ["app"]);
@@ -730,7 +742,7 @@ mod tests {
 
         // The next process drops what ended; everything else in the file stays.
         let only_12 = |pid: u32| (pid == 12).then(|| "start-12".to_string());
-        assert!(announce_checker_at(&p.state, &gate, "agy", 12, only_12).unwrap());
+        assert!(announce(&gate, "agy", 12, &only_12));
         let saved = read_auto_update_state_at(&p.state);
         assert_eq!(saved.checkers.iter().map(|c| c.pid).collect::<Vec<_>>(), [12]);
         assert_eq!((saved.last_check_at_ms, saved.extra.get("futureField")), (5, Some(&serde_json::json!(7))));
@@ -741,7 +753,7 @@ mod tests {
         let env = AutoUpdateGate { disabled_by_env: true, ..gate.clone() };
         let no_archive = AutoUpdateGate { target: no_release_archive(), ..gate };
         for never in [env, no_archive] {
-            assert!(!announce_checker_at(&p.state, &never, "grok", 13, running).unwrap());
+            assert!(!announce(&never, "grok", 13, &running));
         }
         assert_eq!(read_auto_update_state_at(&p.state).checkers.len(), 1);
     }

@@ -866,6 +866,7 @@ async fn stop_server(
     } else if service_running && plan_stop_service(&facts) {
         report.service = Some(own.label.clone());
         report.stopped = true;
+        clear_server_state(config_path);
     }
     if !report.stopped && port_accepts_tcp(port).await {
         return Err(LifecycleError::UnownedPortHeld { port });
@@ -895,15 +896,20 @@ async fn stop_outside_service(
     }
 
     // The recorded process, only after it proves its identity (a reused pid never matches).
-    if let Some(state) = state {
-        report.pid_terminated = terminate_recorded_server(ops, &state, timeouts)
+    if let Some(state) = &state {
+        report.pid_terminated = terminate_recorded_server(ops, state, timeouts)
             .await?
             .map_err(|e| os_err("서버 프로세스 중지 실패", e))?;
-        // Stopped, already gone, or not ours: the record is stale either way.
-        clear_server_state(config_path);
     }
 
     report.stopped = (!report.legacy_stopped.is_empty() && legacy_running_before) || report.pid_terminated;
+    // Stopped or already gone: the record is stale. While its port is still served, an identity
+    // that did not verify may yet be that server's: without the record nothing could stop it later.
+    if let Some(state) = state {
+        if report.stopped || !port_accepts_tcp(state.port).await {
+            clear_server_state(config_path);
+        }
+    }
     Ok(report)
 }
 
@@ -2004,9 +2010,36 @@ mod tests {
         assert_eq!(err, LifecycleError::UnownedPortHeld { port });
         assert!(err.to_string().contains(&port.to_string()));
         assert!(!fake.calls().iter().any(|c| c.starts_with("terminate")), "{:?}", fake.calls());
-        // The unverifiable record is stale and dropped.
-        assert!(read_server_state(&cfg).is_none());
+        // Its port is served, so the record may be of that very server: kept for a later try.
+        assert_eq!(read_server_state(&cfg).map(|s| s.pid), Some(99));
         drop(held);
+        // Nobody serves it any more (another test may take the freed port, so the record names one
+        // nothing can listen on): the record is stale and dropped.
+        let gone = closed_port();
+        record_state(&cfg, 99, gone);
+        let r = stop_local_server_with(&ops, PoolKind::Anthropic, &cfg, gone).await.unwrap();
+        assert!(!r.stopped && read_server_state(&cfg).is_none());
+    }
+
+    /// The identity of a live server can fail to verify for a while (an old macOS record read in
+    /// another time zone, `ps` failing). The stop that met it must leave the record, or no later
+    /// stop or restart can ever find the server again.
+    #[tokio::test]
+    async fn lifecycle_stop_works_once_the_server_can_be_verified_again() {
+        let dir = tempfile::tempdir().unwrap();
+        // The server was started on another port than the config's.
+        let (config_port, port) = (closed_port(), reserved_port());
+        let cfg = write_config(dir.path(), config_port, false);
+        let (fake, ops) = fake_ops(Fake { default_config: cfg.clone(), ..Fake::default() });
+        let listener = listen(port);
+        record_state(&cfg, 41, port);
+        let r = stop_local_server_with(&ops, PoolKind::Anthropic, &cfg, config_port).await.unwrap();
+        assert!(!r.stopped);
+
+        fake.add_server(41, Some(listener));
+        let r = stop_local_server_with(&ops, PoolKind::Anthropic, &cfg, port).await.unwrap();
+        assert!(r.pid_terminated);
+        assert!(read_server_state(&cfg).is_none());
     }
 
     #[tokio::test]

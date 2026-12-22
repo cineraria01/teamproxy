@@ -664,17 +664,27 @@ pub fn file_dev_ino(meta: &fs::Metadata) -> Option<(u64, u64)> {
 }
 
 pub fn process_start_token(pid: u32) -> Option<String> {
+    process_start_token_for(pid, "utc:")
+}
+
+pub(crate) fn process_start_token_for(pid: u32, recorded: &str) -> Option<String> {
+    crate::mac_start_token_for(recorded, |zone| process_lstart(pid, zone))
+}
+
+fn process_lstart(pid: u32, zone: crate::LstartZone) -> Option<String> {
     if pid == 0 {
         return None;
     }
     // System tools by absolute path: a server started with a bare PATH must still record, verify
     // and stop its process.
-    let out = Command::new("/bin/ps")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
-        .env("LC_ALL", "C")
-        .env("LC_TIME", "C")
-        .output()
-        .ok()?;
+    let mut ps = Command::new("/bin/ps");
+    ps.args(["-o", "lstart=", "-p", &pid.to_string()]).env("LC_ALL", "C").env("LC_TIME", "C");
+    match zone {
+        crate::LstartZone::Utc => ps.env("TZ", "UTC"),
+        crate::LstartZone::System => ps.env_remove("TZ"),
+        crate::LstartZone::Inherited => &mut ps,
+    };
+    let out = ps.output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -733,7 +743,7 @@ pub fn process_is_descendant_of(child_pid: u32, ancestor_pid: u32) -> bool {
 fn verify_process_identity_outcome(expected: &ProcessIdentity) -> crate::ProcessIdentityCheck {
     crate::check_process_identity_outcome(
         expected,
-        || process_start_token(expected.pid),
+        || process_start_token_for(expected.pid, expected.start_token.as_deref().unwrap_or_default()),
         || process_command_line(expected.pid),
     )
 }
