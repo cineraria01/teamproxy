@@ -17,6 +17,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     let busy = state.busy_action.is_some();
 
     let shared_card = shared_byok_card(state, mode, busy);
+    let off = byok_off_text(shared, state.is_remote_client());
 
     // The long description gets its own full-width line: in one row with the badge it took the
     // width first and squeezed the badge into one glyph per line.
@@ -30,7 +31,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                     .padding([5, 12])
                     .style(theme::badge_style(p.success_soft, p.success))
             } else {
-                container(text("이 풀 개별 꺼짐").size(12).color(p.text_muted))
+                container(text(off.badge).size(12).color(p.text_muted))
                     .padding([5, 12])
                     .style(theme::badge_style(p.card_elevated, p.text_muted))
             },
@@ -45,10 +46,10 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
 
     let main_card: Element<'_, Message> = if !byok.enabled {
         let mut col = column![
-            text("이 풀은 개별적으로 BYOK가 꺼져 있습니다.")
+            text(off.title)
                 .size(16)
                 .color(p.text),
-            text("전 풀 공통 BYOK는 기본 켜짐 상태이며, 이 풀만 개별적으로 꺼 둔 상태입니다. 다시 켜면 공통 마스터 키 또는 이 풀 전용 고정키(69자 CSPRNG)로 외부 AI 앱에서 바로 연결할 수 있습니다.")
+            text(off.body)
                 .size(13)
                 .color(p.text_muted),
         ]
@@ -476,6 +477,43 @@ fn shared_byok_card<'a>(
     .into()
 }
 
+struct ByokOffText {
+    badge: &'static str,
+    title: &'static str,
+    body: &'static str,
+}
+
+/// Why the shown pool's BYOK is off, from what this computer knows: a pool follows the shared
+/// switch unless it says otherwise, and a relay pool follows its remote server alone.
+fn byok_off_text(shared: &crate::backend::SharedByokViewState, remote_client: bool) -> ByokOffText {
+    if remote_client {
+        return ByokOffText {
+            badge: "원격에서 꺼짐",
+            title: "원격 서버에서 이 풀의 BYOK가 꺼져 있습니다.",
+            body: "이 풀은 원격 서버의 BYOK 설정을 따릅니다. 아래에서 켜면 원격 서버의 설정이 바뀝니다.",
+        };
+    }
+    if shared_byok_load_error_notice(shared).is_some() {
+        return ByokOffText {
+            badge: "BYOK 꺼짐",
+            title: "이 풀의 BYOK가 꺼져 있습니다.",
+            body: "공용 BYOK 설정을 쓸 수 없어(위 카드의 오류) 전용 고정키로 따로 켠 풀만 동작합니다. 위 오류를 먼저 고치세요.",
+        };
+    }
+    if !shared.enabled {
+        return ByokOffText {
+            badge: "공통 BYOK 꺼짐",
+            title: "이 풀의 BYOK가 꺼져 있습니다.",
+            body: "전 풀 공통 BYOK가 꺼져 있어 전용 고정키로 따로 켠 풀만 동작합니다. 위 카드에서 공통 BYOK를 켜거나, 아래에서 이 풀만 켜세요.",
+        };
+    }
+    ByokOffText {
+        badge: "이 풀 개별 꺼짐",
+        title: "이 풀은 개별적으로 BYOK가 꺼져 있습니다.",
+        body: "전 풀 공통 BYOK는 기본 켜짐 상태이며, 이 풀만 개별적으로 꺼 둔 상태입니다. 다시 켜면 공통 마스터 키 또는 이 풀 전용 고정키(69자 CSPRNG)로 외부 AI 앱에서 바로 연결할 수 있습니다.",
+    }
+}
+
 fn shared_byok_load_error_notice(shared: &crate::backend::SharedByokViewState) -> Option<&str> {
     shared.load_error.as_deref().filter(|s| !s.trim().is_empty())
 }
@@ -539,6 +577,34 @@ mod tests {
         st.detail.byok.api_key = String::new();
         st.detail.remote.client_url = Some("https://host.ts.net:8444".to_string());
         let _ = view(&st);
+    }
+
+    /// Only with the shared BYOK on is "this pool was turned off by itself" true.
+    #[test]
+    fn a_pool_that_is_off_names_the_switch_that_turned_it_off() {
+        let mut shared = AppState::initial().shared_byok;
+        shared.enabled = true;
+        let own = byok_off_text(&shared, false);
+        assert!(own.badge.contains("개별") && own.body.contains("이 풀만 개별적으로 꺼 둔"));
+
+        shared.enabled = false;
+        let off = byok_off_text(&shared, false);
+        assert!(off.body.contains("공통 BYOK가 꺼져 있어"), "{}", off.body);
+
+        shared.load_error = Some("expected value".into());
+        let unreadable = byok_off_text(&shared, false);
+        assert!(unreadable.body.contains("공용 BYOK 설정을 쓸 수 없어"), "{}", unreadable.body);
+
+        shared.load_error = None;
+        shared.enabled = true;
+        let remote = byok_off_text(&shared, true);
+        assert!(remote.body.contains("원격 서버"), "{}", remote.body);
+
+        for text in [&off, &unreadable, &remote] {
+            for part in [text.badge, text.title, text.body] {
+                assert!(!part.contains("개별") && !part.contains("기본 켜짐"), "{part}");
+            }
+        }
     }
 
     #[test]
