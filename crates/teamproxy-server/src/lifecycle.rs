@@ -14,12 +14,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use teamproxy_core::config::{
-    clear_server_state, get_quota_cache_path, get_server_state_path, load_config, load_config_readonly,
+    atomic_config_update, clear_server_state, get_quota_cache_path, get_server_state_path, load_config, load_config_readonly,
     pool_config_path, read_server_state, PoolKind, ServerStateFile, ServerSupervision, TeamProxyConfig,
 };
 use teamproxy_core::lifecycle::{
-    owned_legacy, owned_server_running, plan_launch, plan_restart, plan_stop_legacy, server_process_identity,
-    service_owns_config, service_owns_server, LaunchIntent, OwnershipFacts, RestartPlan, SyncOutcome,
+    external_supervisor_owns_server, owned_legacy, owned_server_running, plan_launch, plan_restart, plan_stop_legacy,
+    plan_stop_service, legacy_owns_server, server_process_identity, service_install_conflict, service_owns_config,
+    service_owns_server, LaunchIntent, OwnershipFacts, RestartPlan, SyncOutcome,
 };
 use teamproxy_platform::{LegacyService, ProcessIdentity, ServiceConfig, ServiceDefinition, ServiceStatus};
 
@@ -61,6 +62,8 @@ pub enum LifecycleError {
     ExitedEarly { status: String, log: Option<PathBuf> },
     /// The config file could not be read.
     Config(String),
+    /// The config an OS service needs could not be created.
+    ConfigCreate(String),
     /// An OS service / legacy service / process action failed.
     Os(String),
     /// `--port` / `--host` was given for a restart, but the OS service or legacy service that owns
@@ -97,7 +100,7 @@ impl fmt::Display for LifecycleError {
                 write!(f, "서버가 시작 직후 종료되었습니다 ({status}).{}", log_suffix(log))
             }
             Self::Config(e) => write!(f, "설정을 읽지 못했습니다: {e}"),
-            Self::Os(e) => f.write_str(e),
+            Self::Os(e) | Self::ConfigCreate(e) => f.write_str(e),
             Self::OverrideNeedsDaemon { owner } => {
                 let who = match owner {
                     RestartPlan::Service(label) => format!("OS 서비스 {label}"),
@@ -204,6 +207,9 @@ pub trait LifecycleOps: Send + Sync {
     fn service_definition(&self, label: &str) -> ServiceDefinition;
     /// The pool config an OS service is installed with by default.
     fn default_config_path(&self, pool: PoolKind) -> PathBuf;
+    /// Register (or replace) and start the OS service of `config`, retiring legacy services of
+    /// its pool in the same step.
+    fn service_install(&self, config: &ServiceConfig) -> anyhow::Result<ServiceStatus>;
     fn service_stop(&self, label: &str) -> anyhow::Result<()>;
     /// Stop, disable and remove the OS service `label`.
     fn service_uninstall(&self, label: &str) -> anyhow::Result<()>;
@@ -331,6 +337,9 @@ impl LifecycleOps for SystemOps {
     }
     fn default_config_path(&self, pool: PoolKind) -> PathBuf {
         pool_config_path(&teamproxy_platform::default_config_dir(), pool)
+    }
+    fn service_install(&self, config: &ServiceConfig) -> anyhow::Result<ServiceStatus> {
+        teamproxy_platform::service_install(config)
     }
     fn service_stop(&self, label: &str) -> anyhow::Result<()> {
         teamproxy_platform::service_stop(label)
@@ -721,6 +730,7 @@ struct Ownership {
     service: Option<ServiceStatus>,
     legacy: Vec<LegacyService>,
     server_supervision: Option<ServerSupervision>,
+    server_descends_from_service: bool,
     server_descends_from_legacy: bool,
 }
 
@@ -732,6 +742,7 @@ impl Ownership {
             legacy: &self.legacy,
             server_pid,
             server_supervision: self.server_supervision,
+            server_descends_from_service: self.server_descends_from_service,
             server_descends_from_legacy: self.server_descends_from_legacy,
         }
     }
@@ -756,17 +767,19 @@ async fn ownership(
         let legacy = if owns_config { owned_legacy(o.detect_legacy(pool), owns) } else { Vec::new() };
         let server_supervision = recorded_supervision
             .or_else(|| verified_pid.and_then(|pid| o.process_supervision(pool, pid)));
-        let server_descends_from_legacy = verified_pid.is_some_and(|sp| {
-            legacy
-                .iter()
-                .any(|l| l.running && l.pid.is_some_and(|lp| lp != sp && o.is_descendant_of(sp, lp)))
-        });
+        let descends_from = |running: bool, pid: Option<u32>| match (pid.filter(|_| running), verified_pid) {
+            (Some(parent), Some(server)) => parent != server && o.is_descendant_of(server, parent),
+            _ => false,
+        };
+        let server_descends_from_service = service.as_ref().is_some_and(|s| descends_from(s.running, s.pid));
+        let server_descends_from_legacy = legacy.iter().any(|l| descends_from(l.running, l.pid));
         Ownership {
             label,
             owns_config,
             service,
             legacy,
             server_supervision,
+            server_descends_from_service,
             server_descends_from_legacy,
         }
     })
@@ -790,9 +803,9 @@ pub async fn local_server_owned_with(
     Ok(owned_server_running(probe.verified_pid(), own.service.as_ref(), own.owns_config))
 }
 
-/// Stop whatever serves `config_path` locally: the OS service when it owns the server, loaded
-/// legacy services when [`plan_stop_legacy`] confirms legacy ownership (session only), then the
-/// verified `.server.json` process. When none of that stopped anything but `port` still accepts
+/// Stop whatever serves `config_path` locally: the OS service when [`plan_stop_service`] says it
+/// owns the server or would bring one back, loaded legacy services when [`plan_stop_legacy`]
+/// confirms legacy ownership (session only), then the verified `.server.json` process. When none of that stopped anything but `port` still accepts
 /// connections, the holder is not ours to stop: [`LifecycleError::UnownedPortHeld`].
 pub async fn stop_local_server(pool: PoolKind, config_path: &Path, port: u16) -> Result<StopReport, LifecycleError> {
     stop_local_server_with(&system_ops(), pool, config_path, port).await
@@ -818,35 +831,64 @@ async fn stop_server(
     port: u16,
     timeouts: LifecycleTimeouts,
 ) -> Result<StopReport, LifecycleError> {
+    // Read before anything stops: a server that ends in order removes its own record.
     let state = read_server_state(config_path);
     let verified_state = verified_server_state(ops, config_path).await;
     let own = ownership(ops, pool, config_path, verified_state.as_ref()).await?;
-    let state_pid = state.as_ref().map(|s| s.pid);
-    let verified_pid = verified_state.as_ref().map(|s| s.pid);
-    let facts = own.facts(verified_pid);
-    let mut report = StopReport { pid: state_pid, ..StopReport::default() };
+    let facts = own.facts(verified_state.as_ref().map(|s| s.pid));
 
-    // 1. The OS service manager owns it: a signalled pid would just be respawned.
-    if let Some(ref st) = own.service {
-        if service_owns_server(st, state_pid, own.owns_config) {
-            let label = own.label.clone();
-            blocking(ops, move |o| o.service_stop(&label))
-                .await?
-                .map_err(|e| os_err("OS 서비스 중지 실패", e))?;
-            report.service = Some(own.label.clone());
+    // 1. The OS service manager owns the server or would start one on the freed port: a
+    //    signalled pid alone would just be respawned.
+    let service_running = own.service.as_ref().is_some_and(|s| s.running);
+    let mut idle_service_error = None;
+    if plan_stop_service(&facts) {
+        let label = own.label.clone();
+        match blocking(ops, move |o| o.service_stop(&label)).await? {
+            // The service had no process: whether that matters shows once the server is down.
+            Err(e) if !service_running => idle_service_error = Some(e),
+            res => res.map_err(|e| os_err("OS 서비스 중지 실패", e))?,
         }
     }
 
-    // 2. Loaded legacy services are booted out for this session only when the same
-    //    `legacy_owns_server` rule confirms they own this pool (never for an unrelated daemon).
-    let legacy_running_before = own.legacy.iter().any(|l| l.running);
-    if plan_stop_legacy(&facts) {
+    // 2. Everything the service manager does not run.
+    let mut report = stop_outside_service(ops, pool, config_path, state, &facts, timeouts).await?;
+    if let Some(e) = idle_service_error {
+        let label = own.label.clone();
+        if blocking(ops, move |o| o.service_status(&label)).await?.is_ok_and(|s| s.running) {
+            return Err(os_err("OS 서비스 중지 실패", e));
+        }
+    } else if service_running && plan_stop_service(&facts) {
+        report.service = Some(own.label.clone());
+        report.stopped = true;
+    }
+    if !report.stopped && port_accepts_tcp(port).await {
+        return Err(LifecycleError::UnownedPortHeld { port });
+    }
+    Ok(report)
+}
+
+/// Stop what serves `config_path` without the OS service: the legacy services that own the server,
+/// then the process `state` records.
+async fn stop_outside_service(
+    ops: &SharedOps,
+    pool: PoolKind,
+    config_path: &Path,
+    state: Option<ServerStateFile>,
+    facts: &OwnershipFacts<'_>,
+    timeouts: LifecycleTimeouts,
+) -> Result<StopReport, LifecycleError> {
+    let mut report = StopReport { pid: state.as_ref().map(|s| s.pid), ..StopReport::default() };
+
+    // Loaded legacy services are booted out for this session only when the same
+    // `legacy_owns_server` rule confirms they own this pool (never for an unrelated daemon).
+    let legacy_running_before = facts.legacy.iter().any(|l| l.running);
+    if plan_stop_legacy(facts) {
         report.legacy_stopped = blocking(ops, move |o| o.stop_legacy(pool))
             .await?
             .map_err(|e| os_err("레거시 서비스 중지 실패", e))?;
     }
 
-    // 3. The recorded process, only after it proves its identity (a reused pid never matches).
+    // The recorded process, only after it proves its identity (a reused pid never matches).
     if let Some(state) = state {
         report.pid_terminated = terminate_recorded_server(ops, &state, timeouts)
             .await?
@@ -855,11 +897,7 @@ async fn stop_server(
         clear_server_state(config_path);
     }
 
-    report.stopped =
-        (!report.legacy_stopped.is_empty() && legacy_running_before) || report.service.is_some() || report.pid_terminated;
-    if !report.stopped && port_accepts_tcp(port).await {
-        return Err(LifecycleError::UnownedPortHeld { port });
-    }
+    report.stopped = (!report.legacy_stopped.is_empty() && legacy_running_before) || report.pid_terminated;
     Ok(report)
 }
 
@@ -881,7 +919,7 @@ pub async fn purge_pool_with(ops: &SharedOps, pool: PoolKind, config_path: &Path
     let verified_state = verified_server_state(ops, config_path).await;
     let own = ownership(ops, pool, config_path, verified_state.as_ref()).await?;
     let facts = own.facts(verified_state.as_ref().map(|s| s.pid));
-    if plan_restart(&facts) == RestartPlan::Supervisor && !plan_stop_legacy(&facts) {
+    if external_supervisor_owns_server(&facts) {
         return Err(LifecycleError::Os(
             "외부 감독 프로세스가 이 풀 서버를 다시 띄우므로 끌 수 없습니다. 감독 프로세스를 먼저 멈추세요.".to_string(),
         ));
@@ -985,15 +1023,16 @@ pub struct RestartReport {
     pub plan: RestartPlan,
     /// The port the restarted server listens on.
     pub port: u16,
-    /// The stop step of a [`RestartPlan::Daemon`] restart.
+    /// The stop step before the new server: a [`RestartPlan::Daemon`] or [`RestartPlan::Supervisor`]
+    /// restart, or a [`RestartPlan::Service`] one that found a server the service did not start.
     pub stopped: Option<StopReport>,
     /// Legacy services kickstarted by a [`RestartPlan::Legacy`] restart.
     pub legacy_restarted: Vec<LegacyService>,
 }
 
 /// Restart the local server of `config_path` (currently on `port`) through the one
-/// [`plan_restart`] rule: the owning OS service, else the owning legacy service, else stop +
-/// background daemon started from `cli_bin`.
+/// [`plan_restart`] rule: the OS service of this config (a server it did not start is stopped
+/// first), else the owning legacy service, else stop + background daemon started from `cli_bin`.
 pub async fn restart_local_server(
     pool: PoolKind,
     config_path: &Path,
@@ -1075,6 +1114,27 @@ pub async fn respawn_daemon_local_server_with(
     })
 }
 
+/// After the daemon on `old_port` was stopped for an OS service that then could not be started:
+/// serve the pool again as before. The note for the error message.
+async fn bring_daemon_back(
+    ops: &SharedOps,
+    pool: PoolKind,
+    config_path: &Path,
+    old_port: u16,
+    cli_bin: &Path,
+    timeouts: LifecycleTimeouts,
+) -> String {
+    let configured = load_config(config_path).ok().flatten().map(|c| c.effective_port());
+    let launch = ServerLaunch {
+        port_override: (configured != Some(old_port)).then_some(old_port),
+        ..ServerLaunch::new(cli_bin)
+    };
+    match respawn_daemon_local_server_with(ops, pool, config_path, &launch, timeouts).await {
+        Ok(r) => format!(" — 멈췄던 서버는 백그라운드로 다시 띄웠습니다 (포트 {})", r.port),
+        Err(e) => format!(" — 멈췄던 서버도 다시 띄우지 못했습니다: {e}"),
+    }
+}
+
 async fn spawn_and_wait_daemon(
     ops: &SharedOps,
     pool: PoolKind,
@@ -1141,7 +1201,7 @@ async fn launch_local_server(
     let facts = own.facts(server_pid);
     let owner = plan_restart(&facts);
     let owner_running = match &owner {
-        RestartPlan::Service(_) => own.owns_config && own.service.as_ref().is_some_and(|s| s.installed && s.running),
+        RestartPlan::Service(_) => own.service.as_ref().is_some_and(|s| s.installed && s.running),
         RestartPlan::Legacy => own.owns_config && own.legacy.iter().any(|l| l.running),
         RestartPlan::Supervisor => true,
         RestartPlan::Daemon => false,
@@ -1152,10 +1212,21 @@ async fn launch_local_server(
 
     match plan {
         RestartPlan::Service(label) => {
+            // A daemon started beside the service would keep its port: the service could never come up.
+            if intent == LaunchIntent::Restart && server_pid.is_some() && !service_owns_server(&facts) {
+                let state = verified_state.clone();
+                report.stopped = Some(stop_outside_service(ops, pool, config_path, state, &facts, timeouts).await?);
+            }
             let (cfg_path, launch_owned) = (config_path.to_path_buf(), launch.clone());
-            blocking(ops, move |o| o.service_restart(pool, &label, &cfg_path, &launch_owned))
-                .await?
-                .map_err(|e| os_err("OS 서비스 재시작 실패", e))?;
+            if let Err(e) =
+                blocking(ops, move |o| o.service_restart(pool, &label, &cfg_path, &launch_owned)).await?
+            {
+                let note = match report.stopped {
+                    Some(_) => bring_daemon_back(ops, pool, config_path, port, &launch.cli_bin, timeouts).await,
+                    None => String::new(),
+                };
+                return Err(os_err("OS 서비스 재시작 실패", format!("{e}{note}")));
+            }
             report.port = match (intent, verified_state) {
                 (LaunchIntent::Restart, Some(old_state)) => {
                     wait_ready_replacement(
@@ -1248,6 +1319,100 @@ async fn launch_local_server(
         }
     }
     Ok(report)
+}
+
+// ── Service install ──────────────────────────────────────────────────────
+
+/// What [`install_pool_service`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceInstallReport {
+    pub status: ServiceStatus,
+    /// The server that was stopped to hand its port over to the service.
+    pub stopped_pid: Option<u32>,
+    /// Legacy services the install retired.
+    pub retired_legacy: Vec<String>,
+}
+
+/// Register `config_path`'s OS service, running `program` — the one path of CLI
+/// `install --service` and the GUI. Refused before anything changes when the service (or a legacy
+/// one it would replace) runs another config, when an external supervisor keeps this config's
+/// server up, or when something unverifiable holds its port. A missing config is created. The
+/// verified server the service did not start is stopped first: the new service could never take
+/// its port. When that server cannot be stopped nothing is registered, and when the registration
+/// fails it is started again.
+pub async fn install_pool_service(
+    pool: PoolKind,
+    program: &Path,
+    config_path: &Path,
+) -> Result<ServiceInstallReport, LifecycleError> {
+    install_pool_service_with(&system_ops(), pool, program, config_path).await
+}
+
+pub async fn install_pool_service_with(
+    ops: &SharedOps,
+    pool: PoolKind,
+    program: &Path,
+    config_path: &Path,
+) -> Result<ServiceInstallReport, LifecycleError> {
+    let verified_state = verified_server_state(ops, config_path).await;
+    let own = ownership(ops, pool, config_path, verified_state.as_ref()).await?;
+    let facts = own.facts(verified_state.as_ref().map(|s| s.pid));
+
+    let (label, cfg_path) = (own.label.clone(), config_path.to_path_buf());
+    let (retired_legacy, conflict) = blocking(ops, move |o| {
+        let legacy: Vec<String> = o.detect_legacy(pool).into_iter().map(|l| l.label).collect();
+        let labels = legacy.iter().map(String::as_str);
+        let conflict = service_install_conflict(&label, labels, pool, &cfg_path, |l| o.service_definition(l));
+        (legacy, conflict)
+    })
+    .await?;
+    if let Some(why) = conflict {
+        return Err(LifecycleError::Os(why));
+    }
+    if external_supervisor_owns_server(&facts) {
+        return Err(LifecycleError::Os(
+            "외부 감독 프로세스가 이 풀 서버를 돌리고 있어, 서비스를 등록하면 같은 포트를 두고 부딪칩니다. 등록하지 않았습니다 — 감독 프로세스를 먼저 멈추세요."
+                .to_string(),
+        ));
+    }
+    let cfg = load_config_readonly(config_path).ok().flatten().unwrap_or_else(|| TeamProxyConfig::create_default(pool));
+    let port = cfg.effective_port();
+    let replaced_with_the_service = facts.service.is_some_and(|s| s.running) || facts.legacy.iter().any(|l| l.running);
+    if !replaced_with_the_service
+        && verified_state.as_ref().is_none_or(|s| s.port != port)
+        && port_accepts_tcp(port).await
+    {
+        return Err(LifecycleError::UnownedPortHeld { port });
+    }
+
+    // Only a registered server needs a config before login (`allowNoAccounts`).
+    if !config_path.exists() {
+        atomic_config_update(config_path, pool, |c| {
+            if c.accounts.is_empty() && c.client.is_none() {
+                c.proxy.allow_no_accounts = Some(true);
+            }
+            Ok(())
+        })
+        .map_err(|e| LifecycleError::ConfigCreate(format!("설정 생성 실패({}): {e}", config_path.display())))?;
+    }
+
+    // A server of the service itself or of a legacy one is replaced by `service_install`.
+    let timeouts = LifecycleTimeouts::for_config(&cfg);
+    let handed_over = verified_state.filter(|_| !service_owns_server(&facts) && !legacy_owns_server(&facts));
+    if let Some(server) = handed_over.clone() {
+        stop_outside_service(ops, pool, config_path, Some(server), &facts, timeouts).await?;
+    }
+    let config = service_config_for(pool, own.label.clone(), program.to_path_buf(), config_path);
+    match blocking(ops, move |o| o.service_install(&config)).await? {
+        Ok(status) => Ok(ServiceInstallReport { status, stopped_pid: handed_over.map(|s| s.pid), retired_legacy }),
+        Err(e) => {
+            let note = match handed_over {
+                Some(s) => bring_daemon_back(ops, pool, config_path, s.port, program, timeouts).await,
+                None => String::new(),
+            };
+            Err(LifecycleError::Os(format!("{e}{note}")))
+        }
+    }
 }
 
 // ── Sync ─────────────────────────────────────────────────────────────────
@@ -1449,6 +1614,12 @@ mod tests {
         notify_on_terminate: Option<Arc<tokio::sync::Notify>>,
         /// `(pid, grace)` pairs recorded by `terminate_verified_graceful`.
         graceful_terminates: Mutex<Vec<(u32, Duration)>>,
+        /// The service manager refuses `service_stop` (no user manager to ask).
+        service_stop_fails: bool,
+        /// Registering or restarting the service fails.
+        service_start_fails: bool,
+        /// Signalled processes do not end.
+        terminate_fails: bool,
         spawn_exits: bool,
         /// A spawned child that neither comes up nor exits: it only records `.server.json`
         /// (`start_as`) without passing the identity check or opening its port.
@@ -1533,6 +1704,9 @@ mod tests {
             grace: Duration,
         ) -> anyhow::Result<bool> {
             self.log(format!("terminate_graceful {}", id.pid));
+            if self.terminate_fails {
+                anyhow::bail!("process {} did not exit", id.pid);
+            }
             self.graceful_terminates.lock().unwrap().push((id.pid, grace));
             let removed = self.servers.lock().unwrap().remove(&id.pid).is_some();
             if let Some(ref notify) = self.notify_on_terminate {
@@ -1570,8 +1744,19 @@ mod tests {
             self.log(format!("service_uninstall {label}"));
             Ok(())
         }
+        fn service_install(&self, config: &ServiceConfig) -> anyhow::Result<ServiceStatus> {
+            self.log(format!("service_install {}", config.label));
+            if self.service_start_fails {
+                anyhow::bail!("Unit not found");
+            }
+            self.start_server();
+            Ok(service_status(true, true, true, None))
+        }
         fn service_stop(&self, label: &str) -> anyhow::Result<()> {
             self.log(format!("service_stop {label}"));
+            if self.service_stop_fails {
+                anyhow::bail!("Failed to connect to bus");
+            }
             let pid = self.service.lock().unwrap().as_ref().and_then(|s| s.pid);
             if let Some(pid) = pid {
                 self.servers.lock().unwrap().remove(&pid);
@@ -1586,6 +1771,9 @@ mod tests {
             _launch: &ServerLaunch,
         ) -> anyhow::Result<()> {
             self.log(format!("service_restart {label}"));
+            if self.service_start_fails {
+                anyhow::bail!("Unit not found");
+            }
             self.start_server();
             Ok(())
         }
@@ -2065,6 +2253,246 @@ mod tests {
         assert_eq!(r.plan, RestartPlan::Service("teamproxy.claude".into()));
         assert_eq!(r.port, port);
         assert_eq!(fake.calls(), ["detect_legacy", "service_restart teamproxy.claude"]);
+    }
+
+    /// What the service manager says about `cfg`'s service while daemon 31 serves `cfg`: no
+    /// process (stopped, or between two retries), one of its own that keeps failing on the taken
+    /// port, or (a Windows task) a running service without a pid.
+    const BESIDE_A_DAEMON: [(bool, Option<u32>); 3] = [(false, None), (true, Some(500)), (true, None)];
+
+    fn daemon_beside_service(cfg: &Path, port: u16, (running, pid): (bool, Option<u32>)) -> Fake {
+        record_state_with(cfg, 31, port, Some(ServerSupervision::DaemonChild));
+        Fake {
+            default_config: cfg.to_path_buf(),
+            service: Some(service_status(true, true, running, pid)).into(),
+            servers: HashMap::from([(31, None)]).into(),
+            ..Fake::default()
+        }
+    }
+
+    /// A daemon the service did not start would keep the service from ever coming up: a restart
+    /// ends that daemon first, then brings the service up.
+    #[tokio::test]
+    async fn lifecycle_restart_hands_a_daemon_beside_the_service_over_to_it() {
+        for scene in BESIDE_A_DAEMON {
+            let dir = tempfile::tempdir().unwrap();
+            let (old_port, port) = (closed_port(), reserved_port());
+            let cfg = write_config(dir.path(), port, false);
+            let (fake, ops) = fake_ops(daemon_beside_service(&cfg, old_port, scene));
+            *fake.start_as.lock().unwrap() = Some((cfg.clone(), 62, port));
+
+            let r = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, old_port, &ServerLaunch::new("/bin/tp"), PATIENT)
+                .await
+                .unwrap();
+            assert_eq!(r.plan, RestartPlan::Service("teamproxy.claude".into()), "scene {scene:?}");
+            assert_eq!(
+                fake.calls(),
+                ["detect_legacy", "terminate_graceful 31", "service_restart teamproxy.claude"],
+                "scene {scene:?}"
+            );
+            assert_eq!(r.stopped.and_then(|s| s.pid), Some(31), "scene {scene:?}");
+            assert_eq!(read_server_state(&cfg).map(|s| s.pid), Some(62), "scene {scene:?}");
+        }
+    }
+
+    /// Stopping only the daemon would hand its port to the service at the next retry: the pool
+    /// would be up again right after "stopped".
+    #[tokio::test]
+    async fn lifecycle_stop_takes_down_both_the_service_and_a_daemon_beside_it() {
+        for scene in BESIDE_A_DAEMON {
+            let dir = tempfile::tempdir().unwrap();
+            let port = closed_port();
+            let cfg = write_config(dir.path(), port, false);
+            let (fake, ops) = fake_ops(daemon_beside_service(&cfg, port, scene));
+
+            let r = stop_local_server_with(&ops, PoolKind::Anthropic, &cfg, port).await.unwrap();
+            assert!(r.stopped && r.pid_terminated, "scene {scene:?}: {r:?}");
+            assert_eq!(
+                fake.calls(),
+                ["detect_legacy", "service_stop teamproxy.claude", "terminate_graceful 31"],
+                "scene {scene:?}"
+            );
+        }
+    }
+
+    /// Without a user manager (WSL without systemd) the unit file is still there: the refusal to
+    /// stop a service that has no process must not keep the daemon up.
+    #[tokio::test]
+    async fn lifecycle_stop_ends_the_daemon_though_an_idle_service_cannot_be_asked() {
+        for ((running, pid), stops) in BESIDE_A_DAEMON.into_iter().zip([true, false, false]) {
+            let dir = tempfile::tempdir().unwrap();
+            let port = closed_port();
+            let cfg = write_config(dir.path(), port, false);
+            let (fake, ops) =
+                fake_ops(Fake { service_stop_fails: true, ..daemon_beside_service(&cfg, port, (running, pid)) });
+            let r = stop_local_server_with(&ops, PoolKind::Anthropic, &cfg, port).await;
+            assert_eq!(r.is_ok_and(|r| r.pid_terminated && r.service.is_none()), stops, "running={running}");
+            assert_eq!(fake.servers.lock().unwrap().is_empty(), stops, "running={running}");
+        }
+    }
+
+    /// A supervisor outside teamproxy runs the server next to a registered service: only the
+    /// server is replaced, by that supervisor. A service that starts its server through a shell
+    /// wrapper is still that server's owner.
+    #[tokio::test]
+    async fn lifecycle_restart_beside_a_service_follows_who_really_started_the_server() {
+        for wrapped_by_service in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (old_port, port) = (closed_port(), reserved_port());
+            let cfg = write_config(dir.path(), port, false);
+            let (fake, ops) = fake_ops(Fake {
+                respawn_on_terminate: true,
+                descendants: if wrapped_by_service { vec![(31, 500)] } else { Vec::new() }.into(),
+                ..daemon_beside_service(&cfg, old_port, (true, Some(500)))
+            });
+            record_state_with(&cfg, 31, old_port, Some(ServerSupervision::Supervisor));
+            *fake.start_as.lock().unwrap() = Some((cfg.clone(), 62, port));
+            let r = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, old_port, &ServerLaunch::new("/bin/tp"), PATIENT)
+                .await
+                .unwrap();
+            let (plan, call) = if wrapped_by_service {
+                (RestartPlan::Service("teamproxy.claude".into()), "service_restart teamproxy.claude")
+            } else {
+                (RestartPlan::Supervisor, "terminate_graceful 31")
+            };
+            assert_eq!(r.plan, plan);
+            assert_eq!(fake.calls(), ["detect_legacy", call]);
+        }
+    }
+
+    /// The daemon went down for a service that then did not start: the pool is served again.
+    #[tokio::test]
+    async fn lifecycle_restart_brings_the_daemon_back_when_the_service_does_not_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg_port, old_port) = (closed_port(), reserved_port());
+        let cfg = write_config(dir.path(), cfg_port, false);
+        let (fake, ops) =
+            fake_ops(Fake { service_start_fails: true, ..daemon_beside_service(&cfg, old_port, (false, None)) });
+        *fake.start_as.lock().unwrap() = Some((cfg.clone(), 32, old_port));
+        let err = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, old_port, &ServerLaunch::new("/bin/tp"), PATIENT)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Unit not found") && err.to_string().contains("다시 띄웠습니다"), "{err}");
+        assert_eq!(read_server_state(&cfg).map(|s| (s.pid, s.port)), Some((32, old_port)));
+    }
+
+    async fn install(ops: &SharedOps, cfg: &Path) -> Result<ServiceInstallReport, LifecycleError> {
+        install_pool_service_with(ops, PoolKind::Anthropic, Path::new("/bin/tp"), cfg).await
+    }
+
+    const INSTALL_CALL: &str = "service_install teamproxy.claude";
+
+    /// `server --daemon`, then `install --service`: the daemon ends before the service that needs
+    /// its port is registered — also when the config is not the default one, and when an
+    /// earlier registration is still retrying beside the daemon.
+    #[tokio::test]
+    async fn service_install_takes_over_from_a_running_daemon() {
+        for beside in [None, Some((false, None)), Some((true, Some(500)))] {
+            let dir = tempfile::tempdir().unwrap();
+            let port = closed_port();
+            let cfg = write_config(dir.path(), port, false);
+            let fake = Fake { service_config: beside.map(|_| cfg.clone()), ..daemon_beside_service(&cfg, port, beside.unwrap_or_default()) };
+            let (fake, ops) = fake_ops(if beside.is_some() {
+                fake
+            } else {
+                Fake { service: None.into(), default_config: dir.path().join("default.json"), ..fake }
+            });
+            let r = install(&ops, &cfg).await.unwrap();
+            assert_eq!(r.stopped_pid, Some(31), "{beside:?}");
+            let calls: Vec<String> = fake.calls().into_iter().filter(|c| c != "detect_legacy").collect();
+            assert_eq!(calls, ["terminate_graceful 31", INSTALL_CALL], "{beside:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn service_install_registers_nothing_while_the_daemon_stays_and_restores_it_on_failure() {
+        // It does not end: no service that would fail on its port for ever.
+        let dir = tempfile::tempdir().unwrap();
+        let port = closed_port();
+        let cfg = write_config(dir.path(), port, false);
+        let (fake, ops) =
+            fake_ops(Fake { terminate_fails: true, ..daemon_beside_service(&cfg, port, (false, None)) });
+        let err = install(&ops, &cfg).await.unwrap_err();
+        assert!(err.to_string().contains("중지 실패"), "{err}");
+        assert!(!fake.calls().contains(&INSTALL_CALL.to_string()), "{:?}", fake.calls());
+
+        // The registration fails: the pool that was served before is served again.
+        let dir = tempfile::tempdir().unwrap();
+        let port = reserved_port();
+        let cfg = write_config(dir.path(), port, false);
+        let (fake, ops) =
+            fake_ops(Fake { service_start_fails: true, ..daemon_beside_service(&cfg, port, (false, None)) });
+        *fake.start_as.lock().unwrap() = Some((cfg.clone(), 32, port));
+        let err = install(&ops, &cfg).await.unwrap_err();
+        assert!(err.to_string().contains("Unit not found") && err.to_string().contains("다시 띄웠습니다"), "{err}");
+        assert_eq!(read_server_state(&cfg).map(|s| s.pid), Some(32));
+    }
+
+    /// The server is the service's own, or a legacy service's (which the install retires): the
+    /// platform install replaces it, nothing is signalled from here.
+    #[tokio::test]
+    async fn service_install_leaves_a_server_it_replaces_itself_alone() {
+        for legacy_owned in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let port = closed_port();
+            let cfg = write_config(dir.path(), port, false);
+            let service = if legacy_owned { (false, None) } else { (true, Some(31)) };
+            let (fake, ops) = fake_ops(Fake {
+                legacy: if legacy_owned { vec![legacy(true, true, Some(31))] } else { Vec::new() },
+                ..daemon_beside_service(&cfg, port, service)
+            });
+            record_state_with(&cfg, 31, port, Some(ServerSupervision::Supervisor));
+            let r = install(&ops, &cfg).await.unwrap();
+            assert_eq!((r.stopped_pid, r.retired_legacy.len()), (None, usize::from(legacy_owned)));
+            let calls: Vec<String> = fake.calls().into_iter().filter(|c| c != "detect_legacy").collect();
+            assert_eq!(calls, [INSTALL_CALL], "legacy={legacy_owned}");
+        }
+    }
+
+    #[tokio::test]
+    async fn service_install_is_refused_before_anything_changes() {
+        let refused = |fake: Fake, cfg: PathBuf, why: &'static str| async move {
+            let existed = cfg.exists();
+            let (fake, ops) = fake_ops(fake);
+            let err = install(&ops, &cfg).await.unwrap_err();
+            assert!(err.to_string().contains(why), "{err}");
+            assert!(fake.calls().iter().all(|c| c == "detect_legacy"), "{why}: {:?}", fake.calls());
+            assert_eq!(cfg.exists(), existed, "{why}: no config left behind");
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("teamclaude.json");
+        // Another home's service has the label.
+        let theirs = vec![("teamproxy.claude".to_string(), ServiceDefinition::DefaultsIn("/real/.config".into()))];
+        let fake = Fake { definitions: theirs, default_config: missing.clone(), ..Fake::default() };
+        refused(fake, missing, "다른 설정").await;
+
+        // An external supervisor would bring the stopped server right back.
+        let port = closed_port();
+        let cfg = write_config(dir.path(), port, false);
+        let fake = daemon_beside_service(&cfg, port, (false, None));
+        record_state_with(&cfg, 31, port, Some(ServerSupervision::Supervisor));
+        refused(fake, cfg, "감독").await;
+
+        // Something that cannot be verified, so not stopped either, holds the port.
+        let dir = tempfile::tempdir().unwrap();
+        let port = reserved_port();
+        let _held = listen(port);
+        let cfg = write_config(dir.path(), port, false);
+        refused(Fake { default_config: cfg.clone(), ..Fake::default() }, cfg, "확인할 수 없어").await;
+    }
+
+    #[tokio::test]
+    async fn service_install_creates_the_missing_config_of_a_registered_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        // Its default port may be in use on the machine running this: the service's own server.
+        let cfg = dir.path().join("teamclaude.json");
+        let (_, ops) = fake_ops(Fake {
+            default_config: cfg.clone(),
+            service: Some(service_status(true, true, true, Some(500))).into(),
+            ..Fake::default()
+        });
+        install(&ops, &cfg).await.unwrap();
+        assert_eq!(load_config(&cfg).unwrap().unwrap().proxy.allow_no_accounts, Some(true));
     }
 
     #[tokio::test]

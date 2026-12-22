@@ -251,24 +251,9 @@ pub fn service_install_conflict<'a>(
     })
 }
 
-/// Whether the OS service manager owns the running server (so it must be stopped through the
-/// service manager — signalling the pid would just get it respawned): the service is installed
-/// and running, and its pid is the server's pid; where the OS reports no service pid, when the
-/// service runs this config (`owns_config`).
-pub fn service_owns_server(service: &ServiceStatus, server_pid: Option<u32>, owns_config: bool) -> bool {
-    if !(service.installed && service.running) {
-        return false;
-    }
-    match (service.pid, server_pid) {
-        (Some(svc), Some(srv)) => svc == srv,
-        (Some(_), None) => false,
-        (None, _) => owns_config,
-    }
-}
-
-/// Measured facts about who owns a pool's local server. Both [`plan_restart`] and
-/// [`plan_stop_legacy`] derive their answers from this single input via [`legacy_owns_server`]
-/// so restart and stop can never disagree about legacy/supervisor ownership.
+/// Measured facts about who owns a pool's local server. Install, [`plan_restart`],
+/// [`plan_stop_service`] and [`plan_stop_legacy`] all derive their answers from this single input
+/// via [`service_owns_server`] and [`legacy_owns_server`], so they can never disagree.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OwnershipFacts<'a> {
     /// The installed OS service / default legacy service serves this config path.
@@ -281,9 +266,37 @@ pub struct OwnershipFacts<'a> {
     pub server_pid: Option<u32>,
     /// Measured supervision of the running verified server (`.server.json` or live env fallback).
     pub server_supervision: Option<ServerSupervision>,
+    /// `true` when `server_pid` is a descendant of the running OS service's PID (a hand-written
+    /// unit that starts the server through a shell wrapper).
+    pub server_descends_from_service: bool,
     /// `true` when `server_pid` is a descendant of a running legacy service's PID
     /// (e.g. a shell wrapper launched by launchd).
     pub server_descends_from_legacy: bool,
+}
+
+/// Whether the OS service started the server that runs now — being registered is not enough: a
+/// daemon may hold the port while the service keeps failing on it. The service is installed and
+/// running, and its pid is the verified server's (or that server's ancestor); where the OS reports
+/// no service pid, when the service runs this config (`owns_config`) and the server was not
+/// recorded as a daemon of our own.
+pub fn service_owns_server(facts: &OwnershipFacts<'_>) -> bool {
+    let Some(service) = facts.service.filter(|s| s.installed && s.running) else {
+        return false;
+    };
+    match (service.pid, facts.server_pid) {
+        (Some(svc), Some(srv)) => svc == srv || facts.server_descends_from_service,
+        (Some(_), None) => false,
+        (None, _) => facts.owns_config && facts.server_supervision != Some(ServerSupervision::DaemonChild),
+    }
+}
+
+/// Whether `stop` goes through the service manager too: the service owns the server, or it runs
+/// this config and would bring the pool back — it is running, or it has no process right now
+/// while another server holds its port (it may be waiting for its next retry).
+pub fn plan_stop_service(facts: &OwnershipFacts<'_>) -> bool {
+    service_owns_server(facts)
+        || (facts.owns_config
+            && facts.service.is_some_and(|s| s.installed && (s.running || facts.server_pid.is_some())))
 }
 
 /// `true` when a running legacy service's own PID is directly the verified server's PID
@@ -337,7 +350,8 @@ pub fn plan_stop_legacy(facts: &OwnershipFacts<'_>) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestartPlan {
     /// The installed and enabled OS service runs this config: restart it through the service
-    /// manager (never spawn a stray daemon that would fight it for the port).
+    /// manager (never spawn a stray daemon that would fight it for the port). A server it did not
+    /// start ([`service_owns_server`]) is stopped first.
     Service(String),
     /// A direct legacy service owns the pool server (or owns an idle pool): kickstart it
     /// (its definition stays).
@@ -353,22 +367,35 @@ pub enum RestartPlan {
 
 /// Decide [`RestartPlan`] from the single [`OwnershipFacts`] snapshot.
 pub fn plan_restart(facts: &OwnershipFacts<'_>) -> RestartPlan {
-    if let Some(st) = facts.service {
-        if facts.owns_config && st.installed && st.enabled {
-            return RestartPlan::Service(st.label.clone());
-        }
+    let service = facts.service.filter(|s| s.installed && s.enabled);
+    let service_owns = service_owns_server(facts);
+    if let Some(st) = service.filter(|_| service_owns) {
+        return RestartPlan::Service(st.label.clone());
     }
+    // Before a service that does not run this server: its supervisor would bring it right back
+    // onto the port the service needs.
     if facts.server_pid.is_some()
+        && !service_owns
         && !legacy_direct_pid_match(facts)
         && (facts.server_supervision == Some(ServerSupervision::Supervisor)
             || facts.server_descends_from_legacy)
     {
         return RestartPlan::Supervisor;
     }
+    if let Some(st) = service.filter(|_| facts.owns_config) {
+        return RestartPlan::Service(st.label.clone());
+    }
     if legacy_owns_server(facts) {
         return RestartPlan::Legacy;
     }
     RestartPlan::Daemon
+}
+
+/// Whether an external supervisor that teamproxy cannot stop runs the server: stopping the server
+/// (to purge the pool, or to give its port to an OS service) would only bring it back. A legacy
+/// service is not one — `stop` and install take it down themselves.
+pub fn external_supervisor_owns_server(facts: &OwnershipFacts<'_>) -> bool {
+    plan_restart(facts) == RestartPlan::Supervisor && !plan_stop_legacy(facts)
 }
 
 /// Why a pool server is being brought up — a `--port` / `--host` override is honoured differently.
@@ -641,6 +668,14 @@ mod tests {
         assert!(conflict(ours.clone(), real_home).unwrap().contains("old"));
         assert!(conflict(ServiceDefinition::Unknown, ours).unwrap().contains("확인할 수 없습니다"));
 
+        let service_owns_server = |service: &ServiceStatus, server_pid: Option<u32>, owns_config: bool| {
+            super::service_owns_server(&OwnershipFacts {
+                owns_config,
+                service: Some(service),
+                server_pid,
+                ..Default::default()
+            })
+        };
         assert!(service_owns_server(&service(true, true, true, Some(7)), Some(7), false));
         assert!(!service_owns_server(&service(true, true, true, Some(7)), Some(8), true));
         assert!(!service_owns_server(&service(true, true, true, Some(7)), None, true));
@@ -844,6 +879,50 @@ mod tests {
             }),
             RestartPlan::Daemon
         );
+    }
+
+    /// Registered is not owning: only a server the service started is the service's.
+    #[test]
+    fn a_registered_service_owns_only_the_server_it_started() {
+        let label = || RestartPlan::Service("teamproxy.claude".into());
+        let stopped = service(true, true, false, None);
+        let retrying = service(true, true, true, Some(5));
+        let task = service(true, true, true, None);
+        let beside = |service, supervision| OwnershipFacts {
+            owns_config: true,
+            service: Some(service),
+            server_pid: Some(99),
+            server_supervision: Some(supervision),
+            ..Default::default()
+        };
+        // A daemon beside it: restart still ends at the service, stop takes the service down too.
+        for svc in [&stopped, &retrying, &task] {
+            let daemon = beside(svc, ServerSupervision::DaemonChild);
+            assert!(!service_owns_server(&daemon), "{svc:?}");
+            assert_eq!(plan_restart(&daemon), label(), "{svc:?}");
+            assert!(plan_stop_service(&daemon), "{svc:?}");
+            let theirs = OwnershipFacts { owns_config: false, ..daemon };
+            assert_eq!(plan_restart(&theirs), RestartPlan::Daemon, "{svc:?}");
+            assert!(!plan_stop_service(&theirs), "{svc:?}");
+        }
+        // An external supervisor's server beside it stays that supervisor's.
+        for svc in [&stopped, &retrying] {
+            let supervised = beside(svc, ServerSupervision::Supervisor);
+            assert_eq!(plan_restart(&supervised), RestartPlan::Supervisor, "{svc:?}");
+            assert!(external_supervisor_owns_server(&supervised), "{svc:?}");
+        }
+        // The service's own server, though its record says "supervised" as well: direct, behind a
+        // wrapper, or of a task whose pid the OS does not tell.
+        let own = service(true, true, true, Some(99));
+        let wrapped =
+            OwnershipFacts { server_descends_from_service: true, ..beside(&retrying, ServerSupervision::Supervisor) };
+        for owned in [beside(&own, ServerSupervision::Supervisor), wrapped, beside(&task, ServerSupervision::Supervisor)] {
+            assert!(service_owns_server(&owned), "{owned:?}");
+            assert_eq!(plan_restart(&owned), label(), "{owned:?}");
+            assert!(plan_stop_service(&owned) && !external_supervisor_owns_server(&owned), "{owned:?}");
+        }
+        // Nothing runs: an idle service is left as it is.
+        assert!(!plan_stop_service(&OwnershipFacts { owns_config: true, service: Some(&stopped), ..Default::default() }));
     }
 
     #[test]

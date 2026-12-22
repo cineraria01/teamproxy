@@ -35,9 +35,7 @@ use teamproxy_core::gemini_mcp::accounts::{
 use teamproxy_core::gemini_mcp::registration::{self as gemini_registration, Registration};
 use teamproxy_core::gemini_mcp::relay::{self as gemini_relay, RelayStatus};
 use teamproxy_core::gemini_mcp::{GeminiError, RelaySessionState, ScanResult, UsageRefreshResult};
-use teamproxy_core::lifecycle::{
-    ensure_reauth_identity, service_install_conflict, service_owns_config, RestartPlan, SyncOutcome,
-};
+use teamproxy_core::lifecycle::{ensure_reauth_identity, service_owns_config, RestartPlan, SyncOutcome};
 use teamproxy_core::subscription::normalize_subscription_cancellation;
 use teamproxy_core::metrics::HostTracker;
 use teamproxy_core::providers::agy::{
@@ -69,10 +67,11 @@ use teamproxy_platform::{
     create_unique_private_dir, default_bin_dir, default_config_dir, default_tailscale_bin,
     expand_tilde, is_process_alive, open_browser, plan_self_link, platform_name,
     private_temp_root, remove_multicall_link, resolve_binary_in_path, self_link_removable,
-    service_install, service_status, service_stop, service_uninstall, LegacyService, SelfLinkPlan, ServiceConfig, ServiceDefinition, ServiceStatus, TempDirGuard, SELF_LINK_NAME,
+    service_status, service_stop, service_uninstall, LegacyService, SelfLinkPlan, ServiceConfig, ServiceDefinition, ServiceStatus, TempDirGuard, SELF_LINK_NAME,
 };
 use teamproxy_server::auto_update_task::{announce_this_process, effective_target_installed_version, APP_CHECKER};
 use teamproxy_server::lifecycle::{
+    install_pool_service, ServiceInstallReport,
     local_server_port, notify_running_server_sync as notify_server_sync,
     probe_local_server, purge_pool, restart_local_server_opt, server_log_path, stop_local_server,
     RestartReport, StopReport,
@@ -4679,7 +4678,8 @@ pub async fn install_cli_and_services(register_service: bool) -> Result<String, 
 trait ServiceOps {
     fn status(&self, label: &str) -> Result<ServiceStatus, String>;
     fn status_for_display(&self, label: &str) -> Result<ServiceStatus, String>;
-    fn install(&self, cfg: &ServiceConfig) -> Result<(), String>;
+    /// Register the pool's service, taking over from a running daemon ([`install_pool_service`]).
+    fn install(&self, pool: PoolKind, program: &Path, cfg_path: &Path) -> Result<ServiceInstallReport, String>;
     fn stop(&self, label: &str) -> Result<(), String>;
     fn uninstall(&self, label: &str) -> Result<(), String>;
     fn definition(&self, label: &str) -> ServiceDefinition;
@@ -4697,8 +4697,11 @@ impl ServiceOps for OsServices {
     fn status_for_display(&self, label: &str) -> Result<ServiceStatus, String> {
         teamproxy_platform::service_status_for_display(label).map_err(|e| e.to_string())
     }
-    fn install(&self, cfg: &ServiceConfig) -> Result<(), String> {
-        service_install(cfg).map(|_| ()).map_err(|e| e.to_string())
+    fn install(&self, pool: PoolKind, program: &Path, cfg_path: &Path) -> Result<ServiceInstallReport, String> {
+        // Called from `spawn_blocking`, off the async workers.
+        tokio::runtime::Handle::current()
+            .block_on(install_pool_service(pool, program, cfg_path))
+            .map_err(|e| e.to_string())
     }
     fn stop(&self, label: &str) -> Result<(), String> {
         service_stop(label).map_err(|e| e.to_string())
@@ -4739,56 +4742,42 @@ fn install_cli_and_services_at(
     register_service: bool,
     services: &dyn ServiceOps,
 ) -> Result<String, String> {
+    // One pool that fails must not leave the others without commands: every step is tried and
+    // all failures are told together, as `teamproxy install` does.
+    let mut failures: Vec<String> = Vec::new();
+    let mut handed_over: Vec<&str> = Vec::new();
     let _install_lock = cli_tools::try_acquire_install_lock_in(cfg_dir)
         .map_err(|e| redact_log_line(&e.to_string()))?;
     let mut retired_labels: Vec<String> = Vec::new();
 
-    let self_link_note = install_self_link(cli_bin, bin_dir)?;
+    let self_link_note = install_self_link(cli_bin, bin_dir).unwrap_or_else(|e| {
+        failures.push(e);
+        String::new()
+    });
     for pool in PoolKind::ALL {
-        create_multicall_link(cli_bin, bin_dir, pool.cli_name())
-            .map_err(|e| format!("심볼릭 링크 생성 실패({}): {e}", pool.cli_name()))?;
+        if let Err(e) = create_multicall_link(cli_bin, bin_dir, pool.cli_name()) {
+            failures.push(format!("심볼릭 링크 생성 실패({}): {e}", pool.cli_name()));
+        }
         if pool == PoolKind::Cursor {
             let _ = create_multicall_link(cli_bin, bin_dir, "teamcursor");
         }
-        let cfg_path = pool_config_path(cfg_dir, pool);
-        let label = ServiceConfig::default_label(pool.pool_key());
-        // `service_install` itself retires (and backs up) legacy `com.hyeongsu.team*`
-        // services of the pool, restoring them if the install fails; they are only listed
-        // here for the result message and the ownership check.
-        let legacy_before: Vec<String> = register_service
-            .then(|| services.status(&label).ok())
-            .flatten()
-            .map(|s| s.legacy.into_iter().map(|l| l.label).collect())
-            .unwrap_or_default();
         if register_service {
-            let legacy = legacy_before.iter().map(String::as_str);
-            if let Some(why) = service_install_conflict(&label, legacy, pool, &cfg_path, |l| services.definition(l)) {
-                return Err(format!("{} 자동 시작 서비스 등록 실패: {why}", pool_display_label(pool)));
+            match services.install(pool, cli_bin, &pool_config_path(cfg_dir, pool)) {
+                Ok(report) => {
+                    if report.stopped_pid.is_some() {
+                        handed_over.push(pool_display_label(pool));
+                    }
+                    retired_labels.extend(report.retired_legacy);
+                }
+                Err(e) => failures.push(format!("{} 자동 시작 서비스 등록 실패: {e}", pool_display_label(pool))),
             }
         }
-        // Same rule as `teamproxy install`: only a registered server needs a config before login.
-        // Locked read-modify-write, and a remote-client config never gets `allowNoAccounts`.
-        if register_service && !cfg_path.exists() {
-            atomic_config_update(&cfg_path, pool, |c| {
-                if needs_allow_no_accounts(c) {
-                    c.proxy.allow_no_accounts = Some(true);
-                }
-                Ok(())
-            })
-            .map_err(|e| format!("기본 설정 생성 실패({}): {e}", cfg_path.display()))?;
-        }
-        if register_service {
-            let svc_cfg = teamproxy_server::lifecycle::service_config_for(
-                pool,
-                label,
-                cli_bin.to_path_buf(),
-                &cfg_path,
-            );
-            services
-                .install(&svc_cfg)
-                .map_err(|e| format!("{} 자동 시작 서비스 등록 실패: {e}", pool_display_label(pool)))?;
-            retired_labels.extend(legacy_before);
-        }
+    }
+    if !failures.is_empty() {
+        return Err(redact_log_line(&format!(
+            "일부 항목을 설치하지 못했습니다: {} — 나머지 항목은 설치했습니다.",
+            failures.join(" / ")
+        )));
     }
     let pool_count = PoolKind::ALL.len();
     let retired_note = if retired_labels.is_empty() {
@@ -4796,9 +4785,14 @@ fn install_cli_and_services_at(
     } else {
         format!(" · 레거시 서비스 정리(백업): {}", retired_labels.join(", "))
     };
+    let handed_over_note = if handed_over.is_empty() {
+        String::new()
+    } else {
+        format!(" · 실행 중이던 서버를 서비스에 넘김: {}", handed_over.join(", "))
+    };
     Ok(if register_service {
         format!(
-            "{pool_count}개 풀 CLI 명령({}) 및 OS 자동 시작 서비스 설치를 완료했습니다{retired_note}{self_link_note}.",
+            "{pool_count}개 풀 CLI 명령({}) 및 OS 자동 시작 서비스 설치를 완료했습니다{handed_over_note}{retired_note}{self_link_note}.",
             bin_dir.display()
         )
     } else {
@@ -9272,6 +9266,8 @@ mod tests {
         display_error: Option<&'static str>,
         /// What the service manager holds for every label.
         definition: ServiceDefinition,
+        /// The pool whose registration fails, and why.
+        install_error: Option<(PoolKind, &'static str)>,
         calls: Mutex<Vec<String>>,
     }
 
@@ -9281,6 +9277,7 @@ mod tests {
                 status,
                 display_error: None,
                 definition: ServiceDefinition::Absent,
+                install_error: None,
                 calls: Mutex::new(Vec::new()),
             }
         }
@@ -9309,9 +9306,22 @@ mod tests {
                 s
             })
         }
-        fn install(&self, cfg: &ServiceConfig) -> Result<(), String> {
-            self.calls.lock().unwrap().push(format!("install {}", cfg.label));
-            Ok(())
+        fn install(&self, pool: PoolKind, _program: &Path, cfg_path: &Path) -> Result<ServiceInstallReport, String> {
+            // The refusals themselves are tested where the shared install lives (server lifecycle).
+            let label = ServiceConfig::default_label(pool.pool_key());
+            let conflict = teamproxy_core::lifecycle::service_install_conflict(&label, None, pool, cfg_path, |l| self.definition(l));
+            if let Some(why) = conflict {
+                return Err(why);
+            }
+            self.calls.lock().unwrap().push(format!("install {label}"));
+            match self.install_error {
+                Some((failing, why)) if failing == pool => Err(why.to_string()),
+                _ => Ok(ServiceInstallReport {
+                    status: service_state(true, true),
+                    stopped_pid: Some(31),
+                    retired_legacy: Vec::new(),
+                }),
+            }
         }
         fn stop(&self, label: &str) -> Result<(), String> {
             self.calls.lock().unwrap().push(format!("stop {label}"));
@@ -9532,6 +9542,29 @@ mod tests {
         let unreadable = FakeServices::new(Err("조회 거부".into()));
         assert!(uninstall_cli_and_services_at(&bin_dir, &cfg_dir, true, &unreadable).is_err());
         assert!(acted(&unreadable).is_empty(), "{:?}", unreadable.calls());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One pool's service cannot be registered: the other five still get their commands and
+    /// services, and the message names only the failure.
+    #[test]
+    fn gui_install_goes_on_with_the_other_pools_when_one_registration_fails() {
+        let (dir, cli_bin, bin_dir, cfg_dir) = install_layout("one-pool-fails");
+        let mut services = FakeServices::new(Ok(service_state(false, false)));
+        services.install_error = Some((PoolKind::Anthropic, "Bootstrap failed: 5"));
+        let err = install_cli_and_services_at(&cli_bin, &bin_dir, &cfg_dir, true, &services).unwrap_err();
+        assert!(err.contains("Claude") && err.contains("Bootstrap failed: 5"), "{err}");
+        assert_eq!(err.matches("등록 실패").count(), 1, "{err}");
+        for pool in PoolKind::ALL {
+            assert!(alias_installed(&bin_dir, pool.cli_name()), "{} installed", pool.cli_name());
+            let label = ServiceConfig::default_label(pool.pool_key());
+            assert!(services.calls().contains(&format!("install {label}")), "{:?}", services.calls());
+        }
+
+        // All of them fine: the message says which running servers the services took over.
+        let services = FakeServices::new(Ok(service_state(false, false)));
+        let ok = install_cli_and_services_at(&cli_bin, &bin_dir, &cfg_dir, true, &services).unwrap();
+        assert!(ok.contains("서비스에 넘김"), "{ok}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

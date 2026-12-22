@@ -41,7 +41,7 @@ use teamproxy_core::config::{
 };
 pub use teamproxy_core::lifecycle::MULTICALL_BIN_NAMES;
 use teamproxy_core::lifecycle::{
-    ensure_reauth_identity, service_install_conflict, service_owns_config, RestartPlan, SyncOutcome,
+    ensure_reauth_identity, service_owns_config, RestartPlan, SyncOutcome,
 };
 use teamproxy_core::providers::agy::{
     build_agy_run_env, login_agy_oauth, parse_agy_credentials, parse_agy_stored_login,
@@ -78,14 +78,14 @@ use teamproxy_platform::{
     create_multicall_link, default_bin_dir, default_config_dir, default_tailscale_bin,
     is_process_alive, open_browser, plan_self_link, remove_multicall_link,
     self_binary_path, self_link_path, self_link_removable,
-    service_install, write_atomic_file, SelfLinkPlan,
+    write_atomic_file, SelfLinkPlan,
     ServiceConfig, TempDirGuard, SELF_LINK_NAME,
 };
 use teamproxy_server::auto_update_task::{live_checkers_at, UpdateChecker};
 use teamproxy_server::lifecycle::{
     local_server_owned, local_server_port, port_accepts_tcp, probe_local_server,
     probe_local_server_with, purge_pool_with, respawn_daemon_local_server_with,
-    restart_local_server_with, service_config_for, start_local_server_with, stop_local_server,
+    install_pool_service, restart_local_server_with, start_local_server_with, stop_local_server,
     system_ops, verified_local_server, LifecycleError, LifecycleOps, LifecycleTimeouts, RestartReport, ServerLaunch,
     SharedOps, StopReport,
 };
@@ -1537,6 +1537,9 @@ pub fn stop_report_json(report: &StopReport) -> Value {
 pub fn stop_report_lines(pool: PoolKind, report: &StopReport) -> Vec<String> {
     let title = pool.display_title();
     let mut out = vec![match (&report.service, report.stopped, report.pid) {
+        (Some(label), _, Some(pid)) if report.pid_terminated => {
+            format!("[{title}] OS 서비스({label})와 따로 떠 있던 서버(pid {pid})를 중지했습니다.")
+        }
         (Some(label), _, _) => format!("[{title}] OS 서비스를 중지했습니다 ({label})."),
         (None, true, Some(pid)) => format!("[{title}] 서버를 중지했습니다 (pid {pid})."),
         (None, true, None) => format!("[{title}] 서버를 중지했습니다."),
@@ -1602,6 +1605,9 @@ pub fn restart_report_lines(pool: PoolKind, report: &RestartReport, pid: Option<
     let mut out = Vec::new();
     match report.plan {
         RestartPlan::Service(ref label) => {
+            if let Some(ref stopped) = report.stopped {
+                out.extend(stop_report_lines(pool, stopped));
+            }
             out.push(format!("[{title}] OS 서비스를 재시작했습니다 ({label}, 포트 {}).", report.port))
         }
         RestartPlan::Legacy => {
@@ -5340,50 +5346,39 @@ async fn cmd_install(pools: &[PoolKind], args: &[String]) -> i32 {
         }
 
         let cfg_path = pool_config_path(&cfg_dir, *pool);
-        let label = ServiceConfig::default_label(pool.pool_key());
-        // Labels are per OS user: never take over (or retire) a service that runs another config.
-        let conflict = register_service
-            .then(|| {
-                let legacy = teamproxy_platform::detect_legacy_services(pool.pool_key());
-                let legacy = legacy.iter().map(|l| l.label.as_str());
-                service_install_conflict(&label, legacy, *pool, &cfg_path, teamproxy_platform::service_definition)
-            })
-            .flatten();
-        // Only a registered server needs a config before login (`allowNoAccounts`); links alone leave none behind.
-        let cfg_status = if cfg_path.exists() {
-            "existing_kept"
-        } else if !register_service || conflict.is_some() {
-            "not_created"
-        } else {
-            let mut def = TeamProxyConfig::create_default(*pool);
-            def.proxy.allow_no_accounts = Some(true);
-            if let Err(e) = teamproxy_core::config::save_config_atomic(&cfg_path, &def) {
-                if as_json {
-                    return emit_json_err("config_failed", &e.to_string());
-                }
-                eprint_redacted(&format!("설정 생성 실패({}): {e}", cfg_path.display()));
-                return 1;
-            }
-            "created"
-        };
-
+        let had_config = cfg_path.exists();
         let mut svc_status = Value::Null;
         if register_service {
-            // `service_install` retires a legacy service on the same port itself, as one step
-            // with the install (rolled back together when the install fails).
-            let svc_cfg = service_config_for(*pool, label.clone(), exe.clone(), &cfg_path);
-            let installed = match conflict {
-                Some(why) => Err(anyhow!(why)),
-                None => service_install(&svc_cfg),
-            };
-            match installed {
-                Ok(st) => svc_status = serde_json::to_value(st).unwrap_or(Value::Null),
+            let label = ServiceConfig::default_label(pool.pool_key());
+            match install_pool_service(*pool, &exe, &cfg_path).await {
+                Ok(report) => {
+                    if let (Some(pid), false) = (report.stopped_pid, as_json) {
+                        println!("[{}] 실행 중이던 서버(pid {pid})를 멈추고 OS 서비스에 넘겼습니다.", pool.display_title());
+                    }
+                    svc_status = serde_json::to_value(report.status).unwrap_or(Value::Null);
+                    if let Some(pid) = report.stopped_pid {
+                        svc_status["stoppedPid"] = json!(pid);
+                    }
+                }
+                Err(LifecycleError::ConfigCreate(e)) => {
+                    if as_json {
+                        return emit_json_err("config_failed", &e);
+                    }
+                    eprint_redacted(&e);
+                    return 1;
+                }
                 Err(e) => {
                     service_failures.push(format!("{} 서비스 등록({label}): {e}", pool.cli_name()));
                     svc_status = json!({ "error": e.to_string() });
                 }
             }
         }
+        // Links alone, or a refused service, leave no config behind.
+        let cfg_status = match (had_config, cfg_path.exists()) {
+            (true, _) => "existing_kept",
+            (false, true) => "created",
+            (false, false) => "not_created",
+        };
 
         installed_pools.insert(
             pool.pool_key().to_string(),
@@ -7683,6 +7678,9 @@ mod tests {
         assert_eq!(j["service"], "teamproxy.claude");
         assert_eq!(j["pid"], 9);
         assert!(j.get("reason").is_none());
+        // A daemon beside the service went down with it: both are named.
+        let both = stop_report_lines(PoolKind::Anthropic, &StopReport { pid_terminated: true, ..svc });
+        assert!(both[0].contains("teamproxy.claude") && both[0].contains("pid 9"), "{both:?}");
 
         let daemon = RestartReport {
             plan: RestartPlan::Daemon,
@@ -7701,6 +7699,11 @@ mod tests {
 
         let service = RestartReport { plan: RestartPlan::Service("svc".into()), port: 1, stopped: None, legacy_restarted: Vec::new() };
         assert_eq!(restart_report_json(&service, None)["service"], "svc");
+        // A server the service had not started was stopped on the way.
+        let handed_over = RestartReport { stopped: daemon.stopped.clone(), ..service };
+        assert_eq!(restart_report_json(&handed_over, None)["stoppedPid"], 11);
+        let lines = restart_report_lines(PoolKind::Codex, &handed_over, None);
+        assert!(lines[0].contains("pid 11") && lines[1].contains("svc"), "{lines:?}");
 
         let supervisor = RestartReport {
             plan: RestartPlan::Supervisor,
@@ -8375,6 +8378,12 @@ mod tests {
         }
         fn default_config_path(&self, _pool: PoolKind) -> PathBuf {
             self.default_config.clone()
+        }
+        fn service_install(
+            &self,
+            _config: &ServiceConfig,
+        ) -> anyhow::Result<teamproxy_platform::ServiceStatus> {
+            anyhow::bail!("a hand-over never installs a service")
         }
         fn service_stop(&self, _label: &str) -> Result<()> {
             self.calls.lock().unwrap().push("service_stop".into());
