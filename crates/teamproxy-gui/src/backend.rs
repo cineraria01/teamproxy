@@ -18,7 +18,7 @@ use teamproxy_core::cli_tools::{self, ExternalCliStatus, ALL_EXTERNAL_CLIS};
 use teamproxy_core::byok::{
     clear_shared_byok_basic_auth, disable_byok, enable_byok, ensure_shared_byok_config,
     format_byok_base_url, load_shared_byok_config, normalize_byok_config_with_shared,
-    rotate_byok_key, rotate_shared_byok_key, set_shared_byok_basic_auth, set_shared_byok_enabled,
+    read_shared_byok_of, rotate_byok_key, rotate_shared_byok_key, set_shared_byok_basic_auth, set_shared_byok_enabled,
     SharedByokConfig, DEFAULT_BYOK_PREFIX, DEFAULT_MAX_CONCURRENT, DEFAULT_MIN_USABLE_ACCOUNTS,
 };
 use teamproxy_core::config::{
@@ -4154,7 +4154,8 @@ pub async fn byok_enable_auto(pool: PoolKind) -> Result<ByokActionOutcome, Strin
 
     let mut outcome_opt = None;
     let updated = atomic_config_update(&cfg_path, pool, |c| {
-        outcome_opt = Some(enable_byok(c));
+        let shared = read_shared_byok_of(c);
+        outcome_opt = Some(enable_byok(c, shared.as_ref()));
         Ok(())
     })
     .map_err(|e| e.to_string())?;

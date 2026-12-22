@@ -23,7 +23,7 @@ use teamproxy_core::auto_update::{
 };
 use teamproxy_core::byok::{
     clear_shared_byok_basic_auth, disable_byok, enable_byok, ensure_shared_byok_config,
-    format_byok_base_url, normalize_byok_config_with_shared,
+    format_byok_base_url, normalize_byok_config_with_shared, read_shared_byok_of,
     rotate_byok_key, rotate_shared_byok_key, set_shared_byok_basic_auth,
 };
 use teamproxy_core::cli_tools::{
@@ -4438,7 +4438,8 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
                 if let Some(pfx) = flag_value_before_sep(args, "--prefix") {
                     cfg.byok.get_or_insert_with(Default::default).prefix = Some(pfx);
                 }
-                enable_res = Some(enable_byok(cfg));
+                let shared = read_shared_byok_of(cfg);
+                enable_res = Some(enable_byok(cfg, shared.as_ref()));
                 Ok(())
             })?;
             let res = enable_res.ok_or_else(|| anyhow!("BYOK 활성화 결과를 얻지 못했습니다."))?;

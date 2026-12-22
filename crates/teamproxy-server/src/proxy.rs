@@ -2850,13 +2850,14 @@ async fn handle_teamproxy_control(
         let allow_local = body_json
             .get("allowLocalWithoutKey")
             .and_then(|v| v.as_bool());
+        let (_, shared_byok) = shared.resolve_byok_config();
         let update_res = update_config(&shared, move |cfg| {
             if let Some(al) = allow_local {
                 cfg.byok
                     .get_or_insert_with(Default::default)
                     .allow_local_without_key = Some(al);
             }
-            Ok(enable_byok(cfg))
+            Ok(enable_byok(cfg, shared_byok.as_ref()))
         })
         .await;
         match update_res {

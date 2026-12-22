@@ -146,8 +146,13 @@ pub fn format_byok_base_url(port: u16, prefix: &str) -> String {
 /// Enable BYOK on `config`. If `byok.apiKey` is absent, placeholder, or weak (< 20 chars),
 /// automatically generates a strong CSPRNG fixed key (`byok-<64 hex>`).
 /// Leaves `byok.min_usable_accounts` as `None` (clearing any stale per-pool override on explicit
-/// re-enable) so the pool inherits `SharedByokConfig.min_usable_accounts` (default `1`).
-pub fn enable_byok(config: &mut TeamProxyConfig) -> ByokEnableResult {
+/// re-enable) so the pool inherits `SharedByokConfig.min_usable_accounts` (default `1`); a
+/// `prefix` or `maxConcurrent` the user never gave this pool stays unset the same way. The
+/// result reports what the pool serves with, given the `shared` configuration.
+pub fn enable_byok(
+    config: &mut TeamProxyConfig,
+    shared: Option<&SharedByokConfig>,
+) -> ByokEnableResult {
     let port = config.effective_port();
     let byok = config.byok.get_or_insert_with(ByokConfig::default);
     let existing = byok.api_key.as_deref().unwrap_or("").trim();
@@ -158,27 +163,23 @@ pub fn enable_byok(config: &mut TeamProxyConfig) -> ByokEnableResult {
     } else {
         (existing.to_string(), false)
     };
-    let prefix = normalize_prefix(byok.prefix.as_deref()).unwrap_or_else(|| DEFAULT_BYOK_PREFIX.to_string());
-    byok.prefix = Some(prefix.clone());
+    byok.prefix = byok.prefix.take().and_then(|p| normalize_prefix(Some(&p)));
     byok.enabled = Some(true);
     let allow_local = byok.allow_local_without_key.unwrap_or(false);
     byok.allow_local_without_key = Some(allow_local);
     byok.min_usable_accounts = None;
-    let max_conc = byok
-        .max_concurrent
-        .unwrap_or(DEFAULT_MAX_CONCURRENT)
-        .max(1);
-    byok.max_concurrent = Some(max_conc);
+    byok.max_concurrent = byok.max_concurrent.map(|n| n.max(1));
+    let effective = normalize_byok_config_with_shared(Some(byok), shared);
 
     ByokEnableResult {
         enabled: true,
         generated,
         api_key,
-        base_url: format_byok_base_url(port, &prefix),
-        prefix,
+        base_url: format_byok_base_url(port, &effective.prefix),
+        prefix: effective.prefix,
         allow_local_without_key: allow_local,
-        min_usable_accounts: DEFAULT_MIN_USABLE_ACCOUNTS,
-        max_concurrent: max_conc,
+        min_usable_accounts: effective.min_usable_accounts,
+        max_concurrent: effective.max_concurrent,
     }
 }
 
@@ -278,6 +279,15 @@ pub fn load_shared_byok_config(path: &Path) -> Result<Option<SharedByokConfig>> 
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err.into()),
     }
+}
+
+/// The shared configuration `config`'s pool inherits from, read without creating it. `None` when
+/// it is missing or unreadable, or its path means another file to the server than to this process.
+pub fn read_shared_byok_of(config: &TeamProxyConfig) -> Option<SharedByokConfig> {
+    if crate::config::relative_shared_byok_config(config).is_some() {
+        return None;
+    }
+    load_shared_byok_config(&config.effective_shared_byok_path()).ok().flatten()
 }
 
 /// Atomically persist the shared BYOK configuration with `0600` secret permissions.
@@ -1348,7 +1358,7 @@ mod tests {
         let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
         assert!(!normalize_byok_config(cfg.byok.as_ref()).enabled);
 
-        let res = enable_byok(&mut cfg);
+        let res = enable_byok(&mut cfg, None);
         assert!(res.enabled);
         assert!(res.generated);
         assert!(res.api_key.starts_with("byok-"));
@@ -1358,7 +1368,7 @@ mod tests {
         // Disabling preserves key; re-enabling keeps the same key without regenerating.
         disable_byok(&mut cfg);
         assert!(!normalize_byok_config(cfg.byok.as_ref()).enabled);
-        let res2 = enable_byok(&mut cfg);
+        let res2 = enable_byok(&mut cfg, None);
         assert!(!res2.generated);
         assert_eq!(res2.api_key, res.api_key);
 
@@ -1973,7 +1983,7 @@ mod tests {
         assert!(norm.enabled);
         assert_eq!(norm.pool_api_key, rotated);
         // Rotation preserves an explicit `Some(true)` as well.
-        enable_byok(&mut cfg);
+        enable_byok(&mut cfg, None);
         rotate_byok_key(&mut cfg);
         assert_eq!(cfg.byok.as_ref().unwrap().enabled, Some(true));
 
@@ -2308,7 +2318,7 @@ mod tests {
     fn enable_byok_leaves_min_usable_accounts_unset_to_inherit_shared() {
         for pool in [PoolKind::Anthropic, PoolKind::Codex, PoolKind::Gateway] {
             let mut cfg = TeamProxyConfig::create_default(pool);
-            let res = enable_byok(&mut cfg);
+            let res = enable_byok(&mut cfg, None);
             assert_eq!(res.min_usable_accounts, DEFAULT_MIN_USABLE_ACCOUNTS);
             let byok = cfg.byok.as_ref().expect("byok section created");
             assert_eq!(byok.min_usable_accounts, None);
@@ -2332,6 +2342,30 @@ mod tests {
             assert!(!admit_byok(2, 0, &norm_custom).ok);
             assert!(admit_byok(3, 0, &norm_custom).ok);
         }
+    }
+
+    #[test]
+    fn enable_byok_keeps_inheriting_the_shared_prefix_and_concurrency() {
+        let mut shared = shared_with_key(true);
+        shared.prefix = "/ai".to_string();
+        shared.max_concurrent = 10;
+        shared.min_usable_accounts = 3;
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Codex);
+        disable_byok(&mut cfg);
+        let res = enable_byok(&mut cfg, Some(&shared));
+        let norm = normalize_byok_config_with_shared(cfg.byok.as_ref(), Some(&shared));
+        assert_eq!((norm.prefix.as_str(), norm.max_concurrent), ("/ai", 10));
+        // What it reports is what the pool really serves with.
+        assert_eq!((res.prefix.as_str(), res.max_concurrent, res.min_usable_accounts), ("/ai", 10, 3));
+        assert!(res.base_url.ends_with(":3457/ai/v1"), "{}", res.base_url);
+
+        // Values the user gave this pool stay its own.
+        let own = cfg.byok.as_mut().unwrap();
+        own.prefix = Some("/mine/".to_string());
+        own.max_concurrent = Some(4);
+        let res = enable_byok(&mut cfg, Some(&shared));
+        assert_eq!((res.prefix.as_str(), res.max_concurrent), ("/mine", 4));
+        assert_eq!(cfg.byok.as_ref().unwrap().max_concurrent, Some(4));
     }
 
     #[test]
@@ -2365,7 +2399,7 @@ mod tests {
 
         // Explicit `byok on` (`enable_byok`) clears the stale override back to shared inheritance
         // while preserving existing key and unknown `extra` fields.
-        let res = enable_byok(&mut cfg);
+        let res = enable_byok(&mut cfg, None);
         assert!(res.enabled);
         assert!(!res.generated);
         assert_eq!(res.api_key, legacy_key);

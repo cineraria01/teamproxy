@@ -1715,6 +1715,24 @@ fn remote_byok_rotate_and_enable_explain_a_withheld_key() {
 }
 
 #[test]
+fn byok_off_then_on_keeps_the_shared_prefix_and_concurrency() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg_path = home.path().join("teamclaude.json");
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+    cfg.proxy.port = closed_port();
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let shared = json!({ "enabled": true, "apiKey": format!("byok-{}", "0".repeat(64)), "prefix": "/ai", "maxConcurrent": 10 });
+    std::fs::write(home.path().join("teamproxy-byok.json"), shared.to_string()).unwrap();
+    assert!(run_in(home.path(), &cfg_path, &["byok", "off", "--json"]).status.success());
+    let out = run_in(home.path(), &cfg_path, &["byok", "on", "--json"]);
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((&j["prefix"], &j["maxConcurrent"]), (&json!("/ai"), &json!(10)), "{j}");
+    assert!(j["baseUrl"].as_str().unwrap().ends_with("/ai/v1"), "{j}");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert!(saved["byok"].get("prefix").is_none() && saved["byok"].get("maxConcurrent").is_none(), "{}", saved["byok"]);
+}
+
+#[test]
 fn uninstall_without_a_service_manager_succeeds_when_no_unit_exists() {
     // Linux only: with `PATH` emptied, `systemctl` cannot run there, so the machine's real user
     // services are never touched. Other OS service managers may be found outside `PATH`.
