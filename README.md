@@ -80,6 +80,7 @@ cargo build --release --workspace
 - 앱(DMG·zip·tar.gz를 복사해 쓰는 GUI)은 **이 기계에서 처음 정상 실행할 때 한 번만**(GUI 설정 파일 `~/.config/teamproxy-gui.json`도 풀 설정 파일도 없을 때) 같은 설치를 진행합니다. 업데이트 뒤 실행, 로그인 자동 시작(`--minimized`), 그 뒤의 실행에서는 설치하지 않습니다. 진행·실패·다시 설치는 대시보드와 설치 탭에 보입니다.
 - 설치가 끝나면 재시작 없이 바로 로그인할 수 있습니다(`teamclaude login` 등). 로그인 자체는 자동으로 하지 않습니다.
 - Grok·Cursor CLI는 지금처럼 원하는 때 설치 탭이나 `teamproxy cli install grok|cursor`로 설치합니다. 게이트웨이는 CLI가 필요 없습니다.
+- `cursor-agent`가 Grok 통합판으로 바뀐 기계에서는 남아 있는 Cursor 단독판을 자동으로 씁니다(통합판은 프록시를 거칠 수 없습니다). 단독판이 없으면 `teamproxy cli install cursor`로 설치하거나 `TEAMBUILD_CURSOR_BIN`으로 지정하세요.
 - 같은 CLI를 두 곳(앱과 터미널 등)에서 동시에 설치하지 않도록 CLI마다 잠금을 잡습니다. 이미 진행 중이면 기다리지 않고 바로 알려 줍니다.
 
 ---

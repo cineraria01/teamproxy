@@ -1042,6 +1042,14 @@ pub fn default_cursor_bin_candidates() -> Vec<PathBuf> {
     out
 }
 
+pub fn default_cursor_versions_dir() -> PathBuf {
+    crate::windows_render::cursor_versions_dir(&local_app_data())
+}
+
+pub fn cursor_build_executable(build_dir: &Path) -> Option<PathBuf> {
+    crate::windows_render::cursor_build_executable(build_dir, Path::is_file)
+}
+
 /// `ego-browser` outside `PATH` (assumed locations — the official install path is unconfirmed):
 /// the user bin dir, then a per-user `%LOCALAPPDATA%\Programs` install; a real `.exe` before a
 /// `.cmd` launcher.

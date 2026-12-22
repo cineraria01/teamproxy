@@ -1020,6 +1020,17 @@ pub fn default_cursor_bin_candidates() -> Vec<PathBuf> {
     vec![bin.join("cursor-agent"), bin.join("agent")]
 }
 
+/// `cursor.com/install` unpacks each build into `~/.local/share/cursor-agent/versions/<build>`
+/// (the same folder as on Linux, not `~/Library`).
+pub fn default_cursor_versions_dir() -> PathBuf {
+    home_dir().join(".local").join("share").join("cursor-agent").join("versions")
+}
+
+/// The launcher inside one unpacked Cursor build.
+pub fn cursor_build_executable(build_dir: &Path) -> Option<PathBuf> {
+    Some(build_dir.join("cursor-agent")).filter(|p| is_executable_file(p))
+}
+
 /// `ego-browser` install locations outside a shell `PATH` (an app launched from Finder has
 /// only the system `PATH`): the user bin dir, then Homebrew's prefixes.
 pub fn default_ego_browser_candidates() -> Vec<PathBuf> {

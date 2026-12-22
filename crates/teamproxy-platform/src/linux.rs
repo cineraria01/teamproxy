@@ -898,6 +898,17 @@ pub fn default_cursor_bin_candidates() -> Vec<PathBuf> {
     vec![bin.join("cursor-agent"), bin.join("agent")]
 }
 
+/// `cursor.com/install` unpacks each build into `~/.local/share/cursor-agent/versions/<build>`
+/// (always under the home directory; it does not read `XDG_DATA_HOME`).
+pub fn default_cursor_versions_dir() -> PathBuf {
+    home_dir().join(".local").join("share").join("cursor-agent").join("versions")
+}
+
+/// The launcher inside one unpacked Cursor build.
+pub fn cursor_build_executable(build_dir: &Path) -> Option<PathBuf> {
+    Some(build_dir.join("cursor-agent")).filter(|p| is_executable_file(p))
+}
+
 /// `ego-browser` install locations outside a shell `PATH` (a desktop launcher's `PATH` may lack
 /// the user bin dir).
 pub fn default_ego_browser_candidates() -> Vec<PathBuf> {

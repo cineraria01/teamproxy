@@ -1943,6 +1943,11 @@ async fn cmd_run(
         return exit;
     }
 
+    // Only the Grok unified build in Cursor's place: say so before a server is started for it.
+    if pool == PoolKind::Cursor {
+        resolve_cursor_bin()?;
+    }
+
     // Local mode: ensure server is running (auto-start daemon if needed).
     let (port, verified_pid) = match probe_running_server(config_path, &cfg).await {
         Some((p, pid, _)) => (p, pid),
@@ -2140,7 +2145,7 @@ async fn pool_cli_command(
             cmd
         }
         PoolKind::Cursor => {
-            let mut cmd = Command::new(resolve_cursor_bin());
+            let mut cmd = Command::new(resolve_cursor_bin()?);
             cmd.args(user_args).env_clear().envs(build_cursor_run_env(port));
             cmd
         }
@@ -5710,6 +5715,8 @@ pub fn cli_status_lines(rows: &[ExternalCliStatus]) -> Vec<String> {
                 line.push_str(" (새 터미널의 PATH에는 없음)");
             }
             out.push(line);
+        } else if let Some(unified) = row.unified_only() {
+            out.push(format!("  [통합판만 있음] {} ({}) — {unified}", row.display_name, row.id));
         } else {
             let install = ALL_EXTERNAL_CLIS
                 .iter()

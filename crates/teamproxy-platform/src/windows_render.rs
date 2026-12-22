@@ -6,6 +6,21 @@ use crate::ServiceConfig;
 use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
 
+/// `cursor.com/install?win32=true` unpacks each Cursor build into
+/// `%LOCALAPPDATA%\cursor-agent\versions\<build>`.
+pub(crate) fn cursor_versions_dir(local_app_data: &Path) -> PathBuf {
+    local_app_data.join("cursor-agent").join("versions")
+}
+
+/// The launcher inside one unpacked Cursor build: a real `.exe` before the `.cmd`, the order of
+/// the default candidates (the `.ps1` beside them is not something a process spawn can start).
+pub(crate) fn cursor_build_executable(build_dir: &Path, is_file: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    ["cursor-agent.exe", "cursor-agent.cmd"]
+        .iter()
+        .map(|name| build_dir.join(name))
+        .find(|p| is_file(p))
+}
+
 fn xml_escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -2676,6 +2691,19 @@ set \"LOG=C:\\Users\\u\\AppData\\Local\\teamproxy\\logs\\gateway.log\"\r\n\
         let after_stop = windows_service_status("teamgateway", TaskState::Ready, active_after_stop);
         assert!(!after_stop.running);
         assert_eq!(after_stop.detail.as_deref(), Some("scheduled task Ready"));
+    }
+
+    #[test]
+    fn cursor_builds_live_under_local_app_data_and_start_by_exe_or_cmd() {
+        let local = Path::new("local-app-data");
+        let versions = cursor_versions_dir(local);
+        assert_eq!(versions, local.join("cursor-agent").join("versions"));
+        let build = versions.join("2026.12.04-1111111");
+        let with = |names: &[&str]| cursor_build_executable(&build, |p| names.iter().any(|n| p == build.join(n)));
+        // The POSIX launcher name and the `.ps1` are not startable by a process spawn.
+        assert_eq!(with(&["cursor-agent", "cursor-agent.ps1"]), None);
+        assert_eq!(with(&["cursor-agent.ps1", "cursor-agent.cmd"]), Some(build.join("cursor-agent.cmd")));
+        assert_eq!(with(&["cursor-agent.cmd", "cursor-agent.exe"]), Some(build.join("cursor-agent.exe")));
     }
 
     #[test]

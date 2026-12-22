@@ -6,7 +6,9 @@
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use teamproxy_core::cli_tools::ALL_EXTERNAL_CLIS;
+use teamproxy_core::cli_tools::{UnifiedCliOnly, ALL_EXTERNAL_CLIS};
+use teamproxy_core::config::{save_config_atomic, PoolKind, TeamProxyConfig};
+use teamproxy_testkit::closed_port;
 
 fn tool(name: &str) -> Command {
     Command::new(["/bin", "/usr/bin"].iter().map(|d| Path::new(d).join(name)).find(|p| p.is_file()).unwrap())
@@ -38,11 +40,12 @@ fn standalone(home: &Path, version: &str) -> PathBuf {
     path
 }
 
-fn cursor_row(home: &Path, bin_override: Option<&Path>) -> Value {
+/// This binary with nothing of the real user's: temp `HOME`, empty `PATH`, no CLI override.
+fn teamproxy(home: &Path, args: &[&str]) -> Command {
     let empty = home.join("empty-path");
     std::fs::create_dir_all(&empty).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_teamproxy"));
-    cmd.args(["cursor", "cli", "status", "--json"])
+    cmd.args(args)
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join("xdg-config"))
         .env("XDG_DATA_HOME", home.join("xdg-data"))
@@ -56,6 +59,11 @@ fn cursor_row(home: &Path, bin_override: Option<&Path>) -> Value {
             cmd.env_remove(legacy);
         }
     }
+    cmd
+}
+
+fn cursor_row(home: &Path, bin_override: Option<&Path>) -> Value {
+    let mut cmd = teamproxy(home, &["cursor", "cli", "status", "--json"]);
     if let Some(bin) = bin_override {
         cmd.env("TEAMBUILD_CURSOR_BIN", bin);
     }
@@ -98,6 +106,65 @@ fn only_a_unified_build_counts_as_not_installed_and_never_starts() {
     install_unified(&home);
     let row = cursor_row(&home, None);
     assert_eq!(row["installed"], false, "{row}");
+    assert!(!home.join("started").exists(), "the unified build was started");
+}
+
+/// The one text every place shows, for the link `install_unified` leaves.
+fn unified_message(home: &Path) -> String {
+    UnifiedCliOnly { path: home.join(".local/bin/cursor-agent") }.to_string()
+}
+
+#[test]
+fn teambuild_run_refuses_the_unified_build_before_starting_anything() {
+    if !posix() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    install_unified(&home);
+    let cfg_path = home.join("cfg").join("teambuild.json");
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Cursor);
+    cfg.proxy.port = closed_port();
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let mut cmd = teamproxy(&home, &["cursor", "run", "--", "-p", "hi"]);
+    let out = cmd.env("TEAMCLAUDE_CONFIG", &cfg_path).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains(&unified_message(&home)), "{err}");
+    assert!(!home.join("started").exists(), "the unified build was started");
+    let left: Vec<_> = std::fs::read_dir(cfg_path.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert!(!left.iter().any(|n| n.to_string_lossy().contains("server")), "a server was started: {left:?}");
+}
+
+#[test]
+fn status_text_and_doctor_tell_a_unified_build_from_a_missing_cli() {
+    if !posix() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    install_unified(&home);
+    let message = unified_message(&home);
+
+    let out = teamproxy(&home, &["cursor", "cli", "status"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("[통합판만 있음]") && text.contains(&message) && !text.contains("[미설치]"), "{text}");
+
+    let cfg_dir = home.join("cfg");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let doctor = |json: bool| {
+        let mut args = vec!["doctor", "--config-dir", cfg_dir.to_str().unwrap()];
+        args.extend(json.then_some("--json"));
+        teamproxy(&home, &args).output().unwrap()
+    };
+    let j: Value = serde_json::from_slice(&doctor(true).stdout).unwrap();
+    let row = j["checks"].as_array().unwrap().iter().find(|c| c["message"] == message.as_str()).cloned();
+    let row = row.unwrap_or_else(|| panic!("{j}"));
+    assert_eq!((&row["level"], &row["pool"], &row["area"]), (&"error".into(), &"cursor".into(), &"cli".into()));
+    let out = doctor(false);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.lines().any(|l| l.contains("[오류]") && l.contains(&message)), "{text}");
+    assert_eq!(out.status.code(), Some(1));
     assert!(!home.join("started").exists(), "the unified build was started");
 }
 

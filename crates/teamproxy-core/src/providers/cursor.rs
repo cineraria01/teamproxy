@@ -431,10 +431,14 @@ pub fn read_cursor_local_login(file: Option<&Path>) -> Result<CursorCredentials>
 }
 
 /// The Cursor CLI binary: `TEAMBUILD_CURSOR_BIN` / legacy `TEAMCURSOR_CURSOR_BIN` → platform
-/// default install dirs → `PATH` (`cursor-agent`, then `agent`) → bare `cursor-agent` (the shared
-/// rule in [`crate::cli_tools::resolve_external_cli_bin`]).
-pub fn resolve_cursor_bin() -> PathBuf {
-    crate::cli_tools::resolve_pool_cli_bin(crate::config::PoolKind::Cursor)
+/// default install dirs → `PATH` (`cursor-agent`, then `agent`) → the newest standalone build when
+/// those names lead to the Grok unified build → bare `cursor-agent` (the shared rule in
+/// [`crate::cli_tools::resolve_external_cli_bin`]). `Err` when only the unified build is there:
+/// nothing may be launched then.
+pub fn resolve_cursor_bin() -> Result<PathBuf, crate::cli_tools::UnifiedCliOnly> {
+    let spec = crate::cli_tools::external_cli_for_pool(crate::config::PoolKind::Cursor)
+        .expect("the Cursor pool has an external CLI spec");
+    crate::cli_tools::resolve_external_cli_bin(spec)
 }
 
 /// `cursor run` env: the user's own (raw OS strings, so a non-UTF-8 variable never panics),

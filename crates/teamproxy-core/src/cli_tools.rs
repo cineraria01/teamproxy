@@ -236,8 +236,24 @@ pub enum CliDetectSource {
     DefaultLocation,
     /// Found on `PATH`.
     Path,
+    /// Every Cursor name found belongs to the Grok unified build, which cannot go through the
+    /// proxy, and no standalone Cursor build is left on disk ([`UnifiedCliOnly`]).
+    UnifiedOnly,
     /// Not found anywhere.
     NotFound,
+}
+
+/// The pool's CLI names lead only to the Grok unified build: nothing may be launched. The message
+/// is the one text the lane, `teambuild run`, `cli status`/`install` and `doctor` show.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "Cursor CLI 자리에 Grok 통합판만 있습니다 ({}). 통합판은 프록시를 거칠 수 없어 실행하지 않았습니다. \
+     Cursor 단독판을 설치하거나('teamproxy cli install cursor') TEAMBUILD_CURSOR_BIN으로 단독판 실행 파일을 지정하세요.",
+    .path.display()
+)]
+pub struct UnifiedCliOnly {
+    /// The name that leads to the unified build.
+    pub path: PathBuf,
 }
 
 /// One CLI's detected state. Serialized as the `cli status --json` row.
@@ -261,6 +277,14 @@ pub struct ExternalCliStatus {
     pub path_in_env: bool,
 }
 
+impl ExternalCliStatus {
+    /// Set when only the Grok unified build was found (not the same as "not installed").
+    pub fn unified_only(&self) -> Option<UnifiedCliOnly> {
+        let path = self.bin_path.clone()?;
+        (self.source == CliDetectSource::UnifiedOnly).then_some(UnifiedCliOnly { path })
+    }
+}
+
 /// Inputs of a detection: the process env by default ([`DetectContext::from_process`]), or
 /// explicit values in tests so no global env is touched.
 #[derive(Debug, Clone, Default)]
@@ -271,6 +295,9 @@ pub struct DetectContext {
     pub candidates: Option<Vec<PathBuf>>,
     /// `PATH` value; `None` = the process `PATH`.
     pub path_var: Option<OsString>,
+    /// The Cursor installer's builds folder; `None` =
+    /// [`teamproxy_platform::default_cursor_versions_dir`].
+    pub cursor_versions_dir: Option<PathBuf>,
 }
 
 impl DetectContext {
@@ -301,19 +328,131 @@ pub const MAX_INSTALLER_REDIRECTS: usize = 5;
 pub const DEFAULT_INSTALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// Resolve the binary a pool should launch: env override (returned even when missing, as before)
-/// → first existing default candidate → `PATH` → the bare canonical name.
-pub fn resolve_external_cli_bin(spec: &ExternalCliSpec) -> PathBuf {
-    locate_external_cli(spec, &DetectContext::from_process()).path
+/// → first existing default candidate → `PATH` → the bare canonical name. `Err` (Cursor only) when
+/// just the Grok unified build is there, so no caller can launch it.
+pub fn resolve_external_cli_bin(spec: &ExternalCliSpec) -> Result<PathBuf, UnifiedCliOnly> {
+    resolve_external_cli_bin_in(spec, &DetectContext::from_process())
+}
+
+/// [`resolve_external_cli_bin`] against an explicit [`DetectContext`].
+pub fn resolve_external_cli_bin_in(spec: &ExternalCliSpec, ctx: &DetectContext) -> Result<PathBuf, UnifiedCliOnly> {
+    let LocatedCli { path, source, .. } = locate_external_cli(spec, ctx);
+    match source {
+        CliDetectSource::UnifiedOnly => Err(UnifiedCliOnly { path }),
+        _ => Ok(path),
+    }
 }
 
 /// Where the one shared lookup ([`locate_external_cli`]) landed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LocatedCli {
-    /// The binary to launch (the bare canonical name when nothing was found).
+    /// The binary to launch (the bare canonical name when nothing was found; for
+    /// [`CliDetectSource::UnifiedOnly`] the refused name, which must not be launched).
     path: PathBuf,
     source: CliDetectSource,
-    /// `path` is an existing file (always `false` for [`CliDetectSource::NotFound`]).
+    /// `path` is an existing file to launch (always `false` for [`CliDetectSource::NotFound`] and
+    /// [`CliDetectSource::UnifiedOnly`]).
     exists: bool,
+}
+
+/// Which Grok program a Cursor CLI name really starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrokProgram {
+    /// The unified build (`agent-host`) that took over Cursor's names.
+    Unified,
+    /// The Grok CLI under its own `agent` name (`~/.grok/bin/agent`): never Cursor's CLI, but no
+    /// sign that Cursor's was replaced either.
+    OwnCli,
+}
+
+/// Links followed from one candidate (the usual kernel limit).
+const MAX_LINK_HOPS: usize = 40;
+/// Text the Cursor CLI writes into the Windows launchers it switched to the unified build; its own
+/// installer recognizes them by it.
+const UNIFIED_LAUNCHER_MARK: &str = "cursor-agent-host-switch";
+/// Largest launcher script read when looking for [`UNIFIED_LAUNCHER_MARK`].
+const MAX_LAUNCHER_BYTES: u64 = 256 * 1024;
+
+/// Whether a file found under a Cursor name is in fact a Grok program, from where its links lead
+/// (each hop counts: `~/.grok/bin/agent-host` may itself be a link to a versioned download) and,
+/// for a Windows script launcher, its text. Nothing is started.
+fn grok_program_behind(candidate: &Path) -> Option<GrokProgram> {
+    let is_named = |p: &Path, name: &str| p.file_stem().is_some_and(|s| s.eq_ignore_ascii_case(name));
+    let switched_launcher = candidate
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+        && std::fs::metadata(candidate).is_ok_and(|m| m.len() <= MAX_LAUNCHER_BYTES)
+        && std::fs::read(candidate).is_ok_and(|b| String::from_utf8_lossy(&b).contains(UNIFIED_LAUNCHER_MARK));
+    let hops = link_hops(candidate);
+    if switched_launcher || hops.iter().any(|p| is_named(p, "agent-host")) {
+        return Some(GrokProgram::Unified);
+    }
+    let in_grok_home = hops.iter().any(|p| p.components().any(|c| c.as_os_str() == ".grok"));
+    in_grok_home.then(|| {
+        // The Grok installer itself only makes `grok` and `agent`; `cursor-agent` is a takeover.
+        if is_named(candidate, "cursor-agent") {
+            GrokProgram::Unified
+        } else {
+            GrokProgram::OwnCli
+        }
+    })
+}
+
+/// `path` and every path its links lead through, the real file last.
+fn link_hops(path: &Path) -> Vec<PathBuf> {
+    let mut current = path.to_path_buf();
+    let mut hops = vec![current.clone()];
+    for _ in 0..MAX_LINK_HOPS {
+        // A relative target counts from the link's real folder, which may itself be behind a link.
+        if let (Some(Ok(dir)), Some(name)) = (current.parent().map(std::fs::canonicalize), current.file_name()) {
+            current = dir.join(name);
+            hops.push(current.clone());
+        }
+        let Ok(target) = std::fs::read_link(&current) else {
+            break;
+        };
+        current = match current.parent() {
+            Some(dir) => dir.join(target),
+            None => target,
+        };
+        hops.push(current.clone());
+    }
+    hops
+}
+
+/// The date of a Cursor build folder named `YYYY.MM.DD-<hash>`; `None` for any other name
+/// (`.tmp-…` downloads, `….previous` leftovers).
+fn cursor_build_date(folder: &str) -> Option<(u16, u8, u8)> {
+    let (date, hash) = folder.split_once('-')?;
+    if hash.is_empty() || !hash.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let parts: Vec<&str> = date.split('.').collect();
+    let [year, month, day] = parts[..] else {
+        return None;
+    };
+    let digits = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_digit());
+    if !(digits(year, 4) && digits(month, 2) && digits(day, 2)) {
+        return None;
+    }
+    let (month, day) = (month.parse().ok()?, day.parse().ok()?);
+    ((1..=12).contains(&month) && (1..=31).contains(&day)).then_some((year.parse().ok()?, month, day))
+}
+
+/// The newest runnable standalone Cursor build under `versions_dir` (by the date in the folder
+/// name; two builds of one day by their file time).
+fn newest_cursor_build(versions_dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(versions_dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let date = cursor_build_date(entry.file_name().to_str()?)?;
+            let bin = teamproxy_platform::cursor_build_executable(&entry.path())?;
+            let modified = std::fs::metadata(&bin).and_then(|m| m.modified()).ok();
+            grok_program_behind(&bin).is_none().then_some((date, modified, bin))
+        })
+        .max()
+        .map(|(_, _, bin)| bin)
 }
 
 /// An env override variable's value from the context (process env when `ctx.env` is `None`).
@@ -346,8 +485,12 @@ pub fn active_env_override(spec: &ExternalCliSpec) -> Option<&'static str> {
 /// 1. `env_override`, then each legacy override — a non-blank value wins even when the file is
 ///    missing (the launch then fails loudly on the path the user set, as before);
 /// 2. for each of `binary_names` in order: the first existing platform default install candidate
-///    of that name (found before `PATH` is refreshed), then that name on `PATH`;
-/// 3. the bare canonical name (`binary_names[0]`).
+///    of that name (found before `PATH` is refreshed), then that name on `PATH`. For Cursor, a
+///    file that is really a Grok program ([`grok_program_behind`]) is passed over;
+/// 3. when Cursor's names were passed over and nothing else was found: the newest standalone build
+///    the Cursor installer left on disk ([`newest_cursor_build`]), else
+///    [`CliDetectSource::UnifiedOnly`] when the unified build was among them;
+/// 4. the bare canonical name (`binary_names[0]`).
 fn locate_external_cli(spec: &ExternalCliSpec, ctx: &DetectContext) -> LocatedCli {
     if let Some((_, value)) = env_override_in(spec, ctx) {
         let path = PathBuf::from(&value);
@@ -393,16 +536,38 @@ fn locate_external_cli(spec: &ExternalCliSpec, ctx: &DetectContext) -> LocatedCl
             .position(|n| stem.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(n)))
             .unwrap_or(0)
     };
+    let mut passed_over: Vec<(GrokProgram, PathBuf)> = Vec::new();
+    let mut usable = |path: &Path| {
+        let grok = if spec.pool == PoolKind::Cursor { grok_program_behind(path) } else { None };
+        passed_over.extend(grok.map(|program| (program, path.to_path_buf())));
+        grok.is_none()
+    };
+    let path_var = ctx.path_var.clone().or_else(|| std::env::var_os("PATH"));
+    let path_dirs: Vec<PathBuf> = path_var.iter().flat_map(std::env::split_paths).collect();
     for (index, name) in spec.binary_names.iter().enumerate() {
-        if let Some(found) = candidates.iter().find(|c| name_index(c) == index && c.is_file()) {
+        if let Some(found) = candidates.iter().find(|c| name_index(c) == index && c.is_file() && usable(c)) {
             return LocatedCli { path: found.clone(), source: CliDetectSource::DefaultLocation, exists: true };
         }
-        let found = match &ctx.path_var {
-            Some(path_var) => teamproxy_platform::resolve_binary_in_path_var(name, path_var),
-            None => teamproxy_platform::resolve_binary_in_path(name),
-        };
+        // One `PATH` folder at a time, so a copy behind a passed-over one is still found.
+        let found = path_dirs
+            .iter()
+            .filter_map(|dir| {
+                let one = std::env::join_paths([dir]).ok()?;
+                teamproxy_platform::resolve_binary_in_path_var(name, &one)
+            })
+            .find(|p| usable(p));
         if let Some(path) = found {
             return LocatedCli { path, source: CliDetectSource::Path, exists: true };
+        }
+    }
+    if !passed_over.is_empty() {
+        let versions_dir =
+            ctx.cursor_versions_dir.clone().unwrap_or_else(teamproxy_platform::default_cursor_versions_dir);
+        if let Some(path) = newest_cursor_build(&versions_dir) {
+            return LocatedCli { path, source: CliDetectSource::DefaultLocation, exists: true };
+        }
+        if let Some((_, path)) = passed_over.into_iter().find(|(program, _)| *program == GrokProgram::Unified) {
+            return LocatedCli { path, source: CliDetectSource::UnifiedOnly, exists: false };
         }
     }
     LocatedCli {
@@ -444,11 +609,12 @@ fn dir_on_path(dir: &Path, path_var: Option<&std::ffi::OsStr>) -> bool {
     })
 }
 
-/// [`resolve_external_cli_bin`] for a pool that has a CLI (every pool but `Gateway`, which never
-/// launches one — calling this for it is a programming error).
+/// [`resolve_external_cli_bin`] for the pools whose CLI names are their own: every pool but
+/// `Gateway` (never launches one) and `Cursor` (its names may lead to the Grok unified build — use
+/// [`crate::providers::cursor::resolve_cursor_bin`]). Calling this for those two is a programming error.
 pub fn resolve_pool_cli_bin(pool: PoolKind) -> PathBuf {
     let spec = external_cli_for_pool(pool).expect("every pool except Gateway has an external CLI spec");
-    resolve_external_cli_bin(spec)
+    resolve_external_cli_bin(spec).expect("only Cursor's names can lead to the unified build")
 }
 
 /// Detect one pool's CLI from the process env (`None` for `Gateway`).
@@ -475,7 +641,8 @@ pub fn detect_all_external_clis(probe_version: bool) -> Vec<ExternalCliStatus> {
 /// binary that would be launched is an existing file: an env override naming a missing file gives
 /// `installed = false`, `source = EnvOverride`, `bin_path = Some(<that path>)` (so the broken
 /// override is visible instead of silently falling through to another copy the launch would not
-/// use). `bin_path` is `None` only for [`CliDetectSource::NotFound`]. A bare-name override
+/// use). `bin_path` is `None` only for [`CliDetectSource::NotFound`]; for
+/// [`CliDetectSource::UnifiedOnly`] it is the refused name, with `installed = false`. A bare-name override
 /// (`TEAMCLAUDE_CLAUDE_BIN=claude`) is resolved on `PATH` when not a file in the current dir.
 pub fn detect_external_cli_in(spec: &ExternalCliSpec, ctx: &DetectContext, probe_version: bool) -> ExternalCliStatus {
     let located = locate_external_cli(spec, ctx);
@@ -984,6 +1151,8 @@ pub async fn install_external_cli_with(
                 "설치 스크립트는 끝났지만 환경변수 {var_name}({target_path})가 존재하지 않는 경로를 가리켜 설치된 {} 실행 파일을 가렸습니다 — {var_name} 설정을 확인하거나 해제한 뒤 다시 확인해 주세요",
                 spec.display_name
             )
+        } else if let Some(unified) = status.unified_only() {
+            format!("설치 스크립트는 끝났지만 {unified}")
         } else {
             format!("설치 스크립트는 끝났지만 {} 실행 파일을 찾지 못했습니다 — {manual}", spec.display_name)
         };
@@ -1130,6 +1299,7 @@ mod tests {
             env: Some(env.iter().map(|(k, v)| (k.to_string(), v.as_os_str().to_os_string())).collect()),
             candidates: Some(candidates),
             path_var: Some(path_var.map(|p| p.as_os_str().to_os_string()).unwrap_or_default()),
+            cursor_versions_dir: Some(PathBuf::from("/nonexistent-cursor-versions")),
         }
     }
 
@@ -1637,6 +1807,132 @@ mod tests {
         assert!(st.path_in_env);
     }
 
+    fn symlink(target: &Path, link: &Path) {
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        assert!(std::process::Command::new("ln").arg("-s").arg(target).arg(link).status().unwrap().success());
+    }
+
+    #[test]
+    fn cursor_passes_over_the_unified_build_wherever_its_links_lead() {
+        if !posix() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let s = spec(PoolKind::Cursor);
+        // As installed: ~/.local/bin/{cursor-agent,agent} → ~/.grok/bin/agent-host → a versioned download.
+        let download = home.join(".grok/downloads/grok-2.0.25-linux-x86_64");
+        write_exec(&download, "#!/bin/sh\necho grok\n");
+        symlink(Path::new("../downloads/grok-2.0.25-linux-x86_64"), &home.join(".grok/bin/agent-host"));
+        let bin = home.join(".local/bin");
+        let names = [bin.join("cursor-agent"), bin.join("agent")];
+        for name in &names {
+            symlink(&home.join(".grok/bin/agent-host"), name);
+        }
+        let versions = home.join("versions");
+        let with = |path_var: Option<&Path>| DetectContext {
+            cursor_versions_dir: Some(versions.clone()),
+            ..ctx(&[], names.to_vec(), path_var)
+        };
+
+        // Nothing else: refused, told apart from "not installed", and no path to launch.
+        let refused = resolve_external_cli_bin_in(s, &with(Some(&bin))).unwrap_err();
+        assert_eq!(refused.path, names[0]);
+        let text = refused.to_string();
+        assert!(text.contains("통합판") && text.contains("TEAMBUILD_CURSOR_BIN"), "{text}");
+        assert!(text.contains(&s.install_cli_command()), "{text}");
+        let st = detect_external_cli_in(s, &with(None), true);
+        assert_eq!((st.installed, st.source, st.version.clone()), (false, CliDetectSource::UnifiedOnly, None));
+        assert_eq!(st.unified_only(), Some(refused));
+        assert_eq!(serde_json::to_value(st.source).unwrap(), "unifiedOnly");
+
+        // The newest standalone build, by date and not by text order of anything else in there.
+        for build in ["2025.12.31-fffffff", "2026.11.22-aaaaaaa", "2026.12.04-1111111"] {
+            write_exec(&versions.join(build).join("cursor-agent"), "#!/bin/sh\n");
+        }
+        for not_a_build in ["2026.12.15-99da7c2.previous", ".tmp-2026.12.16-99da7c2-abc", "latest"] {
+            write_exec(&versions.join(not_a_build).join("cursor-agent"), "#!/bin/sh\n");
+        }
+        touch(&versions.join("2026.12.20-ccccccc").join("cursor-agent")); // not executable
+        std::fs::create_dir_all(versions.join("2026.12.21-ddddddd")).unwrap();
+        symlink(&home.join(".grok/bin/agent-host"), &versions.join("2026.12.22-eeeeeee").join("cursor-agent"));
+        let newest = versions.join("2026.12.04-1111111").join("cursor-agent");
+        assert_eq!(resolve_external_cli_bin_in(s, &with(None)), Ok(newest));
+
+        // A real Cursor CLI further down `PATH` still comes first.
+        let later = home.join("usr/bin");
+        write_exec(&later.join("cursor-agent"), "#!/bin/sh\n");
+        let both = std::env::join_paths([&bin, &later]).unwrap();
+        assert_eq!(resolve_external_cli_bin_in(s, &with(Some(Path::new(&both)))), Ok(later.join("cursor-agent")));
+
+        // An explicit override is the user's word, whatever it names.
+        let forced = DetectContext {
+            env: Some(vec![("TEAMBUILD_CURSOR_BIN".into(), names[0].clone().into_os_string())]),
+            ..with(None)
+        };
+        assert_eq!(resolve_external_cli_bin_in(s, &forced), Ok(names[0].clone()));
+    }
+
+    #[test]
+    fn a_link_to_a_standalone_cursor_build_is_used_as_is() {
+        if !posix() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let versions = home.join("versions");
+        for build in ["2026.11.22-aaaaaaa", "2026.12.04-1111111"] {
+            write_exec(&versions.join(build).join("cursor-agent"), "#!/bin/sh\n");
+        }
+        let link = home.join(".local/bin/cursor-agent");
+        symlink(&versions.join("2026.11.22-aaaaaaa").join("cursor-agent"), &link);
+        let c = DetectContext { cursor_versions_dir: Some(versions), ..ctx(&[], vec![link.clone()], None) };
+        assert_eq!(resolve_external_cli_bin_in(spec(PoolKind::Cursor), &c), Ok(link));
+    }
+
+    #[test]
+    fn the_grok_clis_own_agent_name_is_not_a_cursor_cli() {
+        if !posix() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let grok_bin = home.join(".grok/bin");
+        write_exec(&grok_bin.join("grok"), "#!/bin/sh\n");
+        symlink(Path::new("grok"), &grok_bin.join("agent"));
+        let agent = home.join(".local/bin/agent");
+        symlink(&grok_bin.join("agent"), &agent);
+        // No sign that Cursor's own name was taken: Cursor is simply not installed.
+        let st = detect_external_cli_in(spec(PoolKind::Cursor), &ctx(&[], vec![agent], Some(&grok_bin)), false);
+        assert_eq!((st.installed, st.source, st.bin_path), (false, CliDetectSource::NotFound, None));
+        // The Grok pool's own lookup is untouched.
+        let st = detect_external_cli_in(spec(PoolKind::Grok), &ctx(&[], vec![grok_bin.join("grok")], None), false);
+        assert_eq!((st.installed, st.bin_path), (true, Some(grok_bin.join("grok"))));
+    }
+
+    #[test]
+    fn a_windows_launcher_switched_to_the_unified_build_is_recognized() {
+        let dir = tempfile::tempdir().unwrap();
+        let switched = dir.path().join("cursor-agent.cmd");
+        std::fs::write(&switched, "@echo off\r\nrem cursor-agent-host-switch\r\n").unwrap();
+        assert_eq!(grok_program_behind(&switched), Some(GrokProgram::Unified));
+        let own = dir.path().join("agent.cmd");
+        std::fs::write(&own, "@echo off\r\nnode.exe index.js %*\r\n").unwrap();
+        assert_eq!(grok_program_behind(&own), None);
+        assert_eq!(grok_program_behind(Path::new("agent-host.exe")), Some(GrokProgram::Unified));
+    }
+
+    #[test]
+    fn cursor_build_folders_are_a_date_and_a_hash() {
+        assert_eq!(cursor_build_date("2026.12.04-1111111"), Some((2026, 12, 4)));
+        assert_eq!(cursor_build_date("2026.12.15-99da7c2"), Some((2026, 12, 15)));
+        for other in ["2026.12.04", "2026.12.04-", "2026.13.04-abc", "2026.12.00-abc", "26.12.04-abc", "2026.12.4-abc",
+            "2026.12-abc", "2026.12.04.1-abc", "2026.12.04-abc.previous", ".tmp-2026.12.04-abc", "+026.12.04-abc", "latest"]
+        {
+            assert_eq!(cursor_build_date(other), None, "{other}");
+        }
+    }
+
     #[test]
     fn detect_finds_a_binary_on_path_and_probes_its_version() {
         if !posix() {
@@ -1834,6 +2130,7 @@ mod tests {
                 env: Some(Vec::new()),
                 candidates: Some(vec![home.join(".local").join("bin").join("claude")]),
                 path_var: Some(OsString::new()),
+                cursor_versions_dir: None,
             },
             run,
         }

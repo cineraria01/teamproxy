@@ -12,7 +12,9 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use teamproxy_core::app_json::{account_views, describe_error_reason_ko, AccountView};
 use teamproxy_core::byok::{load_shared_byok_config, SHARED_BYOK_ENV_VAR, SHARED_BYOK_FILENAME};
-use teamproxy_core::cli_tools::{detect_external_cli_fast, external_cli_for_pool, ALL_EXTERNAL_CLIS};
+use teamproxy_core::cli_tools::{
+    detect_external_cli_fast, external_cli_for_pool, ExternalCliStatus, UnifiedCliOnly, ALL_EXTERNAL_CLIS,
+};
 use teamproxy_core::config::{
     default_shared_byok_path, load_config_readonly, pool_config_path, read_server_state,
     relative_shared_byok_config, shared_byok_path_for_dir, PoolKind, ServerStateFile,
@@ -186,6 +188,8 @@ pub struct PathEntry {
     /// For external CLIs: the pool that launches it (`None` for `tailscale` / multicall names) —
     /// a missing one gets its `teamproxy cli install <pool>` fix.
     pub pool: Option<PoolKind>,
+    /// Cursor's names lead only to the Grok unified build (`found` is `None` then).
+    pub unified_only: Option<UnifiedCliOnly>,
 }
 
 #[derive(Debug, Clone)]
@@ -638,7 +642,8 @@ pub fn check_paths(multicall: &[PathEntry], externals: &[PathEntry]) -> Vec<Chec
         .iter()
         .filter_map(|e| e.found.as_ref().map(|p| format!("{} ({})", e.name, p.display())))
         .collect();
-    let absent: Vec<&PathEntry> = externals.iter().filter(|e| e.found.is_none()).collect();
+    let absent: Vec<&PathEntry> =
+        externals.iter().filter(|e| e.found.is_none() && e.unified_only.is_none()).collect();
     out.push(Check::new(
         "cli",
         None,
@@ -649,6 +654,15 @@ pub fn check_paths(multicall: &[PathEntry], externals: &[PathEntry]) -> Vec<Chec
             if absent.is_empty() { "-".to_string() } else { path_list(&absent) }
         ),
     ));
+    // Taken over by the unified build: every call through this pool fails, unlike a CLI that is
+    // simply not installed.
+    for (entry, unified) in externals.iter().filter_map(|e| e.unified_only.as_ref().map(|u| (e, u))) {
+        let mut check = Check::new("cli", entry.pool, Level::Error, unified.to_string());
+        if let Some(spec) = entry.pool.and_then(external_cli_for_pool) {
+            check = check.fix(spec.install_cli_command());
+        }
+        out.push(check);
+    }
     // A missing pool CLI is normal for a pool nobody uses (info), but say how to get it.
     for spec in absent.iter().filter_map(|e| e.pool.and_then(external_cli_for_pool)) {
         let need = if spec.required_for_login() { "로그인에 필수" } else { "터미널 실행에 필요" };
@@ -899,28 +913,30 @@ fn gather_paths() -> (Vec<PathEntry>, Vec<PathEntry>) {
                 (Some(f), Some(e)) => same_file(f, e) || shim_targets(f, e),
                 _ => false,
             };
-            PathEntry { name: name.to_string(), found, is_this_binary, pool: None }
+            PathEntry { name: name.to_string(), found, is_this_binary, pool: None, unified_only: None }
         })
         .collect();
     let externals = EXTERNAL_CLIS
         .iter()
         .map(|&name| match ALL_EXTERNAL_CLIS.iter().find(|s| s.id == name) {
             // Pool CLIs: the shared catalog rule, so `~/.grok/bin` etc. count even off PATH.
-            Some(spec) => PathEntry {
-                name: name.to_string(),
-                found: detect_external_cli_fast(spec.pool)
-                    .filter(|s| s.installed)
-                    .and_then(|s| s.bin_path),
-                is_this_binary: false,
-                pool: Some(spec.pool),
-            },
+            Some(spec) => {
+                let status = detect_external_cli_fast(spec.pool);
+                PathEntry {
+                    name: name.to_string(),
+                    unified_only: status.as_ref().and_then(ExternalCliStatus::unified_only),
+                    found: status.filter(|s| s.installed).and_then(|s| s.bin_path),
+                    is_this_binary: false,
+                    pool: Some(spec.pool),
+                }
+            }
             None => {
                 let found = teamproxy_platform::resolve_binary_in_path(name).or_else(|| {
                     (name == "tailscale")
                         .then(teamproxy_platform::default_tailscale_bin)
                         .filter(|p| p.is_absolute() && p.is_file())
                 });
-                PathEntry { name: name.to_string(), found, is_this_binary: false, pool: None }
+                PathEntry { name: name.to_string(), found, is_this_binary: false, pool: None, unified_only: None }
             }
         })
         .collect();
@@ -1196,6 +1212,7 @@ mod tests {
             found: found.map(PathBuf::from),
             is_this_binary: this,
             pool: None,
+            unified_only: None,
         };
         let good = [e("teamproxy", Some("/b/teamproxy"), true), e("teamclaude", Some("/b/teamclaude"), true)];
         let ext = [e("claude", Some("/u/claude"), false), e("tailscale", None, false)];
@@ -1219,6 +1236,7 @@ mod tests {
             found: found.map(PathBuf::from),
             is_this_binary: false,
             pool,
+            unified_only: None,
         };
         let ext = [
             e("claude", Some("/h/.local/bin/claude"), Some(PoolKind::Anthropic)),
@@ -1238,6 +1256,26 @@ mod tests {
         assert!(cli.iter().all(|c| c.level == Level::Info));
         // Text mode carries the command in the message itself (info fixes are not printed).
         assert!(report_lines(&checks).iter().any(|l| l.contains("teamproxy cli install grok")));
+    }
+
+    #[test]
+    fn a_unified_only_cursor_is_an_error_and_not_a_missing_cli() {
+        let unified = UnifiedCliOnly { path: PathBuf::from("/h/.local/bin/cursor-agent") };
+        let ext = [PathEntry {
+            name: "cursor-agent".into(),
+            found: None,
+            is_this_binary: false,
+            pool: Some(PoolKind::Cursor),
+            unified_only: Some(unified.clone()),
+        }];
+        let checks = check_paths(&[], &ext);
+        let cli: Vec<&Check> = checks.iter().filter(|c| c.area == "cli").collect();
+        assert_eq!(cli.len(), 2, "{cli:?}");
+        assert!(cli[0].message.contains("없음: -"), "{}", cli[0].message);
+        assert_eq!((cli[1].level, cli[1].pool), (Level::Error, Some(PoolKind::Cursor)));
+        assert_eq!(cli[1].message, unified.to_string());
+        assert_eq!(cli[1].fix.as_deref(), Some("teamproxy cli install cursor"));
+        assert_eq!(exit_code(&checks), 1);
     }
 
     #[test]

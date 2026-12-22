@@ -1521,6 +1521,17 @@ pub fn default_cursor_bin_candidates() -> Vec<PathBuf> {
     imp::default_cursor_bin_candidates()
 }
 
+/// The folder where the official Cursor installer keeps its unpacked builds, one
+/// `<YYYY.MM.DD-hash>` folder each.
+pub fn default_cursor_versions_dir() -> PathBuf {
+    imp::default_cursor_versions_dir()
+}
+
+/// The runnable Cursor CLI inside one unpacked build folder; `None` when it is not there.
+pub fn cursor_build_executable(build_dir: &Path) -> Option<PathBuf> {
+    imp::cursor_build_executable(build_dir)
+}
+
 /// Environment override for the `ego-browser` executable (an absolute path; tests and unusual
 /// installs). When set, it alone decides.
 pub const EGO_BROWSER_ENV: &str = "TEAMPROXY_EGO_BROWSER";
