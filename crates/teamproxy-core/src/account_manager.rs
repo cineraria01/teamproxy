@@ -781,6 +781,33 @@ impl Drop for RunningWork {
 /// What one token refresh starts from (see `AccountManager::plan_refresh`).
 struct RefreshJob {
     account_id: u64,
+/// The pool-wide limits a config sets, read the same way at start and on every disk sync.
+struct PoolLimits {
+    switch_threshold: f64,
+    reeval_interval_ms: i64,
+    max_concurrent_default: usize,
+    max_queue_depth: usize,
+    quota_stale_ms: i64,
+}
+
+impl PoolLimits {
+    fn from_config(config: &TeamProxyConfig, provider: PoolKind) -> Self {
+        Self {
+            switch_threshold: config.effective_switch_threshold(),
+            reeval_interval_ms: config.reeval_interval_ms.unwrap_or(match provider {
+                PoolKind::Grok | PoolKind::Cursor => 0,
+                _ => DEFAULT_REEVAL_INTERVAL_MS,
+            }),
+            max_concurrent_default: config
+                .max_concurrent_per_account
+                .filter(|&n| n >= 1)
+                .unwrap_or(3),
+            max_queue_depth: config.overflow_queue_max_depth.unwrap_or(256),
+            quota_stale_ms: quota_stale_after_ms(config.quota_max_age_ms),
+        }
+    }
+}
+
     provider: PoolKind,
     refresh_token: String,
     prev_cred: String,
@@ -864,17 +891,13 @@ impl Drop for SweepFlagReset {
 impl AccountManager {
     pub fn from_config(config: &TeamProxyConfig) -> Self {
         let provider = config.pool_kind();
-        let switch_threshold = config.effective_switch_threshold();
-        let reeval_interval_ms = config.reeval_interval_ms.unwrap_or(match provider {
-            PoolKind::Grok | PoolKind::Cursor => 0,
-            _ => DEFAULT_REEVAL_INTERVAL_MS,
-        });
-        let max_concurrent_default = config
-            .max_concurrent_per_account
-            .filter(|&n| n >= 1)
-            .unwrap_or(3);
-        let max_queue_depth = config.overflow_queue_max_depth.unwrap_or(256);
-        let quota_stale_ms = quota_stale_after_ms(config.quota_max_age_ms);
+        let PoolLimits {
+            switch_threshold,
+            reeval_interval_ms,
+            max_concurrent_default,
+            max_queue_depth,
+            quota_stale_ms,
+        } = PoolLimits::from_config(config, provider);
 
         let mut next_id = 1u64;
         let accounts = config
@@ -3458,6 +3481,12 @@ impl AccountManager {
             let name = st.accounts[i].name.as_str();
             let exists = disk.accounts.iter().any(|da| {
                 same_account_identity(
+        let limits = PoolLimits::from_config(disk, st.provider);
+        st.switch_threshold = limits.switch_threshold;
+        st.reeval_interval_ms = limits.reeval_interval_ms;
+        st.max_concurrent_default = limits.max_concurrent_default;
+        st.max_queue_depth = limits.max_queue_depth;
+        st.quota_stale_ms = limits.quota_stale_ms;
                     Some(da.id.as_str()),
                     da.account_uuid.as_deref(),
                     &da.name,
@@ -3580,12 +3609,23 @@ impl AccountManager {
                     if a.credential != key {
                         a.credential = key.to_string();
                         a.rotation_chain = None;
+            // The kind of login follows the credential of that kind: an OAuth token sent as an
+            // API key (or the reverse) is refused, and only an OAuth login is ever refreshed.
                         // A new key is new evidence: clear the auth doubt of the old one and heal
+                if da.access_token.as_deref().is_some_and(|t| !t.is_empty()) {
+                    a.account_type = da.account_type.clone();
+                }
                         // a park, except a subscription state the disk flags still assert.
                         if a.status == AccountStatus::Error && !a.subscription_parked() {
                             a.status = AccountStatus::Active;
                             a.error_reason = None;
                             a.error_from_refresh = false;
+                    if a.account_type != da.account_type {
+                        a.account_type = da.account_type.clone();
+                        a.refresh_token = None;
+                        a.id_token = None;
+                        a.expires_at = None;
+                    }
                             a.error_from_usage_poll = false;
                         }
                         a.auth_suspect_at = None;
@@ -7616,6 +7656,67 @@ mod tests {
         am.block_agy_group(id, "gemini", 5_000);
         assert_eq!(gemini(&am).blocked_reason.as_deref(), Some("near"));
         // A real exhaustion that outlasts it is a hard block.
+    /// The pool-wide limits of a reloaded config apply like the per-account ones do.
+    #[test]
+    fn sync_from_disk_applies_the_pool_wide_limits() {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.accounts = vec![acct("anthropic", "a")];
+        let am = AccountManager::from_config(&cfg);
+        let id = ids_of(&am)[0];
+        am.state.lock().unwrap().accounts[0].quota.unified5h = Some(0.6);
+        assert!(!am.is_near_quota(id));
+
+        let mut disk = cfg.clone();
+        disk.switch_threshold = Some(0.5);
+        disk.max_concurrent_per_account = Some(1);
+        disk.reeval_interval_ms = Some(1_234);
+        disk.overflow_queue_max_depth = Some(7);
+        disk.quota_max_age_ms = Some(60_000);
+        am.sync_accounts_from_disk(&disk);
+        assert!(am.is_near_quota(id), "the new switchThreshold is live");
+        let st = am.state.lock().unwrap();
+        assert_eq!(st.switch_threshold, 0.5);
+        assert_eq!(st.accounts[0].max_concurrent, 1);
+        assert_eq!(st.reeval_interval_ms, 1_234);
+        assert_eq!(st.max_queue_depth, 7);
+        assert_eq!(st.quota_stale_ms, quota_stale_after_ms(Some(60_000)));
+    }
+
+    /// An account whose login on disk changed kind (API key ↔ OAuth) is served as the new kind.
+    #[test]
+    fn sync_from_disk_follows_the_account_type() {
+        let mut key = acct("anthropic", "work");
+        key.account_type = "apikey".to_string();
+        key.access_token = None;
+        key.api_key = Some("key-1".to_string());
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.accounts = vec![key];
+        let am = AccountManager::from_config(&cfg);
+        let mut oauth = cfg.clone();
+        oauth.accounts[0].account_type = "oauth".to_string();
+        oauth.accounts[0].api_key = None;
+        oauth.accounts[0].access_token = Some("oauth-at".to_string());
+        oauth.accounts[0].refresh_token = Some("oauth-rt".to_string());
+        oauth.accounts[0].expires_at = Some(now_ms() + 3_600_000);
+
+        am.sync_accounts_from_disk(&oauth);
+        let live = am.list_all_accounts().remove(0);
+        assert_eq!((live.account_type.as_str(), live.credential.as_str()), ("oauth", "oauth-at"));
+        assert_eq!(live.refresh_token.as_deref(), Some("oauth-rt"));
+
+        // Back to a key: nothing of the OAuth login is left to refresh or expire.
+        am.sync_accounts_from_disk(&cfg);
+        let live = am.list_all_accounts().remove(0);
+        assert_eq!((live.account_type.as_str(), live.credential.as_str()), ("apikey", "key-1"));
+        assert_eq!((live.refresh_token, live.expires_at), (None, None));
+
+        // A disk entry without a credential of its kind changes nothing.
+        let mut blank = oauth.clone();
+        blank.accounts[0].access_token = None;
+        am.sync_accounts_from_disk(&blank);
+        assert_eq!(am.list_all_accounts()[0].account_type, "apikey");
+    }
+
         am.block_agy_group(id, "gemini", 2 * 3_600_000);
         let g = gemini(&am);
         assert!(g.blocked_reason.is_none());
