@@ -1506,8 +1506,8 @@ pub async fn perform_self_update_in(
         applied_at_ms: chrono::Utc::now().timestamp_millis(),
         replaced: applied.replaced.iter().map(|p| p.to_string_lossy().to_string()).collect(),
     };
-    // The binary is already swapped: a lost marker only delays running servers' self-restart
-    // until their next manual restart, so it never fails the update.
+    // The binary is already swapped: a lost marker only delays running servers' own detection by
+    // one check, so it never fails the update.
     if let Err(e) = crate::auto_update::write_applied_marker_at(marker_path, &marker) {
         tracing::warn!("{}", redact_log_line(&format!("업데이트 적용 표식을 기록하지 못했습니다: {e:#}")));
     }

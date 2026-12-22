@@ -27,8 +27,8 @@ pub fn auto_update_state_path() -> PathBuf {
     teamproxy_platform::default_config_dir().join("teamproxy-auto-update.json")
 }
 
-/// `self-update-applied.json`: which swap happened, so running servers can tell a real update
-/// from a hand-copied binary.
+/// `self-update-applied.json`: which swap our updater finished — a hint that lets running servers
+/// skip the wait for the file to settle.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SelfUpdateAppliedMarker {
