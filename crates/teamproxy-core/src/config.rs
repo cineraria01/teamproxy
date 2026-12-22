@@ -470,8 +470,6 @@ pub struct TeamProxyConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuity_max_sleep_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub continuity_jitter_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_warmup: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warmup_interval_ms: Option<u64>,
@@ -485,10 +483,6 @@ pub struct TeamProxyConfig {
     pub max_request_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_response_bytes: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_buffered_request_bytes: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_buffered_response_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_response_timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -629,7 +623,6 @@ impl TeamProxyConfig {
             continuity_mode: Some(pool == PoolKind::Codex),
             continuity_max_wait_ms: Some(DEFAULT_CONTINUITY_MAX_WAIT_MS),
             continuity_max_sleep_ms: Some(30_000),
-            continuity_jitter_ms: Some(500),
             active_warmup: Some(pool == PoolKind::Anthropic),
             warmup_interval_ms: Some(match pool {
                 PoolKind::Agy | PoolKind::Cursor => 600_000,
@@ -640,8 +633,6 @@ impl TeamProxyConfig {
             stream_recovery: Some(pool == PoolKind::Anthropic),
             max_request_bytes: Some(DEFAULT_MAX_REQUEST_BYTES),
             max_response_bytes: Some(DEFAULT_MAX_RESPONSE_BYTES),
-            max_buffered_request_bytes: Some(256 * 1024 * 1024),
-            max_buffered_response_bytes: Some(256 * 1024 * 1024),
             upstream_response_timeout_ms: Some(DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_MS),
             stream_idle_timeout_ms: Some(DEFAULT_STREAM_IDLE_TIMEOUT_MS),
             stream_total_timeout_ms: if pool == PoolKind::Anthropic {
@@ -2602,6 +2593,24 @@ mod tests {
         let plan = plan_oauth_import(&existing, oauth_input(Some("uuid-3"), None, "at-new", Some("rt-same")));
         assert_eq!(plan.index, Some(0));
         assert_eq!(plan.account.name, "legacy");
+    }
+
+    #[test]
+    fn unused_memory_keys_are_no_longer_written_but_kept_when_present() {
+        let keys = ["maxBufferedRequestBytes", "maxBufferedResponseBytes", "continuityJitterMs"];
+        for pool in [PoolKind::Anthropic, PoolKind::Codex] {
+            let fresh = serde_json::to_value(TeamProxyConfig::create_default(pool)).unwrap();
+            for key in keys {
+                assert!(fresh.get(key).is_none(), "{key}");
+            }
+        }
+        // An existing file that names them loads as before and is written back unchanged.
+        let old: TeamProxyConfig = parse_json_text(
+            r#"{"maxBufferedRequestBytes":1048576,"maxBufferedResponseBytes":7,"continuityJitterMs":250}"#,
+        )
+        .unwrap();
+        let saved = serde_json::to_value(&old).unwrap();
+        assert_eq!(keys.map(|k| saved[k].as_u64()), [Some(1_048_576), Some(7), Some(250)]);
     }
 
     #[test]

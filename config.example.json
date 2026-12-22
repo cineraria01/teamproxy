@@ -22,7 +22,6 @@
   "streamIdleTimeoutMs": 300000,
   "streamTotalTimeoutMs": 900000,
   "requestBodyTimeoutMs": 30000,
-  "maxBufferedRequestBytes": 268435456,
   "modelFallbacks": {
     "claude-fable-5": [
       "claude-opus-4-8",
