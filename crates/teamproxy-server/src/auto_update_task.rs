@@ -547,6 +547,18 @@ mod tests {
         assert!(spawn_headless_auto_update_with(PoolKind::Agy, p, target).is_none());
     }
 
+    /// The loop re-reads the setting every tick, so a server started with it off must still have
+    /// the loop: `self-update --auto on` then works without a restart.
+    #[tokio::test(start_paused = true)]
+    async fn auto_update_task_runs_on_a_supported_install_even_when_started_off() {
+        let (_dir, p) = paths();
+        teamproxy_core::auto_update::set_auto_update_enabled_at(&p.prefs, false).unwrap();
+        let task = spawn_headless_auto_update_with(PoolKind::Agy, p, supported());
+        assert!(task.is_some(), "started off: a later `--auto on` would never be seen");
+        // Aborted before its first (paused-clock) wait ends: no release request leaves the test.
+        task.unwrap().abort();
+    }
+
     #[tokio::test]
     async fn auto_update_task_off_setting_skips_without_claiming() {
         let (_dir, p) = paths();
