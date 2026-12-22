@@ -1,6 +1,6 @@
 //! What the MCP tools talk to: a [`WebBackend`] (the Gemini web, or a fake in tests) and the
 //! registration [`Gate`] — checked when a tool is called and again, through [`SendCheck`],
-//! right before every request a backend sends.
+//! right before every browser run a backend starts.
 
 use serde_json::Value;
 use std::future::Future;
@@ -9,7 +9,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use teamproxy_core::gemini_mcp::registration::{self, Registration};
-use teamproxy_core::gemini_mcp::{AccountMode, AccountPublicView, AccountRef, ThreadKind};
+use teamproxy_core::gemini_mcp::{
+    AccountMode, AccountPublicView, AccountRef, ThreadKind, MAYBE_SENT_NOTE,
+};
 
 /// A boxed `Send` future (the backend trait stays object safe without extra crates).
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -27,6 +29,8 @@ pub struct WebFailure {
     pub mode: Option<AccountMode>,
     /// Public account reference of the targeted/sent account when known (boxed to keep `Result` small).
     pub account: Option<Box<AccountRef>>,
+    /// The question may already have reached Gemini web: asking again could ask it twice.
+    pub maybe_sent: bool,
 }
 
 impl WebFailure {
@@ -36,7 +40,18 @@ impl WebFailure {
             message: message.into(),
             mode: None,
             account: None,
+            maybe_sent: false,
         }
+    }
+
+    /// A call stopped from outside, which cannot tell whether the question had already gone out.
+    pub fn stopped(kind: &str, message: &str) -> Self {
+        Self::new(kind, format!("{message}. {MAYBE_SENT_NOTE}")).maybe_sent(true)
+    }
+
+    pub fn maybe_sent(mut self, maybe_sent: bool) -> Self {
+        self.maybe_sent = maybe_sent;
+        self
     }
 
     pub fn with_context(
@@ -83,18 +98,20 @@ pub struct WebReply {
     pub text: String,
 }
 
-/// The ON/OFF check a backend calls right before every request it sends (after any wait for
-/// the browser). `Err` = do not send; the backend fails with kind `disabled` and this message.
+/// The ON/OFF check a backend calls right before every browser run it starts (after any wait for
+/// the browser). `Err` = do not start it; the backend fails with kind `disabled` and this message.
+/// A run already started finishes: the answer and the read-only usage reads right after it.
 pub type SendCheck = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 /// The Gemini web agent as the tools see it. Dropping a returned future cancels the call.
 pub trait WebBackend: Send + Sync + 'static {
     /// Whether the web can be reached at all (EGO installed); no network.
     fn availability(&self) -> Result<(), WebFailure>;
-    /// Read-only snapshot of the registered Gemini web accounts `(has_registry, public_views)`.
-    /// Never launches EGO or emits raw emails, hashes, or registry paths.
-    fn accounts_status(&self) -> (bool, Vec<AccountPublicView>) {
-        (false, Vec::new())
+    /// Read-only snapshot of the registered Gemini web accounts (`None` = no registry yet, `Err` =
+    /// one that cannot be read, with the Korean reason). Never launches EGO or emits raw emails,
+    /// hashes, or registry paths.
+    fn accounts_status(&self) -> Result<Option<Vec<AccountPublicView>>, String> {
+        Ok(None)
     }
     /// The models the signed-in account offers right now (each a JSON object with an `id`).
     fn list_models(
@@ -114,7 +131,7 @@ pub trait WebBackend: Send + Sync + 'static {
 pub const GATE_CLOSED: &str =
     "Antigravity MCP 등록이 해제(또는 꺼짐)돼 있어 Gemini 웹에 요청하지 않았습니다";
 
-/// The ON/OFF switch: our Antigravity MCP entry, read fresh before every web request, so a
+/// The ON/OFF switch: our Antigravity MCP entry, read fresh before every browser run, so a
 /// removed or disabled entry stops even an MCP process that is already running.
 #[derive(Debug, Clone)]
 pub struct Gate {

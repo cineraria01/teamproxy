@@ -303,10 +303,19 @@ pub fn task_hint(status: &str, kind: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// The hint for a task that ended once its question may already have been sent.
+const MAYBE_SENT_HINT: &str = "질문이 이미 Gemini 웹에 전송됐을 수 있습니다 — 스스로 다시 보내지 말고, 사용자에게 Gemini 웹에서 그 대화를 확인하라고 안내하세요. / The question may already have been sent: do not resend it on your own; ask the user to check that conversation in Gemini web first.";
+
 fn with_hint(mut task: Value) -> Value {
     let status = task.get("status").and_then(Value::as_str).unwrap_or_default().to_string();
     let kind = task.pointer("/error/type").and_then(Value::as_str).map(str::to_string);
-    if let (Some(hint), Some(obj)) = (task_hint(&status, kind.as_deref()), task.as_object_mut()) {
+    let maybe_sent = task.pointer("/error/maybe_sent") == Some(&Value::Bool(true));
+    let hint = if maybe_sent && status != "needs_approval" {
+        Some(MAYBE_SENT_HINT)
+    } else {
+        task_hint(&status, kind.as_deref())
+    };
+    if let (Some(hint), Some(obj)) = (hint, task.as_object_mut()) {
         obj.insert("hint".to_string(), json!(hint));
     }
     task
@@ -367,8 +376,12 @@ impl GeminiService {
             Ok(()) => json!({"installed": true}),
             Err(f) => json!({"installed": false, "type": f.kind, "message": f.message}),
         };
-        let (has_registry, accounts) = self.backend.accounts_status();
-        json!({
+        let (has_registry, accounts, accounts_error) = match self.backend.accounts_status() {
+            Ok(Some(views)) => (true, views, None),
+            Ok(None) => (false, Vec::new(), None),
+            Err(e) => (true, Vec::new(), Some(e)),
+        };
+        let mut status = json!({
             "server": SERVER_NAME,
             "version": env!("CARGO_PKG_VERSION"),
             "registration": registration,
@@ -376,7 +389,11 @@ impl GeminiService {
             "ego": ego,
             "has_accounts_registry": has_registry,
             "accounts": accounts,
-        })
+        });
+        if let Some(e) = accounts_error {
+            status["accounts_error"] = json!(e);
+        }
+        status
     }
 
     /// Run one validated tool call.
@@ -549,6 +566,21 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    serve_until(reader, writer, service, std::future::pending()).await;
+}
+
+/// [`serve`], also ending the same way once `stop` resolves (a signal to this process): the jobs'
+/// browser runs must not outlive it.
+pub async fn serve_until<R, W>(
+    reader: R,
+    writer: W,
+    service: Arc<GeminiService>,
+    stop: impl std::future::Future<Output = ()>,
+) where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let mut stop = std::pin::pin!(stop);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let writer_task = tokio::spawn(async move {
         let mut writer = writer;
@@ -586,9 +618,10 @@ where
                 });
             }
             Some(_) = calls.join_next(), if !calls.is_empty() => {}
+            _ = &mut stop => break,
         }
     }
-    // Input closed: the client is gone — stop the jobs (their web calls drop), then let the
+    // Input closed (or told to stop): the client is gone — stop the jobs (their web calls drop), then let the
     // handlers still waiting on them answer and end.
     service.shutdown().await;
     while calls.join_next().await.is_some() {}

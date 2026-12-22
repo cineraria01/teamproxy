@@ -6,7 +6,7 @@
 //!   `teamproxy_core::gemini_mcp::GeminiWeb` — directly, never through the TeamProxy server.
 //! - `install|status|uninstall`: the `teamproxy-gemini` entry in Antigravity's MCP config
 //!   (`teamproxy_core::gemini_mcp::registration`, shared with the GUI). That entry is the ON/OFF
-//!   switch: the server checks it before every web request.
+//!   switch: the server checks it before every browser run.
 //! - `accounts`: multi-account registry management (`scan`, `list`, `usage`, `enable`, `disable`,
 //!   `priority`) over the user's EGO browser profiles without ever emitting raw emails, hashes,
 //!   tokens, cookies, or registry file paths.
@@ -27,8 +27,8 @@ pub use backend::{
 };
 pub use jobs::{JobStatus, Limits, StartJob};
 pub use rpc::{
-    handle_line, parse_tool_request, plan_message, serve, tool_definitions, GeminiService, Plan,
-    ToolRequest, MAX_WAIT_SECONDS, PROTOCOL_VERSIONS, TOOL_NAMES,
+    handle_line, parse_tool_request, plan_message, serve, serve_until, tool_definitions,
+    GeminiService, Plan, ToolRequest, MAX_WAIT_SECONDS, PROTOCOL_VERSIONS, TOOL_NAMES,
 };
 
 use serde_json::{json, Value};
@@ -75,12 +75,11 @@ impl WebBackend for LiveWeb {
         GeminiWeb::discover().map(|_| ()).map_err(|e| failure(&e))
     }
 
-    fn accounts_status(&self) -> (bool, Vec<AccountPublicView>) {
+    fn accounts_status(&self) -> Result<Option<Vec<AccountPublicView>>, String> {
         let path = accounts::accounts_path();
-        match AccountsRegistry::read(&path) {
-            Ok(Some(reg)) => (true, reg.public_views()),
-            Ok(None) | Err(_) => (false, Vec::new()),
-        }
+        AccountsRegistry::read(&path)
+            .map(|reg| reg.map(|r| r.public_views()))
+            .map_err(|e| redact_accounts_path(&e.to_string(), &path))
     }
 
     fn list_models(
@@ -126,10 +125,11 @@ impl WebBackend for LiveWeb {
                 conversation_key: req.conversation_key.as_deref(),
                 images: &image_paths,
             };
-            let answer = web
-                .ask_turn_detailed(&turn_req)
-                .await
-                .map_err(|te| failure(&te.error).with_context(te.mode, te.account))?;
+            let answer = web.ask_turn_detailed(&turn_req).await.map_err(|te| {
+                WebFailure::new(te.error.kind(), te.message())
+                    .maybe_sent(te.maybe_sent)
+                    .with_context(te.mode, te.account)
+            })?;
             Ok(WebReply {
                 mode: answer.mode,
                 account: answer.account,
@@ -371,6 +371,22 @@ fn render_accounts_usage_result(
     }
 }
 
+/// Resolves on the first signal to end this process (Ctrl-C, SIGTERM, a closed terminal).
+async fn stop_signal() {
+    teamproxy_platform::SignalWatcher::new().next().await;
+}
+
+const STOPPED: &str = "신호를 받아 중단했습니다 — 진행 중이던 EGO 실행도 멈췄습니다";
+
+/// `work`, or `None` once this process is told to stop: dropping it ends its `ego-browser` run,
+/// which a plain exit would leave behind, still moving the page.
+async fn until_stopped<T>(work: impl std::future::Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        out = work => Some(out),
+        _ = stop_signal() => None,
+    }
+}
+
 /// `gemini-mcp accounts [scan|list|usage [<계정>]|enable|disable|priority] [--json]`
 async fn cmd_accounts(args: &[String], as_json: bool) -> i32 {
     let positional = positional_args(args, &[]);
@@ -381,13 +397,24 @@ async fn cmd_accounts(args: &[String], as_json: bool) -> i32 {
             if positional.len() > 2 {
                 return fail(as_json, "usage", ACCOUNTS_USAGE);
             }
-            match scan_ego_accounts(true).await {
-                Ok(scan) => {
+            let scan_and_refresh = async {
+                let scan = scan_ego_accounts(true).await?;
+                // `agy` runs block: off this task, so a signal still ends the command meanwhile.
+                let registry = scan.registry.clone();
+                let relay_refresh = tokio::task::spawn_blocking(move || match this_exe().ok() {
+                    Some(exe) => relay::refresh_if_installed(&exe, &registry),
+                    None => Ok(None),
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.into()));
+                Ok::<_, GeminiError>((scan, relay_refresh))
+            };
+            let Some(scanned) = until_stopped(scan_and_refresh).await else {
+                return fail(as_json, "cancelled", STOPPED);
+            };
+            match scanned {
+                Ok((scan, relay_refresh)) => {
                     let views = scan.registry.public_views();
-                    let relay_refresh = match this_exe().ok() {
-                        Some(exe) => relay::refresh_if_installed(&exe, &scan.registry),
-                        None => Ok(None),
-                    };
                     if as_json {
                         let mut v = json!({
                             "ok": true,
@@ -477,8 +504,10 @@ async fn cmd_accounts(args: &[String], as_json: bool) -> i32 {
                 .map(String::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let (out, to_stderr, code) =
-                render_accounts_usage_result(refresh_ego_usage(selector, true).await, as_json, &path);
+            let Some(refreshed) = until_stopped(refresh_ego_usage(selector, true)).await else {
+                return fail(as_json, "cancelled", STOPPED);
+            };
+            let (out, to_stderr, code) = render_accounts_usage_result(refreshed, as_json, &path);
             if to_stderr {
                 eprintln!("{out}");
             } else {
@@ -752,6 +781,10 @@ fn cmd_relay_default_on(args: &[String], as_json: bool) -> i32 {
     };
     let plugin_st = relay::status();
     let needs_relay_install = !(plugin_st.installed && plugin_st.enabled);
+    let install_notice = match &plugin_st.status_error {
+        Some(e) => format!("중계 플러그인의 설치 상태를 확인하지 못했습니다 — {e}"),
+        None => RELAY_INSTALL_NOTICE.to_string(),
+    };
     if as_json {
         let mut v = json!({
             "ok": true,
@@ -761,7 +794,7 @@ fn cmd_relay_default_on(args: &[String], as_json: bool) -> i32 {
             "needs_relay_install": needs_relay_install,
         });
         if needs_relay_install {
-            v["notice"] = json!(RELAY_INSTALL_NOTICE);
+            v["notice"] = json!(install_notice);
         }
         println!("{v}");
     } else {
@@ -770,7 +803,7 @@ fn cmd_relay_default_on(args: &[String], as_json: bool) -> i32 {
             format_relay_state_options(&state)
         );
         if needs_relay_install {
-            println!("안내: {RELAY_INSTALL_NOTICE}");
+            println!("안내: {install_notice}");
         }
     }
     0
@@ -1092,7 +1125,7 @@ pub async fn cmd_gemini_mcp(pool: PoolKind, args: &[String]) -> i32 {
         Some("uninstall") => registration::unregister(&path).and_then(|c| {
             let reg = registration::status(&path, &exe)?;
             let headline = match c {
-                Change::Written => format!("Antigravity MCP에서 {SERVER_NAME}를 해제했습니다 — 이미 떠 있는 서버도 다음 요청부터 Gemini 웹에 보내지 않습니다"),
+                Change::Written => format!("Antigravity MCP에서 {SERVER_NAME}를 해제했습니다 — 이미 떠 있는 서버도 진행 중인 EGO 실행 하나를 끝으로 Gemini 웹에 보내지 않습니다"),
                 Change::Unchanged => format!("{SERVER_NAME}가 등록돼 있지 않아 바꾸지 않았습니다"),
             };
             Ok((Some(c), reg, headline))
@@ -1109,13 +1142,13 @@ pub async fn cmd_gemini_mcp(pool: PoolKind, args: &[String]) -> i32 {
     }
 }
 
-/// `gemini-mcp serve`: the stdio MCP server, until stdin closes.
+/// `gemini-mcp serve`: the stdio MCP server, until stdin closes or a signal ends it.
 async fn cmd_serve() -> i32 {
     let exe = this_exe().ok().or_else(|| std::env::current_exe().ok()).unwrap_or_default();
     let gate = Gate::new(registration::config_path(), exe);
     let service = Arc::new(GeminiService::new(Arc::new(LiveWeb), gate, Limits::default()));
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
-    serve(stdin, tokio::io::stdout(), service).await;
+    serve_until(stdin, tokio::io::stdout(), service, stop_signal()).await;
     0
 }
 

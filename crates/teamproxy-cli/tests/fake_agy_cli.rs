@@ -543,6 +543,24 @@ fn cli_relay_default_with_installed_plugin_and_reinstall_refresh() {
     assert_eq!(st["default"]["effort"], "high");
     assert_eq!(st["needs_plugin_refresh"], false);
 
+    //    A plugin list that cannot be read is not reported as "not installed".
+    let good_state = std::fs::read(&state_path).unwrap();
+    std::fs::write(&state_path, "\"unreadable list\"").unwrap();
+    let (code, unknown) = run_teamproxy_json(
+        home,
+        &mcp_config,
+        &state_path,
+        &log_path,
+        false,
+        &["agy", "gemini-mcp", "relay", "default", "on", "--json"],
+    );
+    std::fs::write(&state_path, good_state).unwrap();
+    assert_eq!(code, 0, "{unknown}");
+    assert!(unknown["relay"]["status_error"].is_string(), "{unknown}");
+    let notice = unknown["notice"].as_str().unwrap();
+    assert!(notice.contains("설치 상태를 확인하지 못했습니다"), "{unknown}");
+    assert!(!notice.contains("설치되지 않아"), "{unknown}");
+
     // 4. Stale staged plugin (missing `/gemini-web-new`) triggers `needs_plugin_refresh: true`
     //    and a text refresh hint in `relay status`, then re-running `relay install --json`
     //    refreshes staged skills cleanly and clears `needs_plugin_refresh`.

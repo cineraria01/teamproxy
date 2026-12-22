@@ -266,6 +266,9 @@ impl Jobs {
         }
         if let Some(e) = &j.error {
             v["error"] = json!({ "type": e.kind, "message": e.message });
+            if e.maybe_sent {
+                v["error"]["maybe_sent"] = json!(true);
+            }
         }
         v
     }
@@ -312,7 +315,7 @@ impl Jobs {
         if let Some(h) = handle {
             h.abort();
         }
-        self.finish(id, JobStatus::Cancelled, None, Some(WebFailure::new("cancelled", "취소했습니다")));
+        self.finish(id, JobStatus::Cancelled, None, Some(WebFailure::stopped("cancelled", "취소했습니다")));
         self.get(id)
     }
 
@@ -336,7 +339,7 @@ impl Jobs {
             if let Some(h) = h {
                 let _ = h.await;
             }
-            self.finish(&id, JobStatus::Cancelled, None, Some(WebFailure::new("cancelled", "MCP 연결이 끝나 취소했습니다")));
+            self.finish(&id, JobStatus::Cancelled, None, Some(WebFailure::stopped("cancelled", "MCP 연결이 끝나 취소했습니다")));
         }
     }
 }
@@ -366,9 +369,9 @@ async fn run_job(jobs: Jobs, backend: Arc<dyn WebBackend>, check: SendCheck, id:
             &id,
             JobStatus::Failed,
             None,
-            Some(WebFailure::new(
+            Some(WebFailure::stopped(
                 "timed_out",
-                format!("{}초 안에 끝나지 않아 멈췄습니다", timeout.as_secs()),
+                &format!("{}초 안에 끝나지 않아 멈췄습니다", timeout.as_secs()),
             )),
         ),
     }

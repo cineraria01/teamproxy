@@ -31,7 +31,7 @@ use teamproxy_core::gemini_mcp::{
     AccountUsage, BudgetWarningLevel, DisabledModeInfo, GeminiError, QuotaScope, ThreadKind,
     UsagePct, UsageWindow, MAX_IMAGES,
 };
-use teamproxy_testkit::{wait_child, wait_until, within};
+use teamproxy_testkit::{wait_child, wait_until, wait_until_blocking, within};
 
 // ── Fake web ─────────────────────────────────────────────────────────────
 
@@ -144,8 +144,8 @@ impl WebBackend for FakeWeb {
         }
     }
 
-    fn accounts_status(&self) -> (bool, Vec<AccountPublicView>) {
-        (self.has_registry, self.accounts.clone())
+    fn accounts_status(&self) -> Result<Option<Vec<AccountPublicView>>, String> {
+        Ok(self.has_registry.then(|| self.accounts.clone()))
     }
 
     fn list_models(
@@ -224,6 +224,9 @@ impl WebBackend for FakeWeb {
                     WebFailure::new("rate_limited", "요청이 너무 많습니다")
                         .with_context(Some(mode), acc_ref),
                 ),
+                "cut_off" => Err(WebFailure::new("needs_user", "Gemini 요청이 막혔습니다")
+                    .maybe_sent(true)
+                    .with_context(Some(mode), acc_ref)),
                 "quota_query" => {
                     let err = GeminiError::QuotaExhausted {
                         scope: QuotaScope::Query,
@@ -731,6 +734,42 @@ async fn a_failed_task_keeps_its_kind() {
 }
 
 #[tokio::test]
+async fn a_question_that_may_have_been_sent_says_not_to_resend_it() {
+    let s = setup();
+    let start = |prompt: &'static str| {
+        let svc = s.service.clone();
+        async move {
+            let r = call(&svc, "gemini_task_start", json!({"prompt": prompt, "wait_seconds": 25})).await;
+            structured(&r).clone()
+        }
+    };
+    let cut = start("cut_off").await;
+    assert_eq!(cut["error"]["type"], "needs_user", "the kind is unchanged");
+    assert_eq!(cut["error"]["maybe_sent"], true);
+    assert!(cut["hint"].as_str().unwrap().contains("다시 보내지 말고"), "{cut}");
+
+    // A refused question carries neither.
+    let refused = start("fail").await;
+    assert!(refused["error"].get("maybe_sent").is_none(), "{refused}");
+    assert!(refused.get("hint").is_none(), "{refused}");
+
+    // Stopped from outside: nobody can tell, so it says so too.
+    let held = call(&s.service, "gemini_task_start", json!({"prompt": "hold"})).await;
+    let id = structured(&held)["task_id"].clone();
+    let cancelled = call(&s.service, "gemini_task_cancel", json!({"task_id": id})).await;
+    let limits = Limits { task_timeout: Duration::from_millis(1), ..Limits::default() };
+    let slow = setup_with(true, true, limits);
+    let timed_out =
+        call(&slow.service, "gemini_task_start", json!({"prompt": "hold", "wait_seconds": 25})).await;
+    for (r, kind) in [(&cancelled, "cancelled"), (&timed_out, "timed_out")] {
+        let t = structured(r);
+        assert_eq!(t["error"]["type"], kind);
+        assert_eq!(t["error"]["maybe_sent"], true, "{t}");
+        assert!(t["error"]["message"].as_str().unwrap().contains("이미 Gemini 웹에 전송됐을 수 있습니다"));
+    }
+}
+
+#[tokio::test]
 async fn a_running_task_is_collected_later() {
     let s = setup();
     let started = call(&s.service, "gemini_task_start", json!({"prompt": "hold"})).await;
@@ -1035,6 +1074,123 @@ fn serve_speaks_mcp_on_stdout_with_no_server_and_stops_at_eof() {
     assert_eq!(replies[2]["result"]["isError"], true);
     assert!(replies[2]["result"]["content"][0]["text"].as_str().unwrap().contains(GATE_CLOSED));
     assert!(!config.exists(), "serve never writes the MCP config");
+}
+
+/// File the fake `ego-browser` appends its pid to before it hangs.
+const FAKE_EGO_PIDS_ENV: &str = "TEAMPROXY_TEST_FAKE_EGO_PIDS";
+
+/// The fake `ego-browser` of the signal test: this test binary re-run as `<test binary> nodejs`
+/// (libtest reads `nodejs` as a name filter that selects only this test). It never answers.
+#[test]
+fn fake_ego_browser_nodejs_entry() {
+    let Some(pids) = std::env::var_os(FAKE_EGO_PIDS_ENV) else {
+        return;
+    };
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(pids).unwrap();
+    writeln!(f, "{}", std::process::id()).unwrap();
+    drop(f);
+    loop {
+        std::thread::park();
+    }
+}
+
+#[test]
+fn a_signal_stops_the_running_ego_browser_too() {
+    /// Ends the fake browser this test started even when the assertion fails.
+    struct KillFake(u32);
+    impl Drop for KillFake {
+        fn drop(&mut self) {
+            teamproxy_platform::kill_process_tree(self.0);
+        }
+    }
+    let ask = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "gemini_task_start", "arguments": {"prompt": "hi"}}});
+    for (args, signal, want_code) in [
+        (&["agy", "gemini-mcp", "serve"][..], "-TERM", 0),
+        (&["agy", "gemini-mcp", "serve"][..], "-INT", 0),
+        (&["agy", "gemini-mcp", "accounts", "scan", "--json"][..], "-INT", 1),
+        (&["agy", "gemini-mcp", "accounts", "usage", "--json"][..], "-TERM", 1),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("mcp_config.json");
+        registration::register(&config, &std::fs::canonicalize(bin()).unwrap()).unwrap();
+        let accounts_path = home.path().join("accounts").join("gemini-web-accounts.json");
+        seed_test_accounts(&accounts_path);
+        let pids = home.path().join("ego.pids");
+        let mut child = cli(home.path(), &config, args)
+            .env(accounts::ACCOUNTS_ENV, &accounts_path)
+            .env(teamproxy_platform::EGO_BROWSER_ENV, std::env::current_exe().unwrap())
+            .env(FAKE_EGO_PIDS_ENV, &pids)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Kept open: only the signal may end the server.
+        let mut stdin = child.stdin.take().unwrap();
+        if args.contains(&"serve") {
+            writeln!(stdin, "{ask}").unwrap();
+        }
+        let mut ego = None;
+        wait_until_blocking("the fake ego-browser runs", || {
+            let text = std::fs::read_to_string(&pids).unwrap_or_default();
+            ego = text.strip_suffix('\n').and_then(|l| l.parse::<u32>().ok());
+            ego.is_some()
+        });
+        let ego = ego.unwrap();
+        let _cleanup = KillFake(ego);
+        let sent = Command::new("kill").args([signal, &child.id().to_string()]).status();
+        if !sent.is_ok_and(|s| s.success()) {
+            // No signals on this OS.
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        let signalled = std::time::Instant::now();
+        let out = wait_child(child);
+        wait_until_blocking(&format!("{args:?} {signal}: the fake ego-browser is gone"), || {
+            !teamproxy_platform::is_process_alive(ego)
+        });
+        // libtest itself ends an orphaned fake after a minute (its "running for over 60 seconds"
+        // line hits the closed pipe): that would not be the signal's doing.
+        assert!(signalled.elapsed() < teamproxy_testkit::HANG_GUARD / 2, "{args:?} {signal}: orphaned");
+        assert_eq!(out.status.code(), Some(want_code), "{args:?} {signal}");
+        if want_code != 0 {
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!((v["ok"].clone(), v["error"].clone()), (json!(false), json!("cancelled")), "{v}");
+        }
+        drop(stdin);
+    }
+}
+
+#[test]
+fn status_reports_a_registry_it_cannot_read_instead_of_no_registry() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("mcp_config.json");
+    let folder = home.path().join("private-secret-folder");
+    std::fs::create_dir_all(&folder).unwrap();
+    let broken = folder.join("gemini-web-accounts.json");
+    let status_with = |accounts_path: &Path| {
+        let mut child = cli(home.path(), &config, &["agy", "gemini-mcp", "serve"])
+            .env(accounts::ACCOUNTS_ENV, accounts_path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let ask = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "gemini_status"}});
+        writeln!(child.stdin.take().unwrap(), "{ask}").unwrap();
+        let out = wait_child(child);
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        structured(&reply["result"]).clone()
+    };
+    std::fs::write(&broken, "{broken json").unwrap();
+    let st = status_with(&broken);
+    assert!(
+        st["accounts_error"].as_str().is_some_and(|e| e.contains("올바른 JSON이 아니라")),
+        "{st}"
+    );
+    assert_eq!(st["accounts"], json!([]));
+    assert!(!st.to_string().contains("private-secret-folder"), "{st}");
+
+    let missing = status_with(&folder.join("missing.json"));
+    assert_eq!(missing["has_accounts_registry"], false);
+    assert!(missing.get("accounts_error").is_none(), "{missing}");
 }
 
 // ── Multi-account MCP & CLI + Relay hook ─────────────────────────────────
