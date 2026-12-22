@@ -429,21 +429,36 @@ pub fn service_config_for(
     program: PathBuf,
     config_path: &Path,
 ) -> ServiceConfig {
+    // The service manager starts the server without this shell's environment: a moved config folder
+    // (auto-update setting and marker, shared BYOK file, …) must be named for it.
+    let moved = std::env::var("XDG_CONFIG_HOME").is_ok_and(|v| !v.trim().is_empty());
+    let config_home = moved.then(teamproxy_platform::default_config_dir);
+    service_config_in(pool, label, program, config_path, config_home.as_deref())
+}
+
+/// [`service_config_for`] with the `XDG_CONFIG_HOME` in effect, if any.
+fn service_config_in(
+    pool: PoolKind,
+    label: String,
+    program: PathBuf,
+    config_path: &Path,
+    config_home: Option<&Path>,
+) -> ServiceConfig {
+    let mut env = vec![
+        ("TEAMCLAUDE_CONFIG".to_string(), config_path.to_string_lossy().to_string()),
+        ("TEAMCLAUDE_PROVIDER".to_string(), pool.as_provider_str().to_string()),
+    ];
+    if let Some(dir) = config_home {
+        // The server runs in another working directory.
+        let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+        env.push(("XDG_CONFIG_HOME".to_string(), dir.to_string_lossy().to_string()));
+    }
     ServiceConfig {
         pool: pool.pool_key().to_string(),
         label,
         program,
         args: teamproxy_core::lifecycle::service_program_args(pool, config_path),
-        env: vec![
-            (
-                "TEAMCLAUDE_CONFIG".to_string(),
-                config_path.to_string_lossy().to_string(),
-            ),
-            (
-                "TEAMCLAUDE_PROVIDER".to_string(),
-                pool.as_provider_str().to_string(),
-            ),
-        ],
+        env,
         log_path: server_log_path(pool),
         stop_grace: SERVER_STOP_GRACE,
     }
@@ -2925,11 +2940,12 @@ mod tests {
     fn service_config_for_populates_canonical_args_env_and_log_path() {
         let cfg_path = Path::new("/tmp/teamgateway.json");
         let exe = PathBuf::from("/usr/local/bin/teamproxy");
-        let svc = service_config_for(
+        let svc = service_config_in(
             PoolKind::Gateway,
             "teamgateway".to_string(),
             exe.clone(),
             cfg_path,
+            None,
         );
         assert_eq!(svc.pool, "gateway");
         assert_eq!(svc.label, "teamgateway");
@@ -2946,5 +2962,14 @@ mod tests {
             ]
         );
         assert_eq!(svc.log_path, server_log_path(PoolKind::Gateway));
+
+        // `XDG_CONFIG_HOME` of the installing shell goes along, so the service server reads the
+        // same auto-update setting and marker as the CLI.
+        let moved = std::env::temp_dir().join("xdg");
+        let svc = service_config_in(PoolKind::Gateway, "teamgateway".into(), exe, cfg_path, Some(&moved));
+        assert_eq!(svc.env.len(), 3);
+        assert_eq!(svc.env[2], ("XDG_CONFIG_HOME".to_string(), moved.to_string_lossy().to_string()));
+        let relative = service_config_in(PoolKind::Gateway, "l".into(), "/p".into(), cfg_path, Some(Path::new("xdg")));
+        assert!(Path::new(&relative.env[2].1).is_absolute(), "{:?}", relative.env[2]);
     }
 }
