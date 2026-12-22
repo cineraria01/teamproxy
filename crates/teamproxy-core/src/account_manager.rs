@@ -1495,7 +1495,7 @@ impl AccountManager {
         };
         let provider = st.accounts[pos].provider;
         let is_oauth = st.accounts[pos].account_type == "oauth";
-        let was_measured = st.is_measured(&st.accounts[pos]);
+        let weekly_was_known = st.weekly_reset_known(pos, now);
 
         let hdr = |name: &str| {
             headers
@@ -1709,7 +1709,7 @@ impl AccountManager {
         if record_request {
             st.accounts[pos].usage.record_request(now);
         }
-        st.reevaluate_if_newly_measured(pos, was_measured);
+        st.reevaluate_if_weekly_reset_learned(pos, weekly_was_known, now);
     }
 
     /// Fold authoritative Codex `/wham/usage` payload into quota state.
@@ -1719,7 +1719,7 @@ impl AccountManager {
         let Some(pos) = st.index_of_id(account_id) else {
             return false;
         };
-        let was_measured = st.is_measured(&st.accounts[pos]);
+        let weekly_was_known = st.weekly_reset_known(pos, now);
         let q = &mut st.accounts[pos].quota;
         q.codex_usage_at = Some(now);
         q.codex_reset_credits = parse_codex_reset_credits_available(payload);
@@ -1788,7 +1788,7 @@ impl AccountManager {
                 }
             }
         }
-        st.reevaluate_if_newly_measured(pos, was_measured);
+        st.reevaluate_if_weekly_reset_learned(pos, weekly_was_known, now);
         if applied {
             // The authoritative reading may have pushed the current account over its limit, or
             // freed another one: move the current pick off an unusable account now (the
@@ -4216,21 +4216,26 @@ impl ManagerState {
             return true;
         }
         let q = &a.quota;
-        // An idle Claude window (0%, no reset) is shown but does not say when the account
-        // resets: alone it is not a measurement, or a lapsed week would never be measured again.
-        let idle_5h = a.provider == PoolKind::Anthropic
-            && q.unified5h == Some(0.0)
-            && q.unified5h_reset.is_none();
-        (q.unified5h.is_some() && !idle_5h)
+        // A Claude login is placed by its weekly reset, so a 5h reading alone does not measure it:
+        // once its week ends it is measured again even while a 5h window is live or idle.
+        let claude_login = a.provider == PoolKind::Anthropic && a.account_type == "oauth";
+        (q.unified5h.is_some() && !claude_login)
             || q.unified7d.is_some()
             || q.tokens_limit.is_some()
             || q.requests_limit.is_some()
     }
 
-    /// An unmeasured account just got its first reading: its place in the order is known only
-    /// now, so the next request re-evaluates instead of waiting out `reeval_interval_ms`.
-    fn reevaluate_if_newly_measured(&mut self, pos: usize, was_measured: bool) {
-        if !was_measured && self.is_measured(&self.accounts[pos]) {
+    /// Whether the end of the account's current week, which places it in the order, is known.
+    /// A week that has ended is not, whether it was swept yet or not.
+    fn weekly_reset_known(&self, pos: usize, now: i64) -> bool {
+        self.weekly_reset_time(&self.accounts[pos], None, now) != i64::MAX
+    }
+
+    /// A reading just told when the account's week ends, for the first time or for the week after
+    /// the one that ended (`was_known` is [`Self::weekly_reset_known`] ahead of it): the next
+    /// request re-evaluates instead of waiting out `reeval_interval_ms`.
+    fn reevaluate_if_weekly_reset_learned(&mut self, pos: usize, was_known: bool, now: i64) {
+        if !was_known && self.weekly_reset_known(pos, now) {
             self.last_eval_at = 0;
         }
     }
@@ -5835,6 +5840,97 @@ mod tests {
         assert_eq!(pick(&am), "late", "one request measures it");
         measure_weekly(&am, "late", 7);
         assert_eq!(pick(&am), "soon", "not five minutes later");
+    }
+
+    /// `late` (6 days) is the current pick and was just evaluated; `other`'s week has just ended.
+    fn pool_with_a_lapsed_week() -> AccountManager {
+        let am = claude_pool(&["late", "other"]);
+        measure_weekly(&am, "late", 6);
+        measure_weekly(&am, "other", 7);
+        assert_eq!(pick(&am), "late");
+        {
+            let mut st = am.state.lock().unwrap();
+            st.last_eval_at = now_ms();
+            st.accounts[1].quota.unified7d_reset = Some(now_ms() - 1);
+        }
+        am
+    }
+
+    /// The answer that opens the new week was in flight while the old one ended: no pick in
+    /// between ever saw the account unmeasured.
+    #[test]
+    fn a_week_that_rolls_over_in_flight_is_ranked_on_the_next_request() {
+        let am = pool_with_a_lapsed_week();
+        measure_weekly(&am, "other", 5);
+        assert_eq!(pick(&am), "other");
+    }
+
+    /// A reading of the same week (its reset drifting by a second) starts no re-evaluation.
+    #[test]
+    fn another_reading_of_the_same_week_waits_for_the_interval() {
+        let am = claude_pool(&["a"]);
+        measure_weekly(&am, "a", 5);
+        let evaluated = now_ms();
+        {
+            let mut st = am.state.lock().unwrap();
+            st.last_eval_at = evaluated;
+            st.accounts[0].quota.unified7d_reset = Some(now_ms() + 5 * 86_400_000 - 1_500);
+        }
+        measure_weekly(&am, "a", 5);
+        assert_eq!(am.state.lock().unwrap().last_eval_at, evaluated);
+    }
+
+    #[test]
+    fn a_lapsed_week_is_measured_again_while_a_five_hour_window_is_still_there() {
+        for reset_5h in [Some(now_ms() + 3_600_000), None] {
+            let am = pool_with_a_lapsed_week();
+            {
+                let mut st = am.state.lock().unwrap();
+                st.accounts[1].quota.unified5h = Some(if reset_5h.is_some() { 0.1 } else { 0.0 });
+                st.accounts[1].quota.unified5h_reset = reset_5h;
+            }
+            assert_eq!(pick(&am), "other", "{reset_5h:?}: one request measures the new week");
+            measure_weekly(&am, "other", 7);
+            assert_eq!(pick(&am), "late", "{reset_5h:?}: and the order follows at once");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_codex_account_measured_by_the_usage_poll_is_ranked_on_the_next_request() {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Codex);
+        cfg.accounts = ["late", "soon"]
+            .map(|n| AccountConfig {
+                provider: Some("codex".to_string()),
+                ..make_agy_account(n, None, None)
+            })
+            .to_vec();
+        let am = AccountManager::from_config(&cfg);
+        let poll = |name: &str, days: i64| {
+            let payload = json!({ "rate_limit": { "secondary_window": {
+                "window_minutes": CODEX_WEEKLY_WINDOW_MINUTES, "used_percent": 10.0,
+                "reset_after_seconds": days * 86_400 } } });
+            assert!(am.update_codex_usage(id_of(&am, name), &payload));
+        };
+        poll("late", 6);
+        am.state.lock().unwrap().last_eval_at = now_ms();
+        let a = am.acquire_account(None, 0, None, None, None).await.unwrap();
+        assert_eq!(a.name, "late");
+        am.release_account(a.id);
+        poll("soon", 5);
+        let a = am.acquire_account(None, 0, None, None, None).await.unwrap();
+        assert_eq!(a.name, "soon");
+    }
+
+    #[tokio::test]
+    async fn a_queued_unmetered_request_spends_no_measuring_attempt() {
+        let am = claude_pool(&["only"]);
+        am.state.lock().unwrap().accounts[0].max_concurrent = 1;
+        let held = am.acquire_account_for(None, 0, None, None, None, false).await.unwrap();
+        let mut queued = Box::pin(am.acquire_account_for(None, QUEUED_MS, None, None, None, false));
+        never_finishes("an acquire while the only slot is held", &mut queued).await;
+        am.release_account(held.id);
+        assert_eq!(queued.await.unwrap().name, "only");
+        assert_eq!(am.state.lock().unwrap().accounts[0].warmup_tries, 0);
     }
 
     #[test]
