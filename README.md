@@ -114,7 +114,8 @@ teamclaude login              # 브라우저 OAuth PKCE 로그인
 teamcodex login --device-auth # Codex 디바이스 코드 로그인
 teamgrok login                # xAI 디바이스 코드 로그인
 teamclaude import             # 기존 CLI 자격증명 가져오기
-teamclaude api                # API 키 계정 추가
+teamgateway add --preset openrouter --name <이름>  # API 키 계정 추가 (키는 안 보이게 묻거나 표준 입력에서 읽음)
+eval "$(teamclaude env)"      # 실행 중 서버의 실제 포트로 환경변수 설정
 teamclaude status --json      # JSON 상태 조회
 teamclaude use <계정|auto>    # 수동 전환 / 자동 복귀
 teamclaude priority <계정> <번호|auto>
@@ -126,7 +127,7 @@ teamclaude byok status --json            # 선택 풀 + 공용 마스터 키/Bas
 teamclaude byok shared status            # 6개 풀 공통 BYOK 상태 조회
 teamclaude byok shared rotate            # 전 풀 공통 마스터 키 재발급 (6개 풀 즉시 반영)
 teamclaude byok rotate --shared          # 위와 동일 (공통 마스터 키 재발급 단축 옵션)
-teamclaude byok auth set <아이디>        # 전 풀 공통 HTTP Basic Auth 설정 (PBKDF2-HMAC-SHA256)
+teamclaude byok auth set --user <아이디> --password-stdin  # 전 풀 공통 HTTP Basic Auth 설정 (PBKDF2-HMAC-SHA256)
 teamclaude byok auth clear               # 전 풀 공통 HTTP Basic Auth 해제
 teamclaude byok on / off / rotate        # 개별 풀 BYOK 켜기 · 끄기(키 보존) · 풀 개별 키 재발급
 # 제어 API: GET /teamproxy/byok/shared/status, POST /teamproxy/byok/shared/{rotate,auth}
@@ -135,7 +136,7 @@ teamclaude byok on / off / rotate        # 개별 풀 BYOK 켜기 · 끄기(키 
 teamclaude remote on / off / status / token --rotate
 teamclaude remote use <https://host.ts.net:8443> --token-file <경로>
 
-# 상태바 & Codex MCP 서버
+# 상태바 & Codex MCP 서버 (붙이는 법과 승인 옵션: docs/install/HUD.md)
 teamclaude statusline
 teamcodex statusline --mcp
 
