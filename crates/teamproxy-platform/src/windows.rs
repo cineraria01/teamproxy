@@ -1343,8 +1343,8 @@ pub(crate) enum SingleInstanceOutcome {
 
 pub(crate) struct SingleInstanceGuard {
     _lock_file: fs::File,
-    ipc_path: PathBuf,
-    port: u16,
+    /// The activation descriptor and its port, when they could be set up (the lock protects either way).
+    ipc: Option<(PathBuf, u16)>,
     shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     slot: std::sync::Arc<crate::ActivationSlot>,
     thread: Option<thread::JoinHandle<()>>,
@@ -1360,11 +1360,14 @@ impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         self.shutdown
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+        if let Some((ipc_path, port)) = &self.ipc {
+            // Wake the listener so it sees `shutdown`.
+            let _ = std::net::TcpStream::connect(("127.0.0.1", *port));
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+            let _ = fs::remove_file(ipc_path);
         }
-        let _ = fs::remove_file(&self.ipc_path);
         let _ = self._lock_file.unlock();
     }
 }
@@ -1381,6 +1384,9 @@ fn generate_ipc_token() -> String {
     out
 }
 
+/// The lock alone is the single-instance protection; the loopback listener and its descriptor
+/// file only carry "show the window" requests. When they cannot be set up the primary keeps the
+/// lock without them, and a secondary simply cannot notify (as on macOS and Linux).
 pub(crate) fn acquire_single_instance(
     dir: &Path,
     app_name: &str,
@@ -1407,46 +1413,59 @@ pub(crate) fn acquire_single_instance(
 
     match lock_file.try_lock() {
         Ok(()) => {
-            let listener = TcpListener::bind(("127.0.0.1", 0))
-                .context("failed to bind local single-instance IPC listener")?;
-            let port = listener.local_addr()?.port();
             let token = generate_ipc_token();
-            let descriptor = format!("{port} {token}\n");
-            write_atomic_file(&ipc_path, descriptor.as_bytes(), true)?;
-
-            let expected = format!("SHOW {token}");
+            let published = TcpListener::bind(("127.0.0.1", 0))
+                .context("failed to bind local single-instance IPC listener")
+                .and_then(|listener| {
+                    let port = listener.local_addr()?.port();
+                    write_atomic_file(&ipc_path, format!("{port} {token}\n").as_bytes(), true)?;
+                    Ok((listener, port))
+                });
             let shutdown = Arc::new(AtomicBool::new(false));
             let slot = Arc::new(crate::ActivationSlot::new());
-            let shutdown_bg = Arc::clone(&shutdown);
-            let slot_bg = Arc::clone(&slot);
-            let handle = thread::Builder::new()
-                .name(format!("{app_name}-single-instance"))
-                .spawn(move || {
-                    for conn in listener.incoming() {
-                        if shutdown_bg.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        if let Ok(mut stream) = conn {
-                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                            let mut buf = [0u8; 160];
-                            if let Ok(n) = stream.read(&mut buf) {
-                                let line = String::from_utf8_lossy(&buf[..n]);
-                                let trimmed = line.trim();
-                                if trimmed.len() == expected.len()
-                                    && bool::from(trimmed.as_bytes().ct_eq(expected.as_bytes()))
-                                {
-                                    slot_bg.trigger();
+            let (ipc, handle) = match published {
+                Ok((listener, port)) => {
+                    let expected = format!("SHOW {token}");
+                    let shutdown_bg = Arc::clone(&shutdown);
+                    let slot_bg = Arc::clone(&slot);
+                    let handle = thread::Builder::new()
+                        .name(format!("{app_name}-single-instance"))
+                        .spawn(move || {
+                            for conn in listener.incoming() {
+                                if shutdown_bg.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                if let Ok(mut stream) = conn {
+                                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                                    let mut buf = [0u8; 160];
+                                    if let Ok(n) = stream.read(&mut buf) {
+                                        let line = String::from_utf8_lossy(&buf[..n]);
+                                        let trimmed = line.trim();
+                                        if trimmed.len() == expected.len()
+                                            && bool::from(trimmed.as_bytes().ct_eq(expected.as_bytes()))
+                                        {
+                                            slot_bg.trigger();
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
-                })
-                .ok();
+                        })
+                        .ok();
+                    (Some((ipc_path, port)), handle)
+                }
+                Err(err) => {
+                    eprintln!(
+                        "single-instance activation listener unavailable (duplicate launches are still blocked): {err:#}"
+                    );
+                    // An earlier run's descriptor names a port nobody of ours listens on any more.
+                    let _ = fs::remove_file(&ipc_path);
+                    (None, None)
+                }
+            };
 
             Ok(SingleInstanceOutcome::Primary(SingleInstanceGuard {
                 _lock_file: lock_file,
-                ipc_path,
-                port,
+                ipc,
                 shutdown,
                 slot,
                 thread: handle,
@@ -1564,6 +1583,26 @@ pub(crate) fn extract_macos_app_zip(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The descriptor only carries "show the window"; failing to write it (blocked `icacls`, a
+    /// volume without ACLs; here a folder in its place) must not cost the lock.
+    #[test]
+    fn single_instance_protection_survives_an_unwritable_descriptor() {
+        let dir = std::env::temp_dir().join(format!("tp-win-ipc-{}-{}", std::process::id(), crate::random_hex_suffix()));
+        fs::create_dir_all(dir.join("tp-test.ipc").join("busy")).unwrap();
+        let _guard = crate::TempDirGuard(dir.clone());
+        let primary = match acquire_single_instance(&dir, "tp-test", true).unwrap() {
+            SingleInstanceOutcome::Primary(guard) => guard,
+            SingleInstanceOutcome::Secondary { .. } => panic!("first launch must be primary"),
+        };
+        assert!(primary.ipc.is_none() && primary.thread.is_none());
+        assert!(matches!(
+            acquire_single_instance(&dir, "tp-test", true).unwrap(),
+            SingleInstanceOutcome::Secondary { notified: false }
+        ));
+        drop(primary);
+        assert!(matches!(acquire_single_instance(&dir, "tp-test", false).unwrap(), SingleInstanceOutcome::Primary(_)));
+    }
 
     #[test]
     fn macos_zip_extraction_is_macos_only() {
