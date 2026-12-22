@@ -12,6 +12,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use url::Url;
@@ -221,7 +222,29 @@ pub struct ImportedClaudeCredentials {
     pub rate_limit_tier: Option<String>,
 }
 
-/// Import OAuth credentials from Claude Code's credentials JSON (`~/.claude/.credentials.json`).
+/// Claude Code's own `CLAUDE_CONFIG_DIR` (empty counts as unset).
+fn claude_config_dir() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// The login file Claude Code uses here: `$CLAUDE_CONFIG_DIR/.credentials.json`, else
+/// `~/.claude/.credentials.json` (left unexpanded; [`import_credentials`] expands it).
+pub fn claude_credentials_file() -> String {
+    claude_config_dir().map_or_else(
+        || "~/.claude/.credentials.json".to_string(),
+        |dir| dir.join(".credentials.json").to_string_lossy().into_owned(),
+    )
+}
+
+/// The settings file Claude Code uses here (key approvals, onboarding):
+/// `$CLAUDE_CONFIG_DIR/.claude.json`, else `~/.claude.json`.
+pub fn claude_settings_file() -> PathBuf {
+    claude_config_dir()
+        .unwrap_or_else(|| teamproxy_platform::expand_tilde("~"))
+        .join(".claude.json")
+}
+
+/// Import OAuth credentials from Claude Code's credentials JSON ([`claude_credentials_file`]).
 pub fn import_credentials(file_path: &str) -> Result<ImportedClaudeCredentials> {
     let resolved = teamproxy_platform::expand_tilde(file_path);
     let raw_text = fs::read_to_string(&resolved)?;

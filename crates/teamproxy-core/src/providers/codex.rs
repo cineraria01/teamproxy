@@ -569,33 +569,33 @@ pub fn assert_safe_codex_args(user_args: &[String]) -> Result<()> {
                 "Codex option {option} bypasses TeamCodex provider routing."
             ));
         }
-        let cfg_val = if arg.starts_with("-c") && arg != "-c" {
-            Some(arg[2..].trim_start_matches('='))
-        } else if option == "-c" || option == "--config" {
-            if let Some((_, rhs)) = arg.split_once('=') {
-                Some(rhs)
-            } else {
-                user_args.get(i + 1).map(String::as_str)
-            }
-        } else {
-            None
-        };
-        if let Some(cfg) = cfg_val {
-            if let Some((key, _)) = cfg.split_once('=') {
-                let k = key.trim();
-                if k == "model_provider"
-                    || k == "chatgpt_base_url"
-                    || k == "model_providers"
-                    || k.starts_with("model_providers.")
-                {
-                    return Err(anyhow!(
-                        "Codex config {k} bypasses TeamCodex provider routing."
-                    ));
-                }
+        if let Some(k) = codex_config_override_key(user_args, i) {
+            if k == "model_provider"
+                || k == "chatgpt_base_url"
+                || k == "model_providers"
+                || k.starts_with("model_providers.")
+            {
+                return Err(anyhow!(
+                    "Codex config {k} bypasses TeamCodex provider routing."
+                ));
             }
         }
     }
     Ok(())
+}
+
+/// The config key `args[i]` overrides, in every spelling Codex takes: `-c key=value`,
+/// `-ckey=value`, `-c=key=value`, `--config key=value`, `--config=key=value`.
+pub fn codex_config_override_key(args: &[String], i: usize) -> Option<&str> {
+    let arg = args.get(i)?.as_str();
+    let assignment = if let Some(rhs) = arg.strip_prefix("--config=") {
+        rhs
+    } else if arg == "-c" || arg == "--config" {
+        args.get(i + 1)?.as_str()
+    } else {
+        arg.strip_prefix("-c")?.trim_start_matches('=')
+    };
+    assignment.split_once('=').map(|(key, _)| key.trim())
 }
 
 /// Build `-c` overrides to wire the Rust `teamproxy statusline --mcp` server into Codex.

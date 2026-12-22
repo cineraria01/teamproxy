@@ -43,7 +43,7 @@ use teamproxy_core::providers::agy::{
     resolve_agy_bin, resolve_agy_oauth_client,
 };
 use teamproxy_core::providers::anthropic::{
-    fetch_profile, import_credentials as import_claude_credentials,
+    claude_credentials_file, fetch_profile, import_credentials as import_claude_credentials,
     login_anthropic_oauth_with_manual,
 };
 use teamproxy_core::providers::codex::{
@@ -5276,7 +5276,7 @@ pub async fn import_existing_cli_account(
 
     let mut input = match pool {
         PoolKind::Anthropic => {
-            let src = file.as_deref().unwrap_or("~/.claude/.credentials.json");
+            let src = &file.clone().unwrap_or_else(claude_credentials_file);
             let creds = import_claude_credentials(src).map_err(|e| e.to_string())?;
             let profile = fetch_profile(&creds.access_token, None).await;
             OAuthImportInput {
