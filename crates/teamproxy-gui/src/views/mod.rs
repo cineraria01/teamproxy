@@ -14,7 +14,7 @@ pub mod usage;
 
 use crate::state::{AppState, Message, NavTab};
 use crate::theme::{self, AppThemeMode};
-use iced::widget::{column, container, row, scrollable, stack};
+use iced::widget::{column, container, row, scrollable, stack, text};
 use iced::{Alignment, Element, Length};
 
 /// Stable identifier for targeting the main content `Scrollable` in tests and
@@ -69,6 +69,32 @@ where
     }
 }
 
+/// Why the selected pool's config file cannot be read, pinned like the busy strip: every tab shows
+/// that pool, and none of what it then shows comes from its file.
+fn config_error_slot<'a, R>(state: &'a AppState) -> Element<'a, Message, iced::Theme, R>
+where
+    R: iced::advanced::text::Renderer + 'a,
+{
+    let p = theme::palette(state.theme_mode);
+    match state.detail.config_error.as_deref() {
+        Some(why) => container(
+            container(
+                text(format!("{} · {why}", crate::backend::pool_display_label(state.detail.pool)))
+                    .size(12)
+                    .color(p.warning)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+            )
+            .width(Length::Fill)
+            .padding([10, 12])
+            .style(theme::alert_box_style(p.warning_soft, p.warning)),
+        )
+        .padding(iced::Padding { top: 12.0, right: 24.0, bottom: 0.0, left: 24.0 })
+        .width(Length::Fill)
+        .into(),
+        None => empty_slot(),
+    }
+}
+
 fn compose_root<'a, R>(
     state: &'a AppState,
     sidebar_view: Element<'a, Message, iced::Theme, R>,
@@ -94,11 +120,12 @@ where
         .width(Length::Fill)
         .height(Length::Fill);
     // "새 버전이 준비되었습니다" banner pinned at the top of the main area (does not scroll).
-    // Always keep `[banner_slot, busy_slot, main_scroll]` in fixed slots so showing/hiding the
-    // banner or the busy strip never shifts `main_scroll` in iced's positional `Tree::diff`.
+    // Always keep `[banner_slot, busy_slot, config_slot, main_scroll]` in fixed slots so
+    // showing/hiding the banner, the busy strip or the config error never shifts `main_scroll` in iced's positional `Tree::diff`.
     let banner_slot = update_banner.unwrap_or_else(empty_slot);
     let busy_slot = busy_strip_slot(state);
-    let main_column = column![banner_slot, busy_slot, main_scroll]
+    let config_slot = config_error_slot(state);
+    let main_column = column![banner_slot, busy_slot, config_slot, main_scroll]
         .width(Length::Fill)
         .height(Length::Fill);
     let main_pane = container(main_column)
@@ -957,6 +984,38 @@ mod tests {
             .any(|(t, b)| t == label && b.x >= main.x && b.y < main.y));
         let _ = st.update(Message::ActionFinished(Ok("제거했습니다".to_string())));
         assert!(texts(&mut ui, &st).iter().all(|(t, _)| t != label));
+    }
+
+    /// A pool whose config file cannot be read says so on every tab; it is neither "중지됨" nor an
+    /// empty pool waiting for its first account.
+    #[test]
+    fn an_unreadable_config_is_shown_instead_of_an_empty_stopped_pool() {
+        let mut st = agy_state();
+        let why = "설정 파일을 읽지 못했습니다(/x/teamagy.json): line 3";
+        st.detail.running = false;
+        st.detail.accounts.clear();
+        st.detail.config_error = Some(why.to_string());
+        let ov = st.overviews.iter_mut().find(|o| o.pool == PoolKind::Agy).unwrap();
+        (ov.running, ov.total, ov.usable) = (false, 0, 0);
+        ov.config_error = Some(why.to_string());
+        ov.usage.source = crate::backend::UsageSource::ConfigUnreadable;
+        let port = ov.port;
+
+        let mut ui = RootUi::default();
+        for tab in [NavTab::Dashboard, NavTab::Usage, NavTab::Byok, NavTab::Remote] {
+            st.nav_tab = tab;
+            assert!(texts(&mut ui, &st).iter().any(|(t, _)| t.contains(why)), "{tab:?}");
+        }
+        st.nav_tab = NavTab::Dashboard;
+        let main = find_main_scroll(&ui.probe_scrollables(agy_root(&st, None))).bounds;
+        let shown = texts(&mut ui, &st);
+        assert!(shown.iter().any(|(t, b)| t == "설정 파일 오류" && b.x < main.x), "sidebar row");
+        assert!(shown.iter().any(|(t, b)| t == "설정 파일 오류" && b.x >= main.x), "status badge");
+        for wrong in [format!("중지됨 · 포트 {port}"), "첫 계정을 연결하세요".to_string()] {
+            assert!(shown.iter().all(|(t, _)| *t != wrong), "{wrong}");
+        }
+        assert!(shown.iter().all(|(t, b)| t != "중지됨" || b.x < main.x), "status badge");
+        assert_eq!(usage::pool_row_state(&st.overviews[2]), usage::PoolRowState::Unknown);
     }
 
     #[test]

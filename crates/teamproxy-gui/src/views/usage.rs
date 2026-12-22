@@ -255,7 +255,7 @@ fn accounts_card(state: &AppState) -> Element<'_, Message> {
             .find(|ov| ov.pool == state.selected_pool)
             .map(|ov| ov.usage.source);
         let empty = muted_line(p, empty_accounts_message(source));
-        if matches!(source, None | Some(UsageSource::Pending)) {
+        if matches!(source, None | Some(UsageSource::Pending | UsageSource::ConfigUnreadable)) {
             empty
         } else {
             let remote = state.is_remote_client() || source == Some(UsageSource::RemoteOffline);
@@ -373,10 +373,12 @@ pub enum PoolRowState {
 
 pub fn pool_row_state(ov: &PoolOverview) -> PoolRowState {
     let u = &ov.usage;
-    // Pending / RemoteOffline also mean the account list itself is unknown: never "no accounts".
+    // Pending / RemoteOffline / ConfigUnreadable also mean the account list itself is unknown: never "no accounts".
     if !u.has_data() && u.source == UsageSource::Pending {
         PoolRowState::Loading
-    } else if !u.has_data() && u.source == UsageSource::RemoteOffline {
+    } else if !u.has_data()
+        && matches!(u.source, UsageSource::RemoteOffline | UsageSource::ConfigUnreadable)
+    {
         PoolRowState::Unknown
     } else if ov.total == 0 && u.accounts_total == 0 {
         PoolRowState::NoAccounts
@@ -410,6 +412,7 @@ pub fn tile_text(value: u64, known: bool, tokens_unreported: bool, unit: &str) -
 pub fn empty_accounts_message(source: Option<UsageSource>) -> &'static str {
     match source {
         Some(UsageSource::RemoteOffline) => "원격 연결 안 됨 — 원격 계정 목록을 알 수 없음",
+        Some(UsageSource::ConfigUnreadable) => "설정 파일을 읽지 못해 계정 목록을 알 수 없음",
         None | Some(UsageSource::Pending) => "불러오는 중…",
         Some(_) => "등록된 계정이 없습니다",
     }
@@ -589,7 +592,7 @@ pub fn fmt_last_used(iso: Option<&str>) -> String {
 /// One-line Korean label of where a pool's numbers came from (or why there are none).
 pub fn source_label(u: &PoolUsageSummary) -> &'static str {
     match u.source {
-        // The account list is known and empty (Pending / RemoteOffline do not know it).
+        // The account list is known and empty (the sources below do not know it).
         UsageSource::Live | UsageSource::Saved | UsageSource::NoSaved | UsageSource::OldServer
             if u.accounts_total == 0 =>
         {
@@ -604,6 +607,7 @@ pub fn source_label(u: &PoolUsageSummary) -> &'static str {
         UsageSource::OldServer => "미확인 · 서버가 사용량을 보내지 않음",
         UsageSource::NoSaved => "미확인 · 저장본 없음",
         UsageSource::RemoteOffline => "미확인 · 원격 연결 안 됨",
+        UsageSource::ConfigUnreadable => "미확인 · 설정 파일 오류",
         UsageSource::Pending => "불러오는 중",
     }
 }
@@ -688,6 +692,7 @@ mod tests {
             active_account: None,
             manual_account: None,
             pending_upgrade: None,
+            config_error: None,
             usage,
         }
     }

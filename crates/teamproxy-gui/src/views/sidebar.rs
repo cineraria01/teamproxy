@@ -4,6 +4,7 @@
 use crate::backend::{pool_display_label, APP_VERSION};
 use crate::state::{pending_upgrade_notice, AppState, Message, NavTab};
 use crate::theme;
+use crate::views::dashboard::CONFIG_ERROR_LABEL;
 use crate::views::usage::{pool_row_state, truncate_chars, PoolRowState};
 use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, row, rule, scrollable, space, text};
@@ -153,6 +154,8 @@ where
                 Some(a) => format!("실행 중 · {}", truncate_chars(&a, 12)),
                 None => "실행 중".to_string(),
             }
+        } else if ov.config_error.is_some() {
+            CONFIG_ERROR_LABEL.to_string()
         } else {
             format!("중지됨 · 포트 {}", ov.port)
         };
@@ -168,7 +171,11 @@ where
             .align_y(Alignment::Center),
             text(subtitle)
                 .size(10)
-                .color(if ov.running { p.text_muted } else { p.text_dim }),
+                .color(match (&ov.config_error, ov.running) {
+                    (Some(_), _) => p.warning,
+                    (None, true) => p.text_muted,
+                    (None, false) => p.text_dim,
+                }),
         ]
         .spacing(2);
         if let Some(notice) = pending_upgrade_notice(ov.running, ov.pending_upgrade.as_deref()) {

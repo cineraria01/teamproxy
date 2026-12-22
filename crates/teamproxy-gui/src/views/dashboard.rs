@@ -29,6 +29,9 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     view_with_renderer(state)
 }
 
+/// State of a pool whose config file cannot be read and whose server does not answer.
+pub(crate) const CONFIG_ERROR_LABEL: &str = "설정 파일 오류";
+
 pub(crate) fn view_with_renderer<'a, R>(state: &'a AppState) -> Element<'a, Message, iced::Theme, R>
 where
     R: iced::advanced::text::Renderer + 'a,
@@ -51,6 +54,8 @@ where
             }
         };
         (label, p.success, p.success_soft)
+    } else if d.config_error.is_some() {
+        (CONFIG_ERROR_LABEL.to_string(), p.warning, p.warning_soft)
     } else {
         let label = if is_remote_client { "원격 연결 끊김" } else { "중지됨" };
         (label.to_string(), p.text_muted, p.card_elevated)
@@ -290,7 +295,21 @@ where
     let unusable_accounts: Vec<&AccountCardVm> =
         d.accounts.iter().filter(|a| !a.usable).collect();
 
-    let accounts_body: Element<'a, Message, iced::Theme, R> = if d.accounts.is_empty() {
+    let accounts_body: Element<'a, Message, iced::Theme, R> = if d.config_error.is_some() && d.accounts.is_empty() {
+        container(
+            column![
+                text(empty_accounts_message(Some(UsageSource::ConfigUnreadable))).size(17).color(p.text),
+                text("설정 파일을 고치면 이 화면이 저절로 다시 읽습니다. 파일은 건드리지 않았습니다.")
+                    .size(13)
+                    .color(p.text_muted),
+            ]
+            .spacing(10),
+        )
+        .width(Length::Fill)
+        .padding(20)
+        .style(theme::card_style(mode))
+        .into()
+    } else if d.accounts.is_empty() {
         let (hint, label, action) = empty_pool_action(d.pool, is_remote_client);
         let title = if is_remote_client && !d.running {
             empty_accounts_message(Some(UsageSource::RemoteOffline))

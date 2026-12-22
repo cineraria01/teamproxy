@@ -121,6 +121,9 @@ pub struct PoolOverview {
     pub manual_account: Option<String>,
     /// Version waiting on disk reported by `/teamproxy/status` `pendingUpgrade` while running.
     pub pending_upgrade: Option<String>,
+    /// Why this pool's config file could not be read. What is then shown of the pool is neither its
+    /// accounts nor its settings.
+    pub config_error: Option<String>,
     /// Cumulative proxy usage of this pool's registered accounts, always from the same source
     /// as the overview itself (`/teamproxy/status` when live, `.quota.json` when stopped), so
     /// changing the selected pool never changes the totals.
@@ -176,6 +179,8 @@ pub enum UsageSource {
     NoSaved,
     /// Remote-client pool whose remote is unreachable — local files are NOT the remote's data.
     RemoteOffline,
+    /// The pool's config file cannot be read — its accounts are not known.
+    ConfigUnreadable,
     /// Not fetched yet (app start).
     #[default]
     Pending,
@@ -586,6 +591,8 @@ pub struct PoolDetailSnapshot {
     pub manual_account: Option<String>,
     /// Version waiting on disk reported by `/teamproxy/status` `pendingUpgrade` while running.
     pub pending_upgrade: Option<String>,
+    /// See [`PoolOverview::config_error`].
+    pub config_error: Option<String>,
     pub usable: usize,
     pub total: usize,
     pub total_active_requests: u64,
@@ -610,6 +617,7 @@ impl PoolDetailSnapshot {
             active_account: None,
             manual_account: None,
             pending_upgrade: None,
+            config_error: None,
             usable: 0,
             total: 0,
             total_active_requests: 0,
@@ -927,19 +935,33 @@ fn pool_wants_server(cfg: &TeamProxyConfig) -> bool {
 /// being skipped silently or reported inside a success message.
 pub async fn autostart_active_pool_servers() -> Result<String, String> {
     let mut started_pools = Vec::new();
-    let mut failed_pools = Vec::new();
-    for pool in PoolKind::ALL {
-        let cfg_path = get_config_path(Some(pool));
-        if let Ok(Some(cfg)) = load_config(&cfg_path) {
-            if pool_wants_server(&cfg) {
-                match server_start(pool).await {
-                    Ok(_) => started_pools.push(pool_display_label(pool).to_string()),
-                    Err(e) => failed_pools.push(format!("{}: {e}", pool_display_label(pool))),
-                }
-            }
+    let (wanted, mut failed_pools) = autostart_plan(&gui_pool_configs());
+    for pool in wanted {
+        match server_start(pool).await {
+            Ok(_) => started_pools.push(pool_display_label(pool).to_string()),
+            Err(e) => failed_pools.push(format!("{}: {e}", pool_display_label(pool))),
         }
     }
     autostart_summary(&started_pools, &failed_pools)
+}
+
+/// The pools to start at login, and a line per pool that cannot be: a config that cannot be read
+/// does not say whether its pool wants a server.
+fn autostart_plan(configs: &[(PoolKind, PathBuf)]) -> (Vec<PoolKind>, Vec<String>) {
+    let mut wanted = Vec::new();
+    let mut failed = Vec::new();
+    for (pool, cfg_path) in configs {
+        match load_config(cfg_path) {
+            Ok(Some(cfg)) if pool_wants_server(&cfg) => wanted.push(*pool),
+            Ok(_) => {}
+            Err(e) => failed.push(format!(
+                "{}: {}",
+                pool_display_label(*pool),
+                unreadable_config_message(cfg_path, &e)
+            )),
+        }
+    }
+    (wanted, failed)
 }
 
 /// `Ok` names the pools started; any failed pool makes it an `Err` that still lists what did
@@ -2711,6 +2733,33 @@ async fn install_external_cli_in(
     })
 }
 
+/// `pool`'s config for showing it, and why when the file cannot be read. The stand-in config then
+/// has no `proxy.apiKey`: the server's real one is not known, and the random key of a new default
+/// config would only make a live server look like somebody else's.
+fn config_for_display(cfg_path: &Path, pool: PoolKind) -> (TeamProxyConfig, Option<String>) {
+    match load_config(cfg_path) {
+        Ok(cfg) => (cfg.unwrap_or_else(|| TeamProxyConfig::create_default(pool)), None),
+        Err(e) => {
+            let mut cfg = TeamProxyConfig::create_default(pool);
+            cfg.proxy.api_key = None;
+            (cfg, Some(unreadable_config_message(cfg_path, &e)))
+        }
+    }
+}
+
+fn unreadable_config_message(cfg_path: &Path, e: &anyhow::Error) -> String {
+    redact_log_line(&format!("설정 파일을 읽지 못했습니다({}): {e}", cfg_path.display()))
+}
+
+/// Whether a teamproxy server answers on this local port. Asked without any key, so it cannot say
+/// whose server it is.
+async fn teamproxy_answers(client: Option<&reqwest::Client>, port: u16) -> bool {
+    matches!(
+        prove_server_identity(client, port, "", None).await,
+        IdentityCheck::Proven | IdentityCheck::KeyMismatch | IdentityCheck::OlderServer
+    )
+}
+
 /// The shared BYOK config `pool`'s server checks, for a preview: read, never created.
 pub(crate) fn shared_byok_for_pool_readonly_in(
     configs: &[(PoolKind, PathBuf)],
@@ -2730,10 +2779,7 @@ pub fn build_instant_offline_detail_with(
 ) -> PoolDetailSnapshot {
     let now = now_ms();
     let cfg_path = cfg_path.to_path_buf();
-    let cfg = load_config(&cfg_path)
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
+    let (cfg, config_error) = config_for_display(&cfg_path, pool);
     let port = cfg.effective_port();
     let (accounts, usable_cnt) = build_accounts_from_offline_config(pool, &cfg_path, &cfg, now);
     let byok_norm = normalize_byok_config_with_shared(cfg.byok.as_ref(), shared_opt.as_ref());
@@ -2767,6 +2813,7 @@ pub fn build_instant_offline_detail_with(
         active_account: None,
         manual_account: None,
         pending_upgrade: None,
+        config_error,
         usable: usable_cnt,
         total: accounts.len(),
         total_active_requests: 0,
@@ -2823,6 +2870,7 @@ fn build_live_pool_overview(
         } else {
             parse_pending_upgrade(tp_json)
         },
+        config_error: None,
         usage: live_usage_summary(tp_json, tc_json),
     }
 }
@@ -2844,10 +2892,7 @@ async fn probe_single_pool_at(
     shared: Option<&SharedByokConfig>,
 ) -> (PoolOverview, Option<PoolDetailSnapshot>) {
     let cfg_path = cfg_path.to_path_buf();
-    let cfg = load_config(&cfg_path)
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
+    let (cfg, config_error) = config_for_display(&cfg_path, pool);
     let local_c = shared_local_client();
     // Once per tick and pool: the identity proof (if needed) gates the key for every request below.
     let LocalControl { port, endpoint } = resolve_local_control(local_c, &cfg_path, &cfg).await;
@@ -2910,8 +2955,9 @@ async fn probe_single_pool_at(
     };
 
     if let Some((tp_json, tc_json)) = live {
-        let overview =
+        let mut overview =
             build_live_pool_overview(pool, port, &tp_json, tc_json.as_ref(), endpoint.is_remote);
+        overview.config_error = config_error.clone();
 
         let detail = if detailed {
             let (accounts, active_account, manual_account, usable_cnt, total_reqs) =
@@ -3019,6 +3065,7 @@ async fn probe_single_pool_at(
                 active_account,
                 manual_account,
                 pending_upgrade: overview.pending_upgrade.clone(),
+                config_error,
                 usable: usable_cnt,
                 total: accounts.len(),
                 total_active_requests: total_reqs,
@@ -3036,16 +3083,25 @@ async fn probe_single_pool_at(
         let (accounts, usable_cnt) =
             build_accounts_from_offline_config(pool, &cfg_path, &cfg, now);
         let total = accounts.len();
+        // Without the config its key is not known either, so a server that runs refuses the status
+        // request: that is not a stopped pool.
+        let running = config_error.is_some() && teamproxy_answers(local_c, port).await;
+        let local_running = local_running || running;
+        let usage = match config_error {
+            Some(_) => PoolUsageSummary { source: UsageSource::ConfigUnreadable, ..Default::default() },
+            None => offline_usage_summary(&cfg, &accounts),
+        };
         let overview = PoolOverview {
             pool,
             port,
-            running: false,
+            running,
             usable: usable_cnt,
             total,
             active_account: None,
             manual_account: None,
             pending_upgrade: None,
-            usage: offline_usage_summary(&cfg, &accounts),
+            config_error: config_error.clone(),
+            usage,
         };
         let detail = if detailed {
             let byok_norm = normalize_byok_config_with_shared(cfg.byok.as_ref(), shared);
@@ -3071,7 +3127,7 @@ async fn probe_single_pool_at(
             Some(PoolDetailSnapshot {
                 pool,
                 port,
-                running: false,
+                running,
                 local_running,
                 pid: if local_running {
                     read_server_state(&cfg_path).map(|s| s.pid)
@@ -3083,6 +3139,7 @@ async fn probe_single_pool_at(
                 active_account: None,
                 manual_account: None,
                 pending_upgrade: None,
+                config_error,
                 usable: usable_cnt,
                 total: accounts.len(),
                 total_active_requests: 0,
@@ -7262,6 +7319,62 @@ mod tests {
                 pool_config_path(&home, PoolKind::Codex)
             );
         }
+    }
+
+    /// A pool config that cannot be read is said so, in the live snapshot and in the instant
+    /// preview; a server that still answers on its port is not called stopped.
+    #[tokio::test]
+    async fn an_unreadable_config_is_an_error_and_its_live_server_is_not_called_stopped() {
+        let (_dir, cfg_path) = identity_temp_cfg("broken-config");
+        std::fs::write(&cfg_path, r#"{"proxy": {"port": 1, "apiKey": "byok-0123456789abcdef0123"#).unwrap();
+        let probe = || probe_single_pool_at(PoolKind::Anthropic, &cfg_path, true, now_ms(), None);
+        let says_why = |error: &Option<String>| {
+            let error = error.as_deref().unwrap_or_default();
+            assert!(error.contains("teamclaude.json") && !error.contains("0123456789abcdef"), "{error:?}");
+        };
+
+        // The server it was started with still runs, and still wants the key we cannot read.
+        let server = RecordingPort::start(|port, path| {
+            if !path.starts_with("/teamproxy/identity") {
+                return ("401 Unauthorized", "{}".to_string());
+            }
+            let proof = teamproxy_core::server_identity::identity_proof(LOCAL_KEY, nonce_of(path), STATE_LIFE, port);
+            ("200 OK", json!({ "lifecycleId": STATE_LIFE, "proof": proof }).to_string())
+        })
+        .await;
+        write_test_state(&cfg_path, std::process::id(), server.port, Some(1));
+        let (overview, detail) = probe().await;
+        let detail = detail.unwrap();
+        assert!(overview.running && detail.running, "a live server called stopped");
+        assert_eq!(overview.port, server.port);
+        assert_eq!(detail.pid, Some(std::process::id()));
+        says_why(&overview.config_error);
+        says_why(&detail.config_error);
+        assert_eq!(overview.usage.source, UsageSource::ConfigUnreadable);
+
+        // It is gone: not running, and still an error rather than an empty pool.
+        write_test_state(&cfg_path, 4_000_000, teamproxy_testkit::closed_port(), Some(1));
+        let (overview, detail) = probe().await;
+        assert!(!overview.running && !detail.unwrap().running);
+        says_why(&overview.config_error);
+
+        says_why(&build_instant_offline_detail_with(PoolKind::Anthropic, &cfg_path, None).config_error);
+    }
+
+    #[test]
+    fn autostart_names_a_pool_whose_config_cannot_be_read() {
+        let dir = unique_temp_dir("autostart-broken");
+        let _guard = TempDirGuard(dir.clone());
+        let path = |pool| pool_config_path(&dir, pool);
+        std::fs::write(path(PoolKind::Anthropic), "{ broken").unwrap();
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Codex);
+        cfg.accounts.push(test_oauth_account("a", true));
+        teamproxy_core::config::save_config_atomic(&path(PoolKind::Codex), &cfg).unwrap();
+        let configs = [PoolKind::Anthropic, PoolKind::Codex, PoolKind::Grok].map(|p| (p, path(p)));
+        let (wanted, failed) = autostart_plan(&configs);
+        assert_eq!(wanted, vec![PoolKind::Codex]);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].starts_with(pool_display_label(PoolKind::Anthropic)), "{failed:?}");
     }
 
     /// The offline preview reads the shared BYOK file its pool's server checks but never

@@ -1575,6 +1575,7 @@ impl AppState {
                 active_account: None,
                 manual_account: None,
                 pending_upgrade: None,
+                config_error: None,
                 usage: Default::default(),
             })
             .collect();
@@ -4582,6 +4583,7 @@ mod tests {
                     active_account: if p == pool { Some("claude-1".to_string()) } else { None },
                     manual_account: None,
                     pending_upgrade: None,
+                    config_error: None,
                     usage: Default::default(),
                 })
                 .collect(),
@@ -4596,6 +4598,7 @@ mod tests {
                 active_account: Some("claude-1".to_string()),
                 manual_account: None,
                 pending_upgrade: None,
+                config_error: None,
                 usable: 3,
                 total: 3,
                 total_active_requests: 1,
