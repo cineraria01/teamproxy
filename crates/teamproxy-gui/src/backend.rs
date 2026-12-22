@@ -56,7 +56,7 @@ use teamproxy_core::providers::gateway::{
 };
 use teamproxy_core::providers::grok::{login_grok_device, read_grok_auth_file};
 use teamproxy_core::server_identity::{new_identity_nonce, verify_identity_proof, IDENTITY_PATH};
-use teamproxy_core::auto_update::applied_marker_path;
+use teamproxy_core::auto_update::{applied_marker_path, auto_update_state_path, AutoUpdateGate};
 use teamproxy_core::tls::build_http_client;
 use teamproxy_core::updater::{
     check_for_update, perform_self_update, ReleaseSourceConfig, SelfUpdateError,
@@ -69,7 +69,7 @@ use teamproxy_platform::{
     private_temp_root, remove_multicall_link, resolve_binary_in_path, self_link_removable,
     service_install, service_status, service_stop, service_uninstall, LegacyService, SelfLinkPlan, ServiceConfig, ServiceStatus, TempDirGuard, SELF_LINK_NAME,
 };
-use teamproxy_server::auto_update_task::effective_target_installed_version;
+use teamproxy_server::auto_update_task::{announce_this_process, effective_target_installed_version, APP_CHECKER};
 use teamproxy_server::lifecycle::{
     local_server_port, notify_running_server_sync as notify_server_sync,
     probe_local_server, restart_local_server_opt, server_log_path, stop_local_server,
@@ -681,8 +681,8 @@ pub struct GuiPreferences {
     /// servers through `teamproxy_core::auto_update` (one rule, one file).
     #[serde(default = "default_auto_update")]
     pub auto_update: bool,
-    /// A release whose automatic install failed: not retried automatically until a manual check
-    /// or a newer release.
+    /// A release that was refused for good (`updater::failure_is_final`): not retried
+    /// automatically until a manual check or a newer release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_update_version: Option<String>,
     /// Version that ran before "지금 재시작하여 적용": the next start shows the one-time
@@ -3464,6 +3464,12 @@ pub async fn install_self_update(
         Arc::new(probe_binary_version),
     )
     .await
+}
+
+/// Tell `self-update --auto status` that this app checks for releases while it runs.
+pub async fn announce_update_checker(gate: AutoUpdateGate) {
+    let announce = move || announce_this_process(&auto_update_state_path(), &gate, APP_CHECKER);
+    let _ = tokio::task::spawn_blocking(announce).await;
 }
 
 /// Remove leftovers of an earlier swap (Windows `*.exe.old`) off the UI thread.

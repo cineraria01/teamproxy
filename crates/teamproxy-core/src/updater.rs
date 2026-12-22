@@ -497,6 +497,27 @@ pub fn unsupported_reason_message(reason: UnsupportedInstallReason) -> &'static 
 const UNIX_CLI_UNSUPPORTED_MESSAGE: &str =
     "macOS 단독 CLI 실행 파일은 자체 업데이트 파일이 없습니다 — TeamProxy.app(응용 프로그램 폴더)으로 설치하면 자동 업데이트됩니다";
 
+/// Why no release can ever be installed over `target` (`None`: the updater has an archive for it).
+pub fn unsupported_install_message(target: &SelfUpdateTarget) -> Option<&'static str> {
+    match target {
+        SelfUpdateTarget::Unsupported(reason) => Some(unsupported_reason_message(*reason)),
+        target => asset_kind_for_target(target).is_none().then_some(UNIX_CLI_UNSUPPORTED_MESSAGE),
+    }
+}
+
+/// Would trying the same release again fail the same way? A refused signature / checksum /
+/// address or an install that cannot be replaced is final for that release; a lost network, a
+/// held lock, a full disk or a read-only folder may be gone by the next check.
+pub fn failure_is_final(kind: UpdateFailureKind) -> bool {
+    match kind {
+        UpdateFailureKind::Security | UpdateFailureKind::UnsupportedPath => true,
+        UpdateFailureKind::Network
+        | UpdateFailureKind::Unwritable
+        | UpdateFailureKind::DiskFull
+        | UpdateFailureKind::Other => false,
+    }
+}
+
 /// `https` + port 443 + exact allow-listed host (no userinfo); loopback `http` only with the test seam.
 pub fn validate_release_url(url: &str, allow_loopback_for_test: bool) -> UpdateResult<()> {
     crate::cli_tools::validate_installer_url(url, ALLOWED_RELEASE_HOSTS, allow_loopback_for_test)
@@ -919,10 +940,9 @@ pub fn evaluate_update(current_version: &str, release: &ReleaseInfo, target: &Se
             };
         }
     };
-    let (asset, reason) = match (target, asset_kind_for_target(target)) {
-        (SelfUpdateTarget::Unsupported(reason), _) => (None, Some(unsupported_reason_message(*reason).to_string())),
-        (_, None) => (None, Some(UNIX_CLI_UNSUPPORTED_MESSAGE.to_string())),
-        (_, Some(kind)) => {
+    let (asset, reason) = match asset_kind_for_target(target) {
+        None => (None, unsupported_install_message(target).map(str::to_string)),
+        Some(kind) => {
             let name = release_asset_name(&trusted_ver, kind);
             // The API lists the release's files; the HTML fallback cannot, so it trusts the
             // canonical name (a missing file then fails at download, before anything is replaced).

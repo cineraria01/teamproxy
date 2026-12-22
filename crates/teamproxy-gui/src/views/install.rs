@@ -395,6 +395,7 @@ fn self_update_card(state: &AppState) -> Element<'_, Message> {
         text(match su.pending_auto_update {
             Some(true) => "설정을 저장한 뒤 자동 확인을 시작합니다.",
             Some(false) => "자동 확인을 중지하고 설정을 저장하고 있습니다.",
+            None if su.auto_update && su.env_blocked => "설정은 켜져 있지만 TEAMPROXY_DISABLE_AUTO_UPDATE 환경변수가 있어 자동으로 확인하지 않습니다. 직접 업데이트를 확인할 수 있습니다.",
             None if su.auto_update => "자동 업데이트가 켜져 있습니다. 시작 5초 뒤와 6시간마다 새 버전을 확인하고 재시작할 때 적용합니다.",
             None => "자동 업데이트가 꺼져 있습니다. 직접 업데이트를 확인할 수 있습니다.",
         })

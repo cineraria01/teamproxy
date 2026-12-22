@@ -16,11 +16,12 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use teamproxy_core::auto_update::{AutoUpdateDecision, AutoUpdateGate};
 use teamproxy_core::config::{now_ms, redact_log_line, PoolKind};
 use teamproxy_core::gemini_mcp::{AccountPublicView, RelaySessionState, RelayStatus};
 use teamproxy_core::providers::gateway::GatewayPreset;
 use teamproxy_core::updater::{
-    is_newer_version, unsupported_reason_message, SelfUpdateError, SelfUpdateOutcome,
+    failure_is_final, is_newer_version, unsupported_reason_message, SelfUpdateError, SelfUpdateOutcome,
     SelfUpdateTarget, UnsupportedInstallReason, UpdateInfo, UpdateStage,
 };
 use teamproxy_platform::open_browser;
@@ -258,8 +259,8 @@ pub enum UpdateCheckDecision {
     UpToDate,
     /// A newer release exists but this install cannot take it in place.
     Unsupported,
-    /// The newer release is the one whose automatic install failed before: wait for a manual
-    /// check or a newer release.
+    /// The newer release is the one that was refused for good before (signature, checksum,
+    /// unsupported install): wait for a manual check or a newer release.
     Held,
     /// An automatic check finished after auto-update was turned off: show availability only,
     /// never start an automatic download or install.
@@ -271,8 +272,13 @@ pub enum UpdateCheckDecision {
 /// The GUI side of TeamProxy's own updater (the engine lives in `teamproxy_core::updater`).
 #[derive(Debug)]
 pub struct SelfUpdateUi {
-    /// `GuiPreferences::auto_update`.
+    /// `GuiPreferences::auto_update` as last read or written (see [`Self::follow_gate`]).
     pub auto_update: bool,
+    /// The decision shared with the headless servers (setting file + environment + install);
+    /// `None` until boot, so a bare state never reads this machine's settings.
+    pub gate: Option<AutoUpdateGate>,
+    /// `TEAMPROXY_DISABLE_AUTO_UPDATE` keeps this process from checking although the setting is on.
+    pub env_blocked: bool,
     /// Only one writer at a time. OFF takes effect immediately, ON only after the write.
     pub pending_auto_update: Option<bool>,
     pub auto_update_error: Option<String>,
@@ -306,6 +312,8 @@ impl Default for SelfUpdateUi {
     fn default() -> Self {
         Self {
             auto_update: true,
+            gate: None,
+            env_blocked: false,
             pending_auto_update: None,
             auto_update_error: None,
             held_version: None,
@@ -381,12 +389,64 @@ impl SelfUpdateUi {
             .is_some_and(|t| !matches!(t, SelfUpdateTarget::Unsupported(_)))
     }
 
+    /// Take over what the gate says right now: the switch follows a setting another process
+    /// changed (CLI, a server), and switching off stops automatic work under way. Returns whether
+    /// the setting was just switched on. Our own write in flight wins until it is saved, so a
+    /// switch the user just pressed never jumps back.
+    ///
+    /// Reads one small local file on the spot: the answer must be the current one at the moment
+    /// a check or a download starts, not that of an earlier background read.
+    pub fn follow_gate(&mut self) -> bool {
+        if self.pending_auto_update.is_some() {
+            return false;
+        }
+        let Some(decision) = self.gate.as_ref().map(AutoUpdateGate::decide) else {
+            return false;
+        };
+        self.env_blocked = decision == AutoUpdateDecision::DisabledByEnv;
+        let on = decision != AutoUpdateDecision::Off;
+        if on == self.auto_update {
+            return false;
+        }
+        self.auto_update = on;
+        self.auto_update_error = None;
+        if !on {
+            self.stop_automatic_work();
+        }
+        on
+    }
+
+    /// Off means no automatic update work at all; a check or an install the user started keeps
+    /// going.
+    fn stop_automatic_work(&mut self) {
+        if matches!(self.stage, UpdateStage::Checking) && self.check_is_auto {
+            // Invalidate an in-flight automatic check so its late result can never
+            // trigger an automatic download or install.
+            self.seq = self.seq.saturating_add(1);
+            self.check_is_auto = false;
+            self.stage = match self.ready_version.clone() {
+                Some(version) => UpdateStage::Ready { version },
+                None => UpdateStage::Idle,
+            };
+        }
+        if self.install_is_auto {
+            if let Some(flag) = &self.cancel {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Setting on and not blocked by the environment, as of the last [`Self::follow_gate`].
+    fn automatic_allowed(&self) -> bool {
+        self.auto_update && !self.env_blocked
+    }
+
     /// Is an automatic check due at `now_ms`? Never with auto-update off (zero automatic network
     /// requests), for an install that cannot update in place, or while busy / restarting; otherwise
     /// the first check, then one every 6 hours (including while an earlier update is already ready,
     /// so a newer release is still discovered).
     pub fn auto_check_due(&self, now_ms: i64) -> bool {
-        self.auto_update
+        self.automatic_allowed()
             && self.target_supported()
             && !self.is_busy()
             && !self.restarting
@@ -395,8 +455,8 @@ impl SelfUpdateUi {
                 .is_none_or(|last| now_ms.saturating_sub(last) >= UPDATE_CHECK_INTERVAL_MS)
     }
 
-    /// Hold rule: a failed version is not retried automatically; a manual check or a newer
-    /// release releases the hold. Automatic checks never install when auto-update is off.
+    /// Hold rule: a version refused for good is not retried automatically; a manual check or a
+    /// newer release releases the hold. Automatic checks never install when auto-update is off.
     /// Already-ready versions (and anything older) are never downloaded again.
     pub fn decide_after_check(&self, info: &UpdateInfo, manual: bool) -> UpdateCheckDecision {
         if !info.update_available {
@@ -408,7 +468,7 @@ impl SelfUpdateUi {
         if !info.supported {
             return UpdateCheckDecision::Unsupported;
         }
-        if !manual && !self.auto_update {
+        if !manual && !self.automatic_allowed() {
             return UpdateCheckDecision::AutoDisabled;
         }
         let held = self.held_version.as_deref();
@@ -1616,7 +1676,11 @@ impl AppState {
                 Message::AutostartPoolsFinished,
             ));
         }
-        tasks.push(state.boot_self_update(&prefs, teamproxy_platform::inspect_self_update_target()));
+        let target = teamproxy_platform::inspect_self_update_target();
+        let gate = AutoUpdateGate::for_this_process(target.clone());
+        state.self_update.gate = Some(gate.clone());
+        tasks.push(Task::future(backend::announce_update_checker(gate)).discard());
+        tasks.push(state.boot_self_update(&prefs, target));
         tasks.push(state.arm_cli_auto_install(first_launch));
         (state, Task::batch(tasks))
     }
@@ -1706,6 +1770,16 @@ impl AppState {
         Task::batch(tasks)
     }
 
+    /// The only start of an automatic check: asks the shared gate first, then the 6-hour schedule.
+    fn start_automatic_check(&mut self) -> Task<Message> {
+        self.self_update.follow_gate();
+        if self.self_update.auto_check_due(now_ms()) {
+            self.start_update_check(false)
+        } else {
+            Task::none()
+        }
+    }
+
     /// Start an update check (`manual`: the user pressed a check button).
     fn start_update_check(&mut self, manual: bool) -> Task<Message> {
         let su = &mut self.self_update;
@@ -1773,6 +1847,10 @@ impl AppState {
             }
         };
         self.self_update.record_ready_on_disk(&info.current);
+        if !manual {
+            // Right before an automatic download: the setting may have changed during the check.
+            self.self_update.follow_gate();
+        }
         let decision = self.self_update.decide_after_check(&info, manual);
         let su = &mut self.self_update;
         match decision {
@@ -1850,8 +1928,9 @@ impl AppState {
         }
     }
 
-    /// Apply an install result: `Ready` on success, the version held on failure (a cancel is not
-    /// a failure: the version stays available and is not held).
+    /// Apply an install result: `Ready` on success. A version refused for good is held; any other
+    /// failure is tried again at the next automatic check (a cancel is not a failure: the version
+    /// stays available and is not held).
     pub fn apply_update_install(
         &mut self,
         seq: u64,
@@ -1896,12 +1975,19 @@ impl AppState {
                     kind: err.kind,
                     message: message.clone(),
                 };
-                su.held_version = Some(version.clone());
+                let hold = failure_is_final(err.kind);
+                if hold {
+                    su.held_version = Some(version.clone());
+                }
                 self.push_toast(
                     format!("v{} 업데이트 실패: {message}", plain_version(&version)),
                     true,
                 );
-                persist_prefs(move |p| p.held_update_version = Some(version))
+                if hold {
+                    persist_prefs(move |p| p.held_update_version = Some(version))
+                } else {
+                    Task::none()
+                }
             }
         }
     }
@@ -2898,6 +2984,9 @@ impl AppState {
                     self.relay_default_sync_task(),
                     self.codex_dot_enabled_sync_task(),
                 ];
+                if self.self_update.follow_gate() {
+                    tasks.push(self.start_automatic_check());
+                }
                 if !self.window_hidden && !self.refresh_in_flight {
                     tasks.push(self.periodic_snapshot_task());
                     if self.selected_pool == PoolKind::Codex {
@@ -3861,13 +3950,7 @@ impl AppState {
                 }
                 Task::none()
             }
-            Message::UpdateScheduleTick => {
-                if self.self_update.auto_check_due(now_ms()) {
-                    self.start_update_check(false)
-                } else {
-                    Task::none()
-                }
-            }
+            Message::UpdateScheduleTick => self.start_automatic_check(),
             Message::CheckForUpdate => self.start_update_check(true),
             Message::UpdateCheckFinished { seq, manual, result } => {
                 self.apply_update_check(seq, manual, result)
@@ -3894,22 +3977,7 @@ impl AppState {
                 su.auto_update_error = None;
                 if !enable {
                     su.auto_update = false;
-                    if matches!(su.stage, UpdateStage::Checking) && su.check_is_auto {
-                        // Invalidate an in-flight automatic check so its late result can never
-                        // trigger an automatic download or install.
-                        su.seq = su.seq.saturating_add(1);
-                        su.check_is_auto = false;
-                        su.stage = match su.ready_version.clone() {
-                            Some(version) => UpdateStage::Ready { version },
-                            None => UpdateStage::Idle,
-                        };
-                    }
-                    if su.install_is_auto {
-                        // Off means no automatic update work at all: stop the automatic download.
-                        if let Some(flag) = &su.cancel {
-                            flag.store(true, Ordering::SeqCst);
-                        }
-                    }
+                    su.stop_automatic_work();
                 }
                 Task::perform(
                     backend::persist_gui_preferences(move |p| p.auto_update = enable),
@@ -3929,11 +3997,7 @@ impl AppState {
                     return Task::none();
                 }
                 su.auto_update = enable;
-                if su.auto_check_due(now_ms()) {
-                    self.start_update_check(false)
-                } else {
-                    Task::none()
-                }
+                self.start_automatic_check()
             }
             Message::DeferUpdate => {
                 self.self_update.deferred = true;
@@ -6792,6 +6856,129 @@ mod tests {
             toast.message,
             format!("TeamProxy가 v{APP_VERSION}로 업데이트되었습니다 (이전 v2.0.0)")
         );
+    }
+
+    /// A booted-like state whose gate reads a temp settings file (removed with the guard).
+    fn gated_state(on: bool) -> (teamproxy_platform::TempDirGuard, std::path::PathBuf, AppState) {
+        let dir = teamproxy_platform::create_unique_private_dir(&std::env::temp_dir(), "teamproxy-gui-gate-").unwrap();
+        let prefs = dir.join("teamproxy-gui.json");
+        write_setting(&prefs, on);
+        let mut st = update_state(on);
+        st.self_update.gate = Some(AutoUpdateGate {
+            prefs: prefs.clone(),
+            disabled_by_env: false,
+            target: supported_target(),
+        });
+        (teamproxy_platform::TempDirGuard(dir), prefs, st)
+    }
+
+    /// What `self-update --auto on|off` does from another process.
+    fn write_setting(prefs: &std::path::Path, on: bool) {
+        teamproxy_core::auto_update::set_auto_update_enabled_at(prefs, on).unwrap();
+    }
+
+    #[test]
+    fn setting_turned_off_in_the_file_stops_checks_and_downloads_of_a_running_app() {
+        // Off before the scheduled check: the check never starts, although the last read said on.
+        let (_dir, prefs, mut st) = gated_state(true);
+        write_setting(&prefs, false);
+        assert_eq!(st.update(Message::UpdateScheduleTick).units(), 0, "no check");
+        assert_eq!((st.self_update.seq, &st.self_update.stage), (0, &UpdateStage::Idle));
+        assert!(!st.self_update.auto_update, "the switch shows the file's value");
+
+        // Off while the check ran: its result downloads nothing.
+        let (_dir, prefs, mut st) = gated_state(true);
+        assert!(st.update(Message::UpdateScheduleTick).units() > 0);
+        write_setting(&prefs, false);
+        let task = st.update(Message::UpdateCheckFinished {
+            seq: st.self_update.seq,
+            manual: false,
+            result: Ok(update_info("2.0.99", true, true)),
+        });
+        assert_eq!(task.units(), 0, "no download");
+        assert_eq!(st.self_update.stage, UpdateStage::Available { version: "2.0.99".to_string() });
+        assert!(!st.self_update.auto_update);
+
+        // Off during an automatic download: the next 2-second tick cancels it.
+        let (_dir, prefs, mut st) = gated_state(true);
+        let _ = st.update(Message::UpdateScheduleTick);
+        finish_check(&mut st, false, Ok(update_info("2.0.99", true, true)));
+        let cancel = st.self_update.cancel.clone().unwrap();
+        write_setting(&prefs, false);
+        let _ = st.update(Message::TickRefresh);
+        assert!(cancel.load(Ordering::SeqCst) && !st.self_update.auto_update);
+
+        // What the user starts by hand is not automatic work: it checks and installs as before.
+        let (_dir, _prefs, mut st) = gated_state(false);
+        assert!(st.update(Message::CheckForUpdate).units() > 0);
+        let _ = st.update(Message::TickRefresh);
+        finish_check(&mut st, true, Ok(update_info("2.0.99", true, true)));
+        assert!(st.self_update.is_installing() && !st.self_update.install_is_auto);
+    }
+
+    #[test]
+    fn setting_turned_on_in_the_file_starts_a_check_and_the_switch_never_flickers() {
+        let (_dir, prefs, mut st) = gated_state(false);
+        let _ = st.update(Message::TickRefresh);
+        assert!(!st.self_update.auto_update && st.self_update.seq == 0);
+        write_setting(&prefs, true);
+        let _ = st.update(Message::TickRefresh);
+        assert!(st.self_update.auto_update && st.self_update.check_is_auto);
+        assert_eq!(st.self_update.stage, UpdateStage::Checking);
+
+        // The user presses the switch: until that write is done the old file value is ignored.
+        let _ = st.update(Message::ToggleAutoUpdate(false));
+        let _ = st.update(Message::TickRefresh);
+        assert!(!st.self_update.auto_update, "the pressed value stays");
+        write_setting(&prefs, false);
+        let _ = st.update(Message::AutoUpdateSaved(Ok(())));
+        let _ = st.update(Message::TickRefresh);
+        assert!(!st.self_update.auto_update && st.self_update.pending_auto_update.is_none());
+
+        // A failed write goes back to the stored value and keeps its message on screen.
+        let _ = st.update(Message::ToggleAutoUpdate(true));
+        let _ = st.update(Message::AutoUpdateSaved(Err("읽기 전용".into())));
+        let _ = st.update(Message::TickRefresh);
+        assert!(!st.self_update.auto_update && st.self_update.auto_update_error.is_some());
+    }
+
+    #[test]
+    fn environment_switch_blocks_automatic_checks_but_not_manual_ones() {
+        let (_dir, _prefs, mut st) = gated_state(true);
+        st.self_update.gate.as_mut().unwrap().disabled_by_env = true;
+        assert_eq!(st.update(Message::UpdateScheduleTick).units(), 0);
+        assert!(st.self_update.auto_update && st.self_update.env_blocked, "on, but blocked here");
+        let info = update_info("2.0.99", true, true);
+        assert_eq!(st.self_update.decide_after_check(&info, false), UpdateCheckDecision::AutoDisabled);
+        assert!(st.update(Message::CheckForUpdate).units() > 0);
+        finish_check(&mut st, true, Ok(info));
+        assert!(st.self_update.is_installing());
+    }
+
+    #[test]
+    fn only_a_final_failure_holds_the_version_others_retry_at_the_next_check() {
+        use teamproxy_core::updater::UpdateFailureKind as Kind;
+        for (kind, held) in [
+            (Kind::Network, false),
+            (Kind::Other, false),
+            (Kind::DiskFull, false),
+            (Kind::Unwritable, false),
+            (Kind::Security, true),
+            (Kind::UnsupportedPath, true),
+        ] {
+            let mut st = update_state(true);
+            let _ = st.update(Message::UpdateScheduleTick);
+            finish_check(&mut st, false, Ok(update_info("2.0.99", true, true)));
+            finish_install(&mut st, Err(failure(kind, "실패")));
+            assert_eq!(st.self_update.held_version.is_some(), held, "{kind:?}");
+            assert!(matches!(st.self_update.stage, UpdateStage::Failed { .. }), "{kind:?}");
+            // Not at once: the next automatic check, one interval later.
+            assert_eq!(st.update(Message::UpdateScheduleTick).units(), 0, "{kind:?}");
+            st.self_update.last_check_ms = Some(now_ms() - UPDATE_CHECK_INTERVAL_MS);
+            let _ = st.update(Message::UpdateScheduleTick);
+            finish_check(&mut st, false, Ok(update_info("2.0.99", true, true)));
+            assert_eq!(st.self_update.is_installing(), !held, "{kind:?}");
+        }
     }
 
     #[test]

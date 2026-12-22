@@ -2,10 +2,12 @@
 //!
 //! One ON/OFF setting (`autoUpdate` in `~/.config/teamproxy-gui.json`) is read by the GUI, the CLI
 //! (`teamproxy self-update --auto on|off|status`) and every headless pool server. Other fields of
-//! that file are preserved verbatim on every write.
+//! that file are preserved verbatim on every write. [`AutoUpdateGate`] is the one place that
+//! decides whether an automatic check may run (setting + environment + install kind).
 
 use anyhow::Result;
 use std::path::{Path, PathBuf};
+use teamproxy_platform::SelfUpdateTarget;
 
 /// Environment switch that turns every automatic update path off (tests, packaging, CI).
 pub const DISABLE_AUTO_UPDATE_ENV: &str = "TEAMPROXY_DISABLE_AUTO_UPDATE";
@@ -150,6 +152,83 @@ pub fn load_auto_update_enabled() -> bool {
 
 pub fn set_auto_update_enabled(on: bool) -> Result<bool> {
     set_auto_update_enabled_at(&auto_update_prefs_path(), on)
+}
+
+// ── The one "may an automatic check run now?" decision (GUI and headless servers) ─────
+
+/// What [`AutoUpdateGate::decide`] answers. Everything but [`Self::Off`] means the stored setting
+/// is on, so a switch on screen can follow the same answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoUpdateDecision {
+    Run,
+    /// `autoUpdate` is off on disk (GUI switch or `self-update --auto off`).
+    Off,
+    /// This process runs with [`DISABLE_AUTO_UPDATE_ENV`].
+    DisabledByEnv,
+    /// This install cannot be replaced in place (dev build, temp folder, …).
+    Unsupported,
+}
+
+/// Setting + environment + install kind of one process. Long-running processes keep the gate and
+/// ask it right before every automatic check and download, so a setting changed by another
+/// process (GUI, CLI, another server) counts without a restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoUpdateGate {
+    /// `teamproxy-gui.json`, read again on every [`Self::decide`].
+    pub prefs: PathBuf,
+    /// [`auto_update_disabled_by_env`] of this process (its environment does not change).
+    pub disabled_by_env: bool,
+    pub target: SelfUpdateTarget,
+}
+
+impl AutoUpdateGate {
+    pub fn for_this_process(target: SelfUpdateTarget) -> Self {
+        Self { prefs: auto_update_prefs_path(), disabled_by_env: auto_update_disabled_by_env(), target }
+    }
+
+    pub fn decide(&self) -> AutoUpdateDecision {
+        if !load_auto_update_enabled_at(&self.prefs) {
+            AutoUpdateDecision::Off
+        } else if self.disabled_by_env {
+            AutoUpdateDecision::DisabledByEnv
+        } else if !self.install_supported() {
+            AutoUpdateDecision::Unsupported
+        } else {
+            AutoUpdateDecision::Run
+        }
+    }
+
+    /// An install the updater may replace: only such a process keeps an update schedule at all.
+    pub fn install_supported(&self) -> bool {
+        !matches!(self.target, SelfUpdateTarget::Unsupported(_))
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+    use teamproxy_platform::UnsupportedInstallReason;
+
+    #[test]
+    fn gate_reads_the_setting_again_on_every_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = SelfUpdateTarget::LinuxStaticCli { bin_path: "/opt/tp/teamproxy".into(), arch: "x64".into() };
+        let gate = AutoUpdateGate { prefs: dir.path().join("teamproxy-gui.json"), disabled_by_env: false, target };
+        assert_eq!(gate.decide(), AutoUpdateDecision::Run, "missing file → on");
+        set_auto_update_enabled_at(&gate.prefs, false).unwrap();
+        assert_eq!(gate.decide(), AutoUpdateDecision::Off);
+        set_auto_update_enabled_at(&gate.prefs, true).unwrap();
+        assert_eq!(gate.decide(), AutoUpdateDecision::Run);
+
+        let env = AutoUpdateGate { disabled_by_env: true, ..gate.clone() };
+        assert_eq!(env.decide(), AutoUpdateDecision::DisabledByEnv);
+        let dev = AutoUpdateGate { target: SelfUpdateTarget::Unsupported(UnsupportedInstallReason::DevBuild), ..gate };
+        assert_eq!(dev.decide(), AutoUpdateDecision::Unsupported);
+
+        // Off wins over the other reasons: the answer always tells what the stored setting is.
+        set_auto_update_enabled_at(&env.prefs, false).unwrap();
+        assert_eq!((env.decide(), dev.decide()), (AutoUpdateDecision::Off, AutoUpdateDecision::Off));
+    }
 }
 
 #[cfg(test)]

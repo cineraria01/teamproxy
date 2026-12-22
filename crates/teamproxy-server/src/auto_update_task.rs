@@ -5,6 +5,12 @@
 //! by writing `lastCheckAtMs` *before* the network call, so the other servers see a fresh check
 //! and stay quiet. Failures back off exponentially (`backoffUntilMs`, at most 6 h).
 //!
+//! The loop exists on every install the updater can replace, whatever the setting is: each tick
+//! asks the shared `AutoUpdateGate` first and a closed one costs nothing (no network, no claim, no
+//! backoff), so switching auto-update on or off counts within one poll (15–25 min) without a
+//! restart. Running loops announce themselves in the same state file (`checkers`), which is how
+//! `self-update --auto status` knows whether anything on this machine checks at all.
+//!
 //! The loop keeps checking after a swap (`Applied`) so unsupervised servers that stay on an older
 //! binary still pick up subsequent releases. To avoid reinstalling an already-installed version,
 //! each claimed check computes its comparison baseline as the highest of the running build, the
@@ -23,25 +29,25 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use teamproxy_core::auto_update::{
-    applied_marker_path, auto_update_disabled_by_env, auto_update_prefs_path, auto_update_state_path,
-    load_auto_update_enabled_at, read_applied_marker_at,
+    applied_marker_path, auto_update_state_path, read_applied_marker_at, AutoUpdateDecision, AutoUpdateGate,
 };
 use teamproxy_core::config::{acquire_config_lock, redact_log_line, PoolKind};
 use teamproxy_core::updater::{
-    is_newer_version, perform_self_update_in, ReleaseSourceConfig, SelfUpdateOutcome, UpdateEvent, UpdateResult,
-    CURRENT_VERSION,
+    is_newer_version, perform_self_update_in, unsupported_install_message, ReleaseSourceConfig, SelfUpdateOutcome,
+    UpdateEvent, UpdateResult, CURRENT_VERSION,
 };
 use teamproxy_platform::SelfUpdateTarget;
 
 use crate::upgrade_watcher::{probe_binary_version, VersionProbe};
 
-/// The files one server's auto-update loop reads and writes (temp paths in tests).
+/// The gate one server's auto-update loop asks and the files it reads and writes (temp paths in
+/// tests).
 #[derive(Debug, Clone)]
 pub struct AutoUpdatePaths {
-    /// `teamproxy-gui.json` (`autoUpdate`).
-    pub prefs: PathBuf,
+    /// Setting file + environment + install kind, asked again before every check.
+    pub gate: AutoUpdateGate,
     /// `teamproxy-auto-update.json` (machine-wide single flight).
     pub state: PathBuf,
     /// `self-update-applied.json`, written by whichever path (GUI, CLI, headless) swapped binaries.
@@ -53,7 +59,7 @@ pub struct AutoUpdatePaths {
 impl AutoUpdatePaths {
     pub fn for_this_machine(launch_exe: PathBuf) -> Self {
         Self {
-            prefs: auto_update_prefs_path(),
+            gate: AutoUpdateGate::for_this_process(teamproxy_platform::inspect_self_update_target()),
             state: auto_update_state_path(),
             marker: applied_marker_path(),
             launch_exe,
@@ -89,8 +95,30 @@ pub struct AutoUpdateState {
     pub last_applied_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Processes that announced they check by themselves (see [`live_checkers_at`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkers: Vec<UpdateChecker>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// [`UpdateChecker::name`] of the desktop app (servers use their pool key).
+pub const APP_CHECKER: &str = "app";
+
+/// A process that keeps an update schedule: while the setting is on, it checks and installs by
+/// itself. `pid` + `start_token` identify it, so an entry left by an ended process never counts.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateChecker {
+    pub name: String,
+    pub pid: u32,
+    pub start_token: String,
+}
+
+impl UpdateChecker {
+    fn is_live(&self, start_token_of: impl Fn(u32) -> Option<String>) -> bool {
+        start_token_of(self.pid).is_some_and(|token| token == self.start_token)
+    }
 }
 
 /// The state at `path` (missing or unreadable → empty, i.e. a check is due).
@@ -114,10 +142,45 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// Whether the headless loop runs at all: setting on, not disabled by the environment, and an
-/// install the updater may replace (dev builds / temp folders / quarantine never start it).
-pub fn should_start(enabled: bool, disabled_by_env: bool, target: &SelfUpdateTarget) -> bool {
-    enabled && !disabled_by_env && !matches!(target, SelfUpdateTarget::Unsupported(_))
+/// The announced checkers still running (`start_token_of`: the OS lookup, a fake in tests).
+pub fn live_checkers_at(state_path: &Path, start_token_of: impl Fn(u32) -> Option<String>) -> Vec<UpdateChecker> {
+    let mut checkers = read_auto_update_state_at(state_path).checkers;
+    checkers.retain(|c| c.is_live(&start_token_of));
+    checkers
+}
+
+/// Announce process `pid` as a checker called `name` and drop the entries of ended processes.
+/// A process whose gate can never open (environment switch, install without a release archive)
+/// is not announced: turning the setting on would not make it check.
+pub fn announce_checker_at(
+    state_path: &Path,
+    gate: &AutoUpdateGate,
+    name: &str,
+    pid: u32,
+    start_token_of: impl Fn(u32) -> Option<String>,
+) -> Result<bool> {
+    if gate.disabled_by_env || unsupported_install_message(&gate.target).is_some() {
+        return Ok(false);
+    }
+    let start_token = start_token_of(pid).context("프로세스 시작 시각을 읽지 못했습니다")?;
+    // The OS lookups can be slow: done before the lock, which other servers claim checks under.
+    let mut ended = read_auto_update_state_at(state_path).checkers;
+    ended.retain(|c| !c.is_live(&start_token_of));
+    let _lock = acquire_config_lock(state_path, STATE_RECORD_LOCK_TIMEOUT)?;
+    let mut state = read_auto_update_state_at(state_path);
+    state.checkers.retain(|c| c.pid != pid && !ended.contains(c));
+    state.checkers.push(UpdateChecker { name: name.to_string(), pid, start_token });
+    write_state(state_path, &state)?;
+    Ok(true)
+}
+
+/// [`announce_checker_at`] for this process and machine (blocking file and OS access). A failure
+/// only makes `self-update --auto status` miss this process.
+pub fn announce_this_process(state_path: &Path, gate: &AutoUpdateGate, name: &str) {
+    let pid = std::process::id();
+    if let Err(e) = announce_checker_at(state_path, gate, name, pid, teamproxy_platform::process_start_token) {
+        tracing::warn!("{}", redact_log_line(&format!("자동 업데이트 확인 프로세스 기록 실패: {e:#}")));
+    }
 }
 
 /// Wait before the next retry after `failures` consecutive failures (15 min, 30 min, … ≤ 6 h).
@@ -270,7 +333,8 @@ fn claim_check(paths: &AutoUpdatePaths, now_ms: i64) -> Result<bool> {
 /// What one tick of the loop did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckRun {
-    /// `autoUpdate` is off on disk (GUI switch or `self-update --auto off`).
+    /// The gate is closed (`autoUpdate` off on disk, or the environment switch): nothing was
+    /// claimed or recorded, so the first tick after it opens checks at once when a check is due.
     Disabled,
     /// Checked recently (by any pool server) or backing off.
     NotDue,
@@ -304,7 +368,7 @@ fn record_run(state_path: &Path, run: &CheckRun, now_ms: i64) -> Result<()> {
     write_state(state_path, &state)
 }
 
-/// One tick: re-read the setting, claim the machine-wide check, resolve the installed baseline
+/// One tick: ask the gate (re-reads the setting), claim the machine-wide check, resolve the installed baseline
 /// version, run `perform` (the real [`perform_self_update_in`] in production, a fake in tests)
 /// and record the result.
 pub async fn check_once<F, Fut>(paths: &AutoUpdatePaths, current_version: &str, perform: F) -> CheckRun
@@ -335,7 +399,7 @@ where
     F: FnOnce(String) -> Fut,
     Fut: Future<Output = UpdateResult<SelfUpdateOutcome>>,
 {
-    if !load_auto_update_enabled_at(&paths.prefs) {
+    if paths.gate.decide() != AutoUpdateDecision::Run {
         return CheckRun::Disabled;
     }
     let (claim, current, applied) = (paths.clone(), current_version.to_string(), applied_version.map(str::to_string));
@@ -375,27 +439,24 @@ fn jitter() -> Duration {
 
 fn ignore_event(_: UpdateEvent) {}
 
-/// Start the periodic headless self-update check for this pool server, or `None` when it must
-/// not run (auto-update off, `TEAMPROXY_DISABLE_AUTO_UPDATE`, unsupported/dev install).
+/// Start the periodic headless self-update check for this pool server, or `None` for an install
+/// that can never be replaced (dev build, temp folder, …). A setting that is off does not prevent
+/// the loop: every tick asks the gate, so `--auto on` counts at the next one.
 pub fn spawn_headless_auto_update(pool: PoolKind) -> Option<tokio::task::JoinHandle<()>> {
     // Resolved before any swap: afterwards the running image's path may name the replaced file.
     let launch_exe = teamproxy_platform::resolve_current_exe().ok()?;
-    spawn_headless_auto_update_with(
-        pool,
-        AutoUpdatePaths::for_this_machine(launch_exe),
-        teamproxy_platform::inspect_self_update_target(),
-    )
+    spawn_headless_auto_update_with(pool, AutoUpdatePaths::for_this_machine(launch_exe))
 }
 
-/// [`spawn_headless_auto_update`] for the given files and install.
+/// [`spawn_headless_auto_update`] for the given gate and files.
 pub fn spawn_headless_auto_update_with(
     pool: PoolKind,
     paths: AutoUpdatePaths,
-    target: SelfUpdateTarget,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    if !should_start(load_auto_update_enabled_at(&paths.prefs), auto_update_disabled_by_env(), &target) {
+    if !paths.gate.install_supported() {
         return None;
     }
+    let target = paths.gate.target.clone();
     let work_root = teamproxy_platform::private_temp_root();
     let marker = paths.marker.clone();
     let perform = move |baseline: String| {
@@ -408,6 +469,11 @@ pub fn spawn_headless_auto_update_with(
         }
     };
     Some(tokio::spawn(async move {
+        let (state, gate) = (paths.state.clone(), paths.gate.clone());
+        let announce = move || announce_this_process(&state, &gate, pool.pool_key());
+        if let Err(e) = tokio::task::spawn_blocking(announce).await {
+            tracing::warn!("자동 업데이트 확인 프로세스 기록 작업 실패: {e}");
+        }
         let mut first = true;
         let next_wait = move || {
             if std::mem::take(&mut first) {
@@ -510,7 +576,11 @@ mod tests {
     fn paths() -> (tempfile::TempDir, AutoUpdatePaths) {
         let dir = tempfile::tempdir().unwrap();
         let p = AutoUpdatePaths {
-            prefs: dir.path().join("teamproxy-gui.json"),
+            gate: AutoUpdateGate {
+                prefs: dir.path().join("teamproxy-gui.json"),
+                disabled_by_env: false,
+                target: supported(),
+            },
             state: dir.path().join("teamproxy-auto-update.json"),
             marker: dir.path().join("self-update-applied.json"),
             launch_exe: dir.path().join("bin").join("teamproxy"),
@@ -528,23 +598,159 @@ mod tests {
         teamproxy_core::auto_update::write_applied_marker_at(&p.marker, &m).unwrap();
     }
 
+    /// One tick against a release source that must not be asked when `p`'s gate is closed.
+    async fn tick(p: &AutoUpdatePaths) -> (CheckRun, usize) {
+        let asked = AtomicUsize::new(0);
+        let probe = probe_returning(Some("2.0.21"), Arc::new(AtomicUsize::new(0)));
+        let run = check_once_with_probe(p, "2.0.21", None, probe, |_| async {
+            asked.fetch_add(1, Ordering::SeqCst);
+            up_to_date()
+        })
+        .await;
+        (run, asked.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn auto_update_task_checks_only_when_on_not_env_disabled_and_supported() {
+        let set = |p: &AutoUpdatePaths, on| {
+            teamproxy_core::auto_update::set_auto_update_enabled_at(&p.gate.prefs, on).unwrap();
+        };
+        let (_dir, p) = paths();
+        set(&p, true);
+        assert_eq!(tick(&p).await, (CheckRun::UpToDate, 1));
+
+        let (_dir, off) = paths();
+        set(&off, false);
+        let (_dir, mut env) = paths();
+        env.gate.disabled_by_env = true;
+        let (_dir, mut dev) = paths();
+        dev.gate.target = SelfUpdateTarget::Unsupported(UnsupportedInstallReason::DevBuild);
+        for (p, why) in [(off, "setting off"), (env, "TEAMPROXY_DISABLE_AUTO_UPDATE"), (dev, "dev build")] {
+            assert_eq!(tick(&p).await, (CheckRun::Disabled, 0), "{why}");
+            assert!(!p.state.exists(), "{why}: no attempt recorded");
+        }
+    }
+
+    /// A server started with auto-update off: `--auto on` (a file write by another process) makes
+    /// the very next tick ask the release server; the skipped ticks delayed nothing.
+    #[tokio::test]
+    async fn auto_update_task_started_off_checks_on_the_first_tick_after_it_is_switched_on() {
+        let (dir, p) = paths();
+        let prefs = p.gate.prefs.clone();
+        teamproxy_core::auto_update::set_auto_update_enabled_at(&prefs, false).unwrap();
+        let (base, hits, server) = release_api(format!("v{CURRENT_VERSION}")).await;
+        let config = ReleaseSourceConfig {
+            repo: RELEASE_REPO.to_string(),
+            api_base: base.clone(),
+            web_base: base,
+            public_keys: Vec::new(),
+            allow_loopback_for_test: true,
+        };
+        let work_root = dir.path().join("work");
+        let perform = |baseline: String| {
+            let (config, work_root, marker) = (config.clone(), work_root.clone(), p.marker.clone());
+            async move {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let target = supported();
+                perform_self_update_in(&config, &baseline, &target, false, &ignore_event, cancel, &work_root, &marker)
+                    .await
+            }
+        };
+        let runs = Mutex::new(Vec::new());
+        let on_tick = |run: &CheckRun| {
+            let mut runs = runs.lock().unwrap();
+            runs.push(run.clone());
+            match runs.len() {
+                1 => true,
+                2 => {
+                    assert_eq!(hits.load(Ordering::SeqCst), 0, "off: no request");
+                    assert!(!p.state.exists(), "off: no attempt recorded, no backoff");
+                    teamproxy_core::auto_update::set_auto_update_enabled_at(&prefs, true).unwrap();
+                    true
+                }
+                _ => false,
+            }
+        };
+        within(
+            "the loop noticing the switch",
+            run_auto_update_loop(
+                PoolKind::Agy,
+                &p,
+                CURRENT_VERSION,
+                || Duration::ZERO,
+                probe_returning(None, Arc::new(AtomicUsize::new(0))),
+                perform,
+                on_tick,
+            ),
+        )
+        .await;
+        assert_eq!(*runs.lock().unwrap(), [CheckRun::Disabled, CheckRun::Disabled, CheckRun::UpToDate]);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_server_started_off_is_announced_as_a_checker() {
+        let (_dir, mut p) = paths();
+        // Off: whatever the clock does, no tick of this loop reaches the network.
+        teamproxy_core::auto_update::set_auto_update_enabled_at(&p.gate.prefs, false).unwrap();
+        p.gate.target = SelfUpdateTarget::LinuxStaticCli { bin_path: "/opt/tp/teamproxy".into(), arch: "x64".into() };
+        let state = p.state.clone();
+        let task = spawn_headless_auto_update_with(PoolKind::Agy, p).expect("supported install");
+        let live = || live_checkers_at(&state, teamproxy_platform::process_start_token);
+        wait_until("the loop's entry", || !live().is_empty()).await;
+        task.abort();
+        let entry = &live()[0];
+        assert_eq!((entry.name.as_str(), entry.pid), (PoolKind::Agy.pool_key(), std::process::id()));
+        assert_eq!(read_auto_update_state_at(&state).last_check_at_ms, 0, "announcing is not an attempt");
+    }
+
     #[test]
-    fn auto_update_task_starts_only_when_on_not_env_disabled_and_supported() {
-        assert!(should_start(true, false, &supported()));
-        assert!(!should_start(false, false, &supported()), "setting off");
-        assert!(!should_start(true, true, &supported()), "TEAMPROXY_DISABLE_AUTO_UPDATE");
-        assert!(!should_start(true, false, &SelfUpdateTarget::Unsupported(UnsupportedInstallReason::DevBuild)));
+    fn announced_checkers_count_only_while_their_process_runs() {
+        let (_dir, p) = paths();
+        std::fs::write(&p.state, r#"{"lastCheckAtMs":5,"futureField":7}"#).unwrap();
+        let installed = SelfUpdateTarget::LinuxStaticCli { bin_path: "/opt/tp/teamproxy".into(), arch: "x64".into() };
+        let gate = AutoUpdateGate { target: installed, ..p.gate.clone() };
+        let running = |pid: u32| (pid < 100).then(|| format!("start-{pid}"));
+        let names = |alive: &dyn Fn(u32) -> Option<String>| -> Vec<String> {
+            live_checkers_at(&p.state, alive).into_iter().map(|c| c.name).collect()
+        };
+
+        assert!(announce_checker_at(&p.state, &gate, "claude", 10, running).unwrap());
+        assert!(announce_checker_at(&p.state, &gate, APP_CHECKER, 11, running).unwrap());
+        assert_eq!(names(&running), ["claude", "app"]);
+        // Ended, or the pid now belongs to another process.
+        assert_eq!(names(&|pid| (pid == 11).then(|| "start-11".to_string())), ["app"]);
+        assert!(names(&|_| Some("another process".to_string())).is_empty());
+
+        // The next process drops what ended; everything else in the file stays.
+        let only_12 = |pid: u32| (pid == 12).then(|| "start-12".to_string());
+        assert!(announce_checker_at(&p.state, &gate, "agy", 12, only_12).unwrap());
+        let saved = read_auto_update_state_at(&p.state);
+        assert_eq!(saved.checkers.iter().map(|c| c.pid).collect::<Vec<_>>(), [12]);
+        assert_eq!((saved.last_check_at_ms, saved.extra.get("futureField")), (5, Some(&serde_json::json!(7))));
+        record_run(&p.state, &CheckRun::UpToDate, 6).unwrap();
+        assert_eq!(names(&only_12), ["agy"], "recording a check keeps the list");
+
+        // A process that would not check even with the setting on is not a checker.
+        let env = AutoUpdateGate { disabled_by_env: true, ..gate.clone() };
+        let no_archive = AutoUpdateGate { target: supported(), ..gate };
+        for never in [env, no_archive] {
+            assert!(!announce_checker_at(&p.state, &never, "grok", 13, running).unwrap());
+        }
+        assert_eq!(read_auto_update_state_at(&p.state).checkers.len(), 1);
     }
 
     #[tokio::test]
     async fn auto_update_task_never_spawns_from_a_test_binary() {
         // The test binary is a dev build (Unsupported): no task, no network — with the setting
         // on (a missing prefs file), so the user's own `autoUpdate` cannot make this pass.
-        let (_dir, p) = paths();
-        assert!(load_auto_update_enabled_at(&p.prefs));
+        let (_dir, mut p) = paths();
+        assert!(teamproxy_core::auto_update::load_auto_update_enabled_at(&p.gate.prefs));
         let target = teamproxy_platform::inspect_self_update_target();
         assert!(matches!(target, SelfUpdateTarget::Unsupported(_)), "{target:?}");
-        assert!(spawn_headless_auto_update_with(PoolKind::Agy, p, target).is_none());
+        p.gate.target = target;
+        assert!(spawn_headless_auto_update_with(PoolKind::Agy, p).is_none());
     }
 
     /// The loop re-reads the setting every tick, so a server started with it off must still have
@@ -552,8 +758,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn auto_update_task_runs_on_a_supported_install_even_when_started_off() {
         let (_dir, p) = paths();
-        teamproxy_core::auto_update::set_auto_update_enabled_at(&p.prefs, false).unwrap();
-        let task = spawn_headless_auto_update_with(PoolKind::Agy, p, supported());
+        teamproxy_core::auto_update::set_auto_update_enabled_at(&p.gate.prefs, false).unwrap();
+        let task = spawn_headless_auto_update_with(PoolKind::Agy, p);
         assert!(task.is_some(), "started off: a later `--auto on` would never be seen");
         // Aborted before its first (paused-clock) wait ends: no release request leaves the test.
         task.unwrap().abort();
@@ -562,7 +768,7 @@ mod tests {
     #[tokio::test]
     async fn auto_update_task_off_setting_skips_without_claiming() {
         let (_dir, p) = paths();
-        let (prefs, state) = (&p.prefs, &p.state);
+        let (prefs, state) = (&p.gate.prefs, &p.state);
         teamproxy_core::auto_update::set_auto_update_enabled_at(prefs, false).unwrap();
         let calls = AtomicUsize::new(0);
         let probes = Arc::new(AtomicUsize::new(0));
