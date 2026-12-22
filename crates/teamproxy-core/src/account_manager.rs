@@ -431,6 +431,9 @@ pub struct LiveAccount {
     pub error_from_refresh: bool,
     pub error_from_usage_poll: bool,
     pub refresh_retry_at: Option<i64>,
+    /// The refresh token the endpoint last called dead: never sent again while the account still
+    /// holds it (a new login, import or disk sync brings another one). Not kept across restarts.
+    pub refused_refresh_token: Option<String>,
     pub refresh_unhelpful: bool,
     pub auth_suspect_at: Option<i64>,
     pub usage_auth_streak: usize,
@@ -778,9 +781,6 @@ impl Drop for RunningWork {
     }
 }
 
-/// What one token refresh starts from (see `AccountManager::plan_refresh`).
-struct RefreshJob {
-    account_id: u64,
 /// The pool-wide limits a config sets, read the same way at start and on every disk sync.
 struct PoolLimits {
     switch_threshold: f64,
@@ -808,6 +808,9 @@ impl PoolLimits {
     }
 }
 
+/// What one token refresh starts from (see `AccountManager::plan_refresh`).
+struct RefreshJob {
+    account_id: u64,
     provider: PoolKind,
     refresh_token: String,
     prev_cred: String,
@@ -2947,7 +2950,7 @@ impl AccountManager {
         account_id: u64,
         force: bool,
     ) -> Result<Option<RefreshedTokens>, RefreshError> {
-        let Some(job) = self.plan_refresh(account_id, force) else {
+        let Some(job) = self.plan_refresh(account_id, force)? else {
             return Ok(None);
         };
         let this = self.clone();
@@ -2960,12 +2963,16 @@ impl AccountManager {
     }
 
     /// Whether the account needs a refresh now (`None` = nothing to refresh), and from what.
-    fn plan_refresh(&self, account_id: u64, force: bool) -> Option<RefreshJob> {
+    /// `Err` when it needs one but its refresh token was already refused (`invalid_grant`): the
+    /// answer is known, so nothing is sent until the account holds another refresh token.
+    fn plan_refresh(&self, account_id: u64, force: bool) -> Result<Option<RefreshJob>, RefreshError> {
         let mut st = self.lock_state();
         let now = now_ms();
-        let a = st.account_by_id_mut(account_id)?;
+        let Some(a) = st.account_by_id_mut(account_id) else {
+            return Ok(None);
+        };
         if a.account_type != "oauth" {
-            return None;
+            return Ok(None);
         }
         if a.provider == PoolKind::Cursor {
             if a.status != AccountStatus::Error
@@ -2975,19 +2982,31 @@ impl AccountManager {
             {
                 st.mark_auth_error_by_id(account_id, "refresh-failed", now);
             }
-            return None;
+            return Ok(None);
         }
-        let refresh_token = a.refresh_token.clone().filter(|s| !s.is_empty())?;
+        let Some(refresh_token) = a.refresh_token.clone().filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
         if !force && !is_token_expiring_soon(a.expires_at, 5 * 60 * 1000) {
-            return None;
+            return Ok(None);
         }
-        Some(RefreshJob {
+        if a.refresh_token_refused() {
+            // Refused while its access token still served: parked once that has run out too.
+            if a.access_token_lapsed(now) && a.refresh_refusal_is_news(now) {
+                st.mark_auth_error_by_id(account_id, "refresh-failed", now);
+            }
+            return Err(RefreshError {
+                terminal_authentication: true,
+                ..RefreshError::new("the refresh token was already refused (invalid_grant); sign in again")
+            });
+        }
+        Ok(Some(RefreshJob {
             account_id,
             provider: a.provider,
             refresh_token,
             prev_cred: a.credential.clone(),
             endpoints: st.endpoints.clone(),
-        })
+        }))
     }
 
     /// The refresh itself: ask the token endpoint, record the answer in memory and hand it to the
@@ -3126,33 +3145,22 @@ impl AccountManager {
                     }
                 }
                 // Judge expiry on the account's current expiry, not the pre-await snapshot.
-                let expired = st.accounts[pos]
-                    .expires_at
-                    .and_then(|e| normalize_expires_at(Some(e)))
-                    .is_none_or(|e| now >= e);
+                let expired = st.accounts[pos].access_token_lapsed(now);
                 st.accounts[pos].refresh_retry_at = Some(now + REFRESH_SWEEP_RETRY_MS);
-                // agy: only invalid_grant is the account's fault. A refused OAuth client
+                if err.refresh_token_refused() {
+                    st.accounts[pos].refused_refresh_token = Some(refresh_token);
+                }
+                // Only a refused login is the account's fault; an endpoint that could not be
+                // reached or answered 429/5xx never parks it. agy: a refused OAuth client
                 // (invalid_client even after the recovery hook) parks only a lapsed token.
+                // Claude: a refused login keeps serving on its access token until that lapses.
                 let terminal = match provider {
-                    PoolKind::Codex | PoolKind::Agy | PoolKind::Grok => {
-                        err.terminal_authentication
-                            || (provider == PoolKind::Agy && err.invalid_client && expired)
-                    }
-                    _ => expired,
+                    PoolKind::Anthropic => err.terminal_authentication && expired,
+                    PoolKind::Agy => err.terminal_authentication || (err.invalid_client && expired),
+                    _ => err.terminal_authentication,
                 };
-                if terminal {
-                    // Tag the cause only on the transition: an account already parked by the
-                    // request path (401, subscription) keeps its reason. A Codex scheduled
-                    // cancellation that has come due still turns into "ended".
-                    let a = &st.accounts[pos];
-                    let cancellation_due = a.provider == PoolKind::Codex
-                        && normalize_subscription_cancellation(a.subscription_cancellation.as_ref())
-                            .is_some_and(|c| {
-                                c.status == "scheduled" && cancellation_is_due(Some(&c), now)
-                            });
-                    if a.status != AccountStatus::Error || cancellation_due {
-                        st.mark_auth_error_by_id(account_id, "refresh-failed", now);
-                    }
+                if terminal && st.accounts[pos].refresh_refusal_is_news(now) {
+                    st.mark_auth_error_by_id(account_id, "refresh-failed", now);
                 }
                 Err(err)
             }
@@ -3251,8 +3259,8 @@ impl AccountManager {
 
     /// Background token sweep: refresh every OAuth account whose token lapsed or is about to
     /// (disabled accounts included, so their refresh chain never goes stale), plus error accounts
-    /// with unknown expiry. Accounts inside their failed-refresh backoff (`refresh_retry_at`) are
-    /// skipped. Single-flight: an overlapping call returns 0 at once. Returns the number of targets.
+    /// with unknown expiry. Accounts inside their failed-refresh backoff (`refresh_retry_at`) and
+    /// parked ones whose refresh token was refused are skipped. Single-flight: an overlapping call returns 0 at once. Returns the number of targets.
     pub async fn refresh_lapsed_tokens(&self) -> usize {
         if self
             .sweep_in_flight
@@ -3271,6 +3279,7 @@ impl AccountManager {
                     a.account_type == "oauth"
                         && a.refresh_token.as_deref().is_some_and(|s| !s.is_empty())
                         && a.refresh_retry_at.is_none_or(|t| now >= t)
+                        && !(a.refresh_token_refused() && !a.refresh_refusal_is_news(now))
                         && (a.status == AccountStatus::Error
                             || is_token_expiring_soon(a.expires_at, 5 * 60 * 1000))
                 })
@@ -3472,6 +3481,12 @@ impl AccountManager {
         let mut added = 0usize;
         let mut removed_ids = Vec::new();
         let title = st.provider.display_title();
+        let limits = PoolLimits::from_config(disk, st.provider);
+        st.switch_threshold = limits.switch_threshold;
+        st.reeval_interval_ms = limits.reeval_interval_ms;
+        st.max_concurrent_default = limits.max_concurrent_default;
+        st.max_queue_depth = limits.max_queue_depth;
+        st.quota_stale_ms = limits.quota_stale_ms;
 
         // 1. Remove accounts no longer on disk (remove_at keeps the current/manual/serving
         //    references and affinity pointing at the same accounts after the re-index).
@@ -3481,12 +3496,6 @@ impl AccountManager {
             let name = st.accounts[i].name.as_str();
             let exists = disk.accounts.iter().any(|da| {
                 same_account_identity(
-        let limits = PoolLimits::from_config(disk, st.provider);
-        st.switch_threshold = limits.switch_threshold;
-        st.reeval_interval_ms = limits.reeval_interval_ms;
-        st.max_concurrent_default = limits.max_concurrent_default;
-        st.max_queue_depth = limits.max_queue_depth;
-        st.quota_stale_ms = limits.quota_stale_ms;
                     Some(da.id.as_str()),
                     da.account_uuid.as_deref(),
                     &da.name,
@@ -3600,32 +3609,32 @@ impl AccountManager {
             }
 
             // Update credentials unless disk is strictly staler or a link of our unsaved chain.
+            // The kind of login follows the credential of that kind: an OAuth token sent as an
+            // API key (or the reverse) is refused, and only an OAuth login is ever refreshed.
             if da.account_type == "oauth" {
+                if da.access_token.as_deref().is_some_and(|t| !t.is_empty()) {
+                    a.account_type = da.account_type.clone();
+                }
                 if !a.holds_rotation_chain_link(da) {
                     a.adopt_stored_credential(da);
                 }
             } else if da.account_type == "apikey" {
                 if let Some(key) = da.api_key.as_deref().filter(|k| !k.is_empty()) {
-                    if a.credential != key {
-                        a.credential = key.to_string();
-                        a.rotation_chain = None;
-            // The kind of login follows the credential of that kind: an OAuth token sent as an
-            // API key (or the reverse) is refused, and only an OAuth login is ever refreshed.
-                        // A new key is new evidence: clear the auth doubt of the old one and heal
-                if da.access_token.as_deref().is_some_and(|t| !t.is_empty()) {
-                    a.account_type = da.account_type.clone();
-                }
-                        // a park, except a subscription state the disk flags still assert.
-                        if a.status == AccountStatus::Error && !a.subscription_parked() {
-                            a.status = AccountStatus::Active;
-                            a.error_reason = None;
-                            a.error_from_refresh = false;
                     if a.account_type != da.account_type {
                         a.account_type = da.account_type.clone();
                         a.refresh_token = None;
                         a.id_token = None;
                         a.expires_at = None;
                     }
+                    if a.credential != key {
+                        a.credential = key.to_string();
+                        a.rotation_chain = None;
+                        // A new key is new evidence: clear the auth doubt of the old one and heal
+                        // a park, except a subscription state the disk flags still assert.
+                        if a.status == AccountStatus::Error && !a.subscription_parked() {
+                            a.status = AccountStatus::Active;
+                            a.error_reason = None;
+                            a.error_from_refresh = false;
                             a.error_from_usage_poll = false;
                         }
                         a.auth_suspect_at = None;
@@ -4170,6 +4179,7 @@ fn build_live_account(
         error_from_refresh: false,
         error_from_usage_poll: false,
         refresh_retry_at: None,
+        refused_refresh_token: None,
         refresh_unhelpful: false,
         auth_suspect_at: None,
         usage_auth_streak: 0,
@@ -4251,6 +4261,27 @@ impl LiveAccount {
             .as_ref()
             .is_some_and(|chain| holds_chain_link(stored, &chain.links))
     }
+
+    /// The token endpoint already called the refresh token this account holds dead.
+    fn refresh_token_refused(&self) -> bool {
+        self.refused_refresh_token.is_some() && self.refused_refresh_token == self.refresh_token
+    }
+
+    /// Whether a refused refresh changes the account's state. The cause is tagged only on the
+    /// transition: an account already parked by the request path (401, subscription) keeps its
+    /// reason. A Codex scheduled cancellation that has come due still turns into "ended".
+    fn refresh_refusal_is_news(&self, now: i64) -> bool {
+        self.status != AccountStatus::Error
+            || (self.provider == PoolKind::Codex
+                && normalize_subscription_cancellation(self.subscription_cancellation.as_ref())
+                    .is_some_and(|c| c.status == "scheduled" && cancellation_is_due(Some(&c), now)))
+    }
+
+    /// The access token's expiry has passed, or is not known.
+    fn access_token_lapsed(&self, now: i64) -> bool {
+        normalize_expires_at(self.expires_at).is_none_or(|e| now >= e)
+    }
+
     /// Parked for a subscription reason (Codex "ended", Anthropic organization access denied),
     /// which only the subscription flags, never a new credential, can lift.
     fn subscription_parked(&self) -> bool {
@@ -4300,6 +4331,7 @@ impl LiveAccount {
         self.refresh_unhelpful = false;
         self.usage_auth_streak = 0;
         self.refresh_retry_at = None;
+        self.refused_refresh_token = None;
         if clear_chain {
             // Disk already holds this credential, so any previous unsaved rotation chain is obsolete.
             self.rotation_chain = None;
@@ -5846,6 +5878,7 @@ impl ManagerState {
     fn clear_refresh_backoff(&mut self, pool: PoolKind) {
         for a in self.accounts.iter_mut().filter(|a| a.provider == pool) {
             a.refresh_retry_at = None;
+            a.refused_refresh_token = None;
         }
     }
 
@@ -6767,6 +6800,76 @@ mod tests {
         server.abort();
     }
 
+    /// A refresh token the endpoint called dead (`invalid_grant`) is never sent again until the
+    /// account holds another one: not by a later sweep, nor by a poll that wants a fresh token.
+    #[tokio::test]
+    async fn a_refused_refresh_token_is_not_sent_again_until_it_changes() {
+        let handler: TokenHandler = Arc::new(|rt: &str| {
+            if rt == "rt-new" {
+                return (200, r#"{"access_token":"at-3","refresh_token":"rt-3","expires_in":3600}"#.to_string());
+            }
+            (400, r#"{"error":"invalid_grant"}"#.to_string())
+        });
+        let (url, hits, server) = spawn_token_server(handler).await;
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Grok);
+        cfg.grok_token_url = Some(url);
+        cfg.accounts = vec![make_grok_account("grok-1", "at-1", "rt-dead", now_ms() - 1000)];
+        let am = AccountManager::from_config(&cfg);
+        let id = ids_of(&am)[0];
+
+        assert_eq!(am.refresh_lapsed_tokens().await, 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        // The backoff is over: a sweep, a quota poll and a forced refresh all know the answer.
+        am.state.lock().unwrap().accounts[0].refresh_retry_at = Some(now_ms() - 1);
+        assert_eq!(am.refresh_lapsed_tokens().await, 0, "a refused token is no sweep target");
+        for force in [false, true] {
+            assert!(am.ensure_token_fresh(id, force).await.unwrap_err().terminal_authentication);
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "the refused token was sent again");
+        assert_eq!(am.state.lock().unwrap().accounts[0].error_reason.as_deref(), Some("refresh-failed"));
+
+        // A new login lands on disk, its access token already lapsed: the refresh runs again.
+        let mut disk = cfg.clone();
+        disk.accounts[0].access_token = Some("at-2".to_string());
+        disk.accounts[0].refresh_token = Some("rt-new".to_string());
+        disk.accounts[0].expires_at = Some(now_ms() - 500);
+        am.sync_accounts_from_disk(&disk);
+        assert_eq!(am.refresh_lapsed_tokens().await, 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(am.still_holds_tokens(id, "at-3", Some("rt-3")));
+        assert_eq!(am.state.lock().unwrap().accounts[0].status, AccountStatus::Active);
+        server.abort();
+    }
+
+    /// Claude accounts follow the other pools' rule: only a refusal of the login itself parks the
+    /// account. A token endpoint that cannot be reached says nothing about it.
+    #[tokio::test]
+    async fn an_anthropic_refresh_that_cannot_reach_the_endpoint_never_parks_the_account() {
+        let mut a = acct("anthropic", "a");
+        a.refresh_token = Some("rt-a".to_string());
+        a.expires_at = Some(now_ms() - 60_000);
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.anthropic_token_url = Some(format!("http://127.0.0.1:{}/token", teamproxy_testkit::closed_port()));
+        cfg.accounts = vec![a];
+        let am = AccountManager::from_config(&cfg);
+        let id = ids_of(&am)[0];
+        assert!(!am.ensure_token_fresh(id, false).await.unwrap_err().terminal_authentication);
+        {
+            let st = am.state.lock().unwrap();
+            assert_eq!(st.accounts[0].status, AccountStatus::Active, "{:?}", st.accounts[0].error_reason);
+        }
+
+        // The endpoint answers again, and refuses the login: now it needs a new one.
+        let handler: TokenHandler = Arc::new(|_| (400, r#"{"error":"invalid_grant"}"#.to_string()));
+        let (url, hits, server) = spawn_token_server(handler).await;
+        am.set_endpoints(RefreshEndpoints { anthropic_token_url: Some(url), ..Default::default() });
+        assert!(am.ensure_token_fresh(id, false).await.unwrap_err().terminal_authentication);
+        assert_eq!(am.state.lock().unwrap().accounts[0].error_reason.as_deref(), Some("refresh-failed"));
+        assert!(am.ensure_token_fresh(id, false).await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "the refused token was sent again");
+        server.abort();
+    }
+
     #[test]
     fn adopt_disk_tokens_heals_newer_and_rejects_staler() {
         let now = now_ms();
@@ -7553,6 +7656,67 @@ mod tests {
         assert!(a.base_url.is_none(), "gateway routing follows the disk");
     }
 
+    /// The pool-wide limits of a reloaded config apply like the per-account ones do.
+    #[test]
+    fn sync_from_disk_applies_the_pool_wide_limits() {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.accounts = vec![acct("anthropic", "a")];
+        let am = AccountManager::from_config(&cfg);
+        let id = ids_of(&am)[0];
+        am.state.lock().unwrap().accounts[0].quota.unified5h = Some(0.6);
+        assert!(!am.is_near_quota(id));
+
+        let mut disk = cfg.clone();
+        disk.switch_threshold = Some(0.5);
+        disk.max_concurrent_per_account = Some(1);
+        disk.reeval_interval_ms = Some(1_234);
+        disk.overflow_queue_max_depth = Some(7);
+        disk.quota_max_age_ms = Some(60_000);
+        am.sync_accounts_from_disk(&disk);
+        assert!(am.is_near_quota(id), "the new switchThreshold is live");
+        let st = am.state.lock().unwrap();
+        assert_eq!(st.switch_threshold, 0.5);
+        assert_eq!(st.accounts[0].max_concurrent, 1);
+        assert_eq!(st.reeval_interval_ms, 1_234);
+        assert_eq!(st.max_queue_depth, 7);
+        assert_eq!(st.quota_stale_ms, quota_stale_after_ms(Some(60_000)));
+    }
+
+    /// An account whose login on disk changed kind (API key ↔ OAuth) is served as the new kind.
+    #[test]
+    fn sync_from_disk_follows_the_account_type() {
+        let mut key = acct("anthropic", "work");
+        key.account_type = "apikey".to_string();
+        key.access_token = None;
+        key.api_key = Some("key-1".to_string());
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.accounts = vec![key];
+        let am = AccountManager::from_config(&cfg);
+        let mut oauth = cfg.clone();
+        oauth.accounts[0].account_type = "oauth".to_string();
+        oauth.accounts[0].api_key = None;
+        oauth.accounts[0].access_token = Some("oauth-at".to_string());
+        oauth.accounts[0].refresh_token = Some("oauth-rt".to_string());
+        oauth.accounts[0].expires_at = Some(now_ms() + 3_600_000);
+
+        am.sync_accounts_from_disk(&oauth);
+        let live = am.list_all_accounts().remove(0);
+        assert_eq!((live.account_type.as_str(), live.credential.as_str()), ("oauth", "oauth-at"));
+        assert_eq!(live.refresh_token.as_deref(), Some("oauth-rt"));
+
+        // Back to a key: nothing of the OAuth login is left to refresh or expire.
+        am.sync_accounts_from_disk(&cfg);
+        let live = am.list_all_accounts().remove(0);
+        assert_eq!((live.account_type.as_str(), live.credential.as_str()), ("apikey", "key-1"));
+        assert_eq!((live.refresh_token, live.expires_at), (None, None));
+
+        // A disk entry without a credential of its kind changes nothing.
+        let mut blank = oauth.clone();
+        blank.accounts[0].access_token = None;
+        am.sync_accounts_from_disk(&blank);
+        assert_eq!(am.list_all_accounts()[0].account_type, "apikey");
+    }
+
     #[test]
     fn sync_from_disk_adopts_changed_oauth_clients() {
         let mut cfg = TeamProxyConfig::create_default(PoolKind::Grok);
@@ -7656,67 +7820,6 @@ mod tests {
         am.block_agy_group(id, "gemini", 5_000);
         assert_eq!(gemini(&am).blocked_reason.as_deref(), Some("near"));
         // A real exhaustion that outlasts it is a hard block.
-    /// The pool-wide limits of a reloaded config apply like the per-account ones do.
-    #[test]
-    fn sync_from_disk_applies_the_pool_wide_limits() {
-        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
-        cfg.accounts = vec![acct("anthropic", "a")];
-        let am = AccountManager::from_config(&cfg);
-        let id = ids_of(&am)[0];
-        am.state.lock().unwrap().accounts[0].quota.unified5h = Some(0.6);
-        assert!(!am.is_near_quota(id));
-
-        let mut disk = cfg.clone();
-        disk.switch_threshold = Some(0.5);
-        disk.max_concurrent_per_account = Some(1);
-        disk.reeval_interval_ms = Some(1_234);
-        disk.overflow_queue_max_depth = Some(7);
-        disk.quota_max_age_ms = Some(60_000);
-        am.sync_accounts_from_disk(&disk);
-        assert!(am.is_near_quota(id), "the new switchThreshold is live");
-        let st = am.state.lock().unwrap();
-        assert_eq!(st.switch_threshold, 0.5);
-        assert_eq!(st.accounts[0].max_concurrent, 1);
-        assert_eq!(st.reeval_interval_ms, 1_234);
-        assert_eq!(st.max_queue_depth, 7);
-        assert_eq!(st.quota_stale_ms, quota_stale_after_ms(Some(60_000)));
-    }
-
-    /// An account whose login on disk changed kind (API key ↔ OAuth) is served as the new kind.
-    #[test]
-    fn sync_from_disk_follows_the_account_type() {
-        let mut key = acct("anthropic", "work");
-        key.account_type = "apikey".to_string();
-        key.access_token = None;
-        key.api_key = Some("key-1".to_string());
-        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
-        cfg.accounts = vec![key];
-        let am = AccountManager::from_config(&cfg);
-        let mut oauth = cfg.clone();
-        oauth.accounts[0].account_type = "oauth".to_string();
-        oauth.accounts[0].api_key = None;
-        oauth.accounts[0].access_token = Some("oauth-at".to_string());
-        oauth.accounts[0].refresh_token = Some("oauth-rt".to_string());
-        oauth.accounts[0].expires_at = Some(now_ms() + 3_600_000);
-
-        am.sync_accounts_from_disk(&oauth);
-        let live = am.list_all_accounts().remove(0);
-        assert_eq!((live.account_type.as_str(), live.credential.as_str()), ("oauth", "oauth-at"));
-        assert_eq!(live.refresh_token.as_deref(), Some("oauth-rt"));
-
-        // Back to a key: nothing of the OAuth login is left to refresh or expire.
-        am.sync_accounts_from_disk(&cfg);
-        let live = am.list_all_accounts().remove(0);
-        assert_eq!((live.account_type.as_str(), live.credential.as_str()), ("apikey", "key-1"));
-        assert_eq!((live.refresh_token, live.expires_at), (None, None));
-
-        // A disk entry without a credential of its kind changes nothing.
-        let mut blank = oauth.clone();
-        blank.accounts[0].access_token = None;
-        am.sync_accounts_from_disk(&blank);
-        assert_eq!(am.list_all_accounts()[0].account_type, "apikey");
-    }
-
         am.block_agy_group(id, "gemini", 2 * 3_600_000);
         let g = gemini(&am);
         assert!(g.blocked_reason.is_none());

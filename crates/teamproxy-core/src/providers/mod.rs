@@ -143,6 +143,21 @@ impl RefreshError {
             status: None,
         }
     }
+
+    /// The endpoint named the refresh token itself dead (every provider's message quotes the
+    /// OAuth error code): sending that token again can only be refused again. A terminal failure
+    /// without such a code (a bare 400/401) may still be the endpoint's own trouble.
+    pub fn refresh_token_refused(&self) -> bool {
+        self.terminal_authentication
+            && [
+                "invalid_grant",
+                "refresh_token_expired",
+                "refresh_token_reused",
+                "refresh_token_invalidated",
+            ]
+            .iter()
+            .any(|code| self.message.contains(code))
+    }
 }
 
 /// Parse a pasted authorization code or full callback URL (`?code=...&state=...`).
