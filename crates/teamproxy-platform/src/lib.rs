@@ -1318,7 +1318,21 @@ pub fn kill_process_tree(pid: u32) {
     imp::kill_process_tree(pid);
 }
 
+/// The file an atomic write to `path` must replace: `path` itself, or the file a symlink there
+/// leads to, so a config linked into a dotfiles folder stays linked and its original is the one
+/// updated. A link that leads nowhere (broken, circular) is an error.
+pub(crate) fn atomic_write_target(path: &Path) -> Result<PathBuf> {
+    if !path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+        return Ok(path.to_path_buf());
+    }
+    let real = anyhow::Context::with_context(std::fs::canonicalize(path), || {
+        format!("{} is a link to a file that cannot be found", path.display())
+    })?;
+    Ok(strip_windows_verbatim(&real))
+}
+
 /// Write file atomically via temp file + fsync + rename (with Windows antivirus/indexer retry and Unix 0600 permissions).
+/// A symlink at `path` is kept: the file it leads to is replaced ([`atomic_write_target`]).
 pub fn write_atomic_file(path: &Path, content: &[u8], secret_mode: bool) -> Result<()> {
     imp::write_atomic_file(path, content, secret_mode)
 }

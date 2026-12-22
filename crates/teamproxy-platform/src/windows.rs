@@ -863,6 +863,7 @@ pub fn write_atomic_file(path: &Path, content: &[u8], secret_mode: bool) -> Resu
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let path = &crate::atomic_write_target(path)?;
     let tmp = crate::atomic_temp_path(path);
     {
         let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
@@ -918,6 +919,10 @@ pub fn create_multicall_link(target_bin: &Path, bin_dir: &Path, alias_name: &str
     // Never overwrite the target itself with a shim that would call itself; other shims are rewritten.
     if crate::plan_multicall_link(target_bin, &shim_path)? == crate::ExistingLink::AlreadyTarget {
         return Ok(shim_path);
+    }
+    // A link here leads to another teamproxy binary: the shim replaces the link, not that binary.
+    if shim_path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+        fs::remove_file(&shim_path)?;
     }
     let prefix = match alias_name {
         "teamclaude" => "claude",

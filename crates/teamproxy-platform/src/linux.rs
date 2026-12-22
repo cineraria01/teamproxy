@@ -788,25 +788,24 @@ pub fn write_atomic_file(path: &Path, content: &[u8], secret_mode: bool) -> Resu
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let path = &crate::atomic_write_target(path)?;
     let tmp = crate::atomic_temp_path(path);
     let mode = if secret_mode { 0o600 } else { 0o644 };
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&tmp)?;
-        f.write_all(content)?;
-        f.sync_all()?;
-    }
-    if secret_mode {
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-    }
-    if let Err(err) = fs::rename(&tmp, path) {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)?;
+    let written = f
+        .write_all(content)
+        .and_then(|()| f.sync_all())
+        .and_then(|()| if secret_mode { f.set_permissions(fs::Permissions::from_mode(mode)) } else { Ok(()) })
+        .and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
+        // Whatever failed (disk full, …), the temp file may hold part of a secret.
         let _ = fs::remove_file(&tmp);
-        return Err(err.into());
     }
-    Ok(())
+    Ok(written?)
 }
 
 /// Where `create_multicall_link` puts `alias_name` in `bin_dir`: a symlink of that exact name.
@@ -1397,6 +1396,7 @@ fn acquire_single_instance_with(
     socket_path: impl FnOnce(u32) -> Result<PathBuf>,
 ) -> Result<SingleInstanceOutcome> {
     use std::io::Read;
+    use std::os::unix::fs::FileTypeExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::{
         atomic::{AtomicBool, Ordering},
@@ -1421,6 +1421,11 @@ fn acquire_single_instance_with(
     };
     match lock_file.try_lock() {
         Ok(()) => {
+            // Builds before v2.0.19 put the socket right here; one killed before its cleanup left it.
+            let old_sock = dir.join(format!("{app_name}.sock"));
+            if old_sock.symlink_metadata().is_ok_and(|m| m.file_type().is_socket()) {
+                let _ = fs::remove_file(&old_sock);
+            }
             let bound = socket_path(uid).and_then(|sock_path| {
                 if sock_path.exists() {
                     let _ = fs::remove_file(&sock_path);
@@ -1837,11 +1842,6 @@ mod tests {
         assert_eq!(define(&loaded("/opt/x/teamclaude.service", ""), &own_missing), ServiceDefinition::Unknown);
         assert_eq!(define(&loaded("", ""), &own_missing), ServiceDefinition::Unknown);
 
-        // Nothing loaded, or no user manager at all: this home's own file.
-        for answer in [|| ok("LoadState=not-found\nFragmentPath=\n"), not_installed, || failed(NO_BUS)] {
-            let fake = FakeSystemctl::new(move |_| answer());
-            assert_eq!(define(&fake, &own_missing), ServiceDefinition::Absent);
-            assert_eq!(define(&fake, &real), real_config);
         // An `EnvironmentFile=` may set the config where `Environment` shows none: nobody may claim
         // that unit. One that only adds to a stated config changes nothing.
         let with_file = |env: &str| {
@@ -1856,6 +1856,11 @@ mod tests {
         let from_file = write_unit("envfile", "[Service]\nEnvironmentFile=-/etc/default/teamclaude\nExecStart=/x server\n");
         assert_eq!(unit_file_definition(&from_file), ServiceDefinition::Unknown);
 
+        // Nothing loaded, or no user manager at all: this home's own file.
+        for answer in [|| ok("LoadState=not-found\nFragmentPath=\n"), not_installed, || failed(NO_BUS)] {
+            let fake = FakeSystemctl::new(move |_| answer());
+            assert_eq!(define(&fake, &own_missing), ServiceDefinition::Absent);
+            assert_eq!(define(&fake, &real), real_config);
         }
         // Any other failure says nothing about the unit, so nobody may claim it.
         for answer in [|| failed("Access denied"), || ok("LoadState=masked\nFragmentPath=\n")] {
@@ -2309,6 +2314,97 @@ mod tests {
         fs::set_permissions(&leaf, fs::Permissions::from_mode(0o755)).unwrap();
         crate::create_private_dir_all(&leaf).unwrap();
         assert_eq!(mode(&leaf), 0o700);
+    }
+
+    /// A write that fails half way (disk full; here a file size limit) must not leave a temp file
+    /// holding part of the secret. The test runs itself once more under `ulimit -f`, where every
+    /// write past the limit fails with `EFBIG` (`SIGXFSZ` ignored).
+    #[test]
+    fn a_failed_atomic_write_leaves_no_temp_file_with_the_secret() {
+        let limits = fs::read_to_string("/proc/self/limits").unwrap();
+        let size_limit = limits.lines().find(|l| l.starts_with("Max file size")).unwrap();
+        if size_limit.split_whitespace().nth(3) == Some("unlimited") {
+            let name = "imp::tests::a_failed_atomic_write_leaves_no_temp_file_with_the_secret";
+            let out = Command::new("/bin/sh")
+                .args(["-c", r#"trap "" XFSZ; ulimit -f 1 && exec "$0" --exact "$1""#])
+                .arg(std::env::current_exe().unwrap())
+                .arg(name)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}");
+            return;
+        }
+        let dir = fresh_dir("atomic-full");
+        let path = dir.0.join("teamclaude.json");
+        fs::write(&path, b"{}").unwrap();
+        for secret in [true, false] {
+            let err = crate::write_atomic_file(&path, &vec![b's'; 1 << 20], secret).unwrap_err();
+            let kind = err.downcast_ref::<std::io::Error>().map(std::io::Error::kind);
+            assert_eq!(kind, Some(std::io::ErrorKind::FileTooLarge), "{err:#}");
+            assert_eq!(listing(&dir.0), ["teamclaude.json"], "secret={secret}");
+        }
+        assert_eq!(fs::read(&path).unwrap(), b"{}", "the old file stays");
+    }
+
+    #[test]
+    fn atomic_write_through_a_symlink_updates_the_file_it_points_to() {
+        let dir = fresh_dir("atomic-link");
+        let is_link = |p: &Path| fs::symlink_metadata(p).unwrap().file_type().is_symlink();
+        let real = dir.0.join("dotfiles/teamclaude.json");
+        write_file(&real, b"old");
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::create_dir_all(dir.0.join("config")).unwrap();
+        // A relative link through a second link, as dotfile managers make them.
+        let hop = dir.0.join("dotfiles/current.json");
+        symlink("teamclaude.json", &hop).unwrap();
+        let link = dir.0.join("config/teamclaude.json");
+        symlink("../dotfiles/current.json", &link).unwrap();
+
+        crate::write_atomic_file(&link, b"new", true).unwrap();
+        assert!(is_link(&link) && is_link(&hop), "the links stay");
+        assert_eq!(fs::read(&real).unwrap(), b"new");
+        assert_eq!(mode(&real), 0o600, "a secret stays owner-only");
+        assert_eq!(listing(&dir.0.join("config")), ["teamclaude.json"]);
+
+        // A link that leads nowhere is an error, never silently replaced by a file.
+        let broken = dir.0.join("config/broken.json");
+        symlink("missing/gone.json", &broken).unwrap();
+        let cycle = dir.0.join("config/cycle.json");
+        symlink("cycle.json", &cycle).unwrap();
+        for bad in [&broken, &cycle] {
+            let err = crate::write_atomic_file(bad, b"x", true).unwrap_err();
+            assert!(format!("{err:#}").contains(&bad.display().to_string()), "{err:#}");
+            assert!(is_link(bad));
+        }
+    }
+
+    /// Builds before v2.0.19 kept the activation socket directly in the config dir; nothing else
+    /// removes it once such an app was killed.
+    #[test]
+    fn single_instance_primary_removes_only_a_leftover_socket_of_the_old_place() {
+        let dir = fresh_dir("old-sock");
+        let acquire = |app: &str| {
+            let sock = dir.0.join(format!("run-{app}.sock"));
+            acquire_single_instance_with(&dir.0, app, false, move |_| Ok(sock)).unwrap()
+        };
+        let old = dir.0.join("app.sock");
+        drop(std::os::unix::net::UnixListener::bind(&old).unwrap());
+        let primary = acquire("app");
+        assert!(matches!(primary, SingleInstanceOutcome::Primary(_)));
+        assert!(!old.exists(), "the leftover socket is gone");
+
+        // Not the owner of the lock: the file may be in use.
+        drop(std::os::unix::net::UnixListener::bind(&old).unwrap());
+        assert!(matches!(acquire("app"), SingleInstanceOutcome::Secondary { .. }));
+        assert!(old.exists());
+
+        // Anything but a socket is somebody's file.
+        fs::write(dir.0.join("file.sock"), b"mine").unwrap();
+        symlink(&old, dir.0.join("link.sock")).unwrap();
+        let _others = (acquire("file"), acquire("link"));
+        assert_eq!(fs::read(dir.0.join("file.sock")).unwrap(), b"mine");
+        assert!(fs::symlink_metadata(dir.0.join("link.sock")).is_ok());
     }
 
     #[test]

@@ -877,24 +877,23 @@ fn write_atomic_file_mode(path: &Path, content: &[u8], mode: u32, enforce_mode: 
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let path = &crate::atomic_write_target(path)?;
     let tmp = crate::atomic_temp_path(path);
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&tmp)?;
-        f.write_all(content)?;
-        f.sync_all()?;
-    }
-    if enforce_mode {
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
-    }
-    if let Err(err) = fs::rename(&tmp, path) {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)?;
+    let written = f
+        .write_all(content)
+        .and_then(|()| f.sync_all())
+        .and_then(|()| if enforce_mode { f.set_permissions(fs::Permissions::from_mode(mode)) } else { Ok(()) })
+        .and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
+        // Whatever failed (disk full, …), the temp file may hold part of a secret.
         let _ = fs::remove_file(&tmp);
-        return Err(err.into());
     }
-    Ok(())
+    Ok(written?)
 }
 
 pub fn write_atomic_file(path: &Path, content: &[u8], secret_mode: bool) -> Result<()> {
@@ -1532,6 +1531,7 @@ fn acquire_single_instance_with(
     socket_path: impl FnOnce(u32) -> Result<PathBuf>,
 ) -> Result<SingleInstanceOutcome> {
     use std::io::Read;
+    use std::os::unix::fs::FileTypeExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::{
         atomic::{AtomicBool, Ordering},
@@ -1556,6 +1556,11 @@ fn acquire_single_instance_with(
     };
     match lock_file.try_lock() {
         Ok(()) => {
+            // Builds before v2.0.19 put the socket right here; one killed before its cleanup left it.
+            let old_sock = dir.join(format!("{app_name}.sock"));
+            if old_sock.symlink_metadata().is_ok_and(|m| m.file_type().is_socket()) {
+                let _ = fs::remove_file(&old_sock);
+            }
             let bound = socket_path(uid).and_then(|sock_path| {
                 if sock_path.exists() {
                     let _ = fs::remove_file(&sock_path);
