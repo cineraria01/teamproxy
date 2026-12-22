@@ -5226,10 +5226,12 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
+/// The first `https://` address on a `codex login` output line: the sign-in page. The CLI's own
+/// callback address (`http://localhost:1455`) is not a page to open.
 fn extract_https_url(line: &str) -> Option<String> {
     for tok in line.split_whitespace() {
         let cleaned = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '"' | '\'' | ','));
-        if cleaned.starts_with("https://") || cleaned.starts_with("http://localhost") {
+        if cleaned.starts_with("https://") {
             return Some(cleaned.to_string());
         }
     }
@@ -9176,6 +9178,21 @@ mod tests {
             teamclaude_env_keys(vars),
             vec![OsString::from("TEAMCLAUDE_CONFIG"), OsString::from("TEAMCLAUDE_PROVIDER")]
         );
+    }
+
+    /// `codex login` first prints its own callback server's address (the first line below is its
+    /// real wording). Only the sign-in page is opened and shown.
+    #[test]
+    fn codex_login_opens_only_the_https_sign_in_page() {
+        assert_eq!(extract_https_url("Starting local login server on http://localhost:1455."), None);
+        assert_eq!(extract_https_url("http://localhost:1455/auth/callback"), None);
+        for line in [
+            "https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A1455",
+            "  open \"https://auth.openai.com/codex/device\", then enter the code",
+        ] {
+            let url = extract_https_url(line).unwrap();
+            assert!(url.starts_with("https://auth.openai.com/") && !url.ends_with(['"', ',']), "{url}");
+        }
     }
 
     #[test]
