@@ -1,0 +1,9 @@
+Lane: tp-token-purge-update-build-1223
+Coord: t1645
+Worked-on: chw-wsl claude-opus-5-6/high
+Audit: 2 pass 높음 0 중간 0 낮음 2
+Merged-by: mini-m6-4
+Verified-on: mini-m6-4 (직접)
+Bounced: 0
+PR: #158
+Landed: 2026-12-22T22:20:03Z
