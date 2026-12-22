@@ -648,19 +648,35 @@ pub(crate) fn win_start_token_for(info: &WinProcessInfo, recorded: &str) -> Stri
     }
 }
 
-/// PowerShell that prints `<pid>|<ppid>|<command line>` of every Win32 process in UTF-8 so Rust
-/// can walk the task wrapper tree (`wscript.exe` → `cmd.exe` → `teamproxy.exe`) deterministically.
-pub(crate) fn win_process_table_query() -> &'static str {
-    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
-     Get-CimInstance Win32_Process | ForEach-Object { Write-Output \"$($_.ProcessId)|$($_.ParentProcessId)|$($_.CommandLine)\" }"
+/// PowerShell pipeline printing `<pid>|<ppid>|<creation, UTC ticks>|<command line>` of every Win32
+/// process (creation 0 when Windows does not say), read by [`parse_win_process_table`].
+const WIN_PROCESS_ROWS: &str = "Get-CimInstance Win32_Process | ForEach-Object { \
+     $born = if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().Ticks } else { 0 }; \
+     Write-Output \"$($_.ProcessId)|$($_.ParentProcessId)|$born|$($_.CommandLine)\" }";
+
+/// PowerShell that prints [`WIN_PROCESS_ROWS`] in UTF-8 so Rust can walk the task wrapper tree
+/// (`wscript.exe` → `cmd.exe` → `teamproxy.exe`) deterministically.
+pub(crate) fn win_process_table_query() -> String {
+    format!("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); {WIN_PROCESS_ROWS}")
 }
 
-/// One row from [`win_process_table_query`].
+/// One row from [`WIN_PROCESS_ROWS`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WinProcessRow {
     pub(crate) pid: u32,
     pub(crate) ppid: u32,
+    /// Creation time in UTC ticks; 0 when unknown.
+    pub(crate) born: u64,
     pub(crate) command: String,
+}
+
+impl WinProcessRow {
+    /// Started by `parent`. Windows keeps the parent pid of a process whose parent has ended, and
+    /// that pid may since belong to another program: a process older than `parent` is not its
+    /// child, and neither is one whose age cannot be told (it would be killed on a guess).
+    fn is_child_of(&self, parent: &WinProcessRow) -> bool {
+        self.ppid == parent.pid && parent.born > 0 && self.born >= parent.born
+    }
 }
 
 pub(crate) fn parse_win_process_table(stdout: &str) -> Vec<WinProcessRow> {
@@ -670,17 +686,37 @@ pub(crate) fn parse_win_process_table(stdout: &str) -> Vec<WinProcessRow> {
         if line.is_empty() {
             continue;
         }
-        let mut parts = line.splitn(3, '|');
-        let (Some(pid_raw), Some(ppid_raw)) = (parts.next(), parts.next()) else {
+        let mut parts = line.splitn(4, '|');
+        let (Some(pid_raw), Some(ppid_raw), Some(born_raw)) = (parts.next(), parts.next(), parts.next()) else {
             continue;
         };
-        let (Ok(pid), Ok(ppid)) = (pid_raw.trim().parse::<u32>(), ppid_raw.trim().parse::<u32>()) else {
+        let (Ok(pid), Ok(ppid), Ok(born)) =
+            (pid_raw.trim().parse::<u32>(), ppid_raw.trim().parse::<u32>(), born_raw.trim().parse::<u64>())
+        else {
             continue;
         };
         let command = parts.next().unwrap_or("").trim().to_string();
-        out.push(WinProcessRow { pid, ppid, command });
+        out.push(WinProcessRow { pid, ppid, born, command });
     }
     out
+}
+
+/// [`collect_task_tree_pids`] over what the [`win_process_table_query`] process returned. A failed
+/// query is an error, never "nothing to stop": the caller would leave the server running and call
+/// it stopped. So is an empty table — the query's own process is always in it.
+pub(crate) fn task_tree_pids_from_query(
+    success: bool,
+    stdout: &str,
+    stderr: &str,
+    exclude_pid: u32,
+    dir: &Path,
+    label: &str,
+) -> Result<Vec<u32>> {
+    let rows = parse_win_process_table(stdout);
+    if !success || rows.is_empty() {
+        bail!("could not list the running processes (Win32_Process): {}", stderr.trim());
+    }
+    Ok(collect_task_tree_pids(exclude_pid, &rows, dir, label))
 }
 
 fn normalize_win_cmd_for_match(raw: &str) -> String {
@@ -734,14 +770,14 @@ pub(crate) fn collect_task_tree_pids(
     dir: &Path,
     label: &str,
 ) -> Vec<u32> {
-    let mut targets: Vec<u32> = Vec::new();
+    let mut targets: Vec<&WinProcessRow> = Vec::new();
     for row in rows {
         if row.pid > 0
             && row.pid != exclude_pid
             && command_mentions_task_script(&row.command, dir, label)
-            && !targets.contains(&row.pid)
+            && !targets.iter().any(|t| t.pid == row.pid)
         {
-            targets.push(row.pid);
+            targets.push(row);
         }
     }
     let mut idx = 0;
@@ -750,15 +786,15 @@ pub(crate) fn collect_task_tree_pids(
         for row in rows {
             if row.pid > 0
                 && row.pid != exclude_pid
-                && row.ppid == parent
-                && !targets.contains(&row.pid)
+                && row.is_child_of(parent)
+                && !targets.iter().any(|t| t.pid == row.pid)
             {
-                targets.push(row.pid);
+                targets.push(row);
             }
         }
         idx += 1;
     }
-    targets
+    targets.iter().map(|t| t.pid).collect()
 }
 
 /// `true` when `target_pid` (or one of its ancestors up to 32 hops) executes `label`'s scheduled
@@ -769,26 +805,17 @@ pub(crate) fn process_runs_under_task_scripts(
     dir: &Path,
     label: &str,
 ) -> bool {
-    if target_pid == 0 {
-        return false;
-    }
-    let mut cur = target_pid;
+    let mut cur = rows.iter().find(|r| target_pid != 0 && r.pid == target_pid);
     let mut visited = Vec::with_capacity(32);
-    for _ in 0..32 {
-        if visited.contains(&cur) {
+    while let Some(row) = cur {
+        if visited.len() == 32 || visited.contains(&row.pid) {
             return false;
         }
-        visited.push(cur);
-        let Some(row) = rows.iter().find(|r| r.pid == cur) else {
-            return false;
-        };
+        visited.push(row.pid);
         if command_mentions_task_script(&row.command, dir, label) {
             return true;
         }
-        if row.ppid == 0 || row.ppid == cur {
-            return false;
-        }
-        cur = row.ppid;
+        cur = rows.iter().find(|parent| parent.pid != 0 && row.is_child_of(parent));
     }
     false
 }
@@ -802,7 +829,7 @@ pub(crate) fn scheduled_service_membership_query(label: &str) -> String {
          $t = Get-ScheduledTask -TaskPath '\\' -TaskName {} -ErrorAction SilentlyContinue | Select-Object -First 1; \
          if ($t -and $t.Settings.Enabled -and ([string]$t.State -eq 'Running')) {{ \
            Write-Output 'TASK|1'; \
-           Get-CimInstance Win32_Process | ForEach-Object {{ Write-Output \"$($_.ProcessId)|$($_.ParentProcessId)|$($_.CommandLine)\" }} \
+           {WIN_PROCESS_ROWS} \
          }} else {{ Write-Output 'TASK|0' }}",
         ps_literal(label)
     )
@@ -926,7 +953,8 @@ pub(crate) fn remove_staged_handover_files_in_dir(dir: &Path, label: &str) {
 /// PowerShell script run by the detached helper process during `HandOver::RestartService`
 /// (legacy one-shot `.cmd` → supervised-loop `.cmd` transition without re-running `install`):
 /// 1. Waits briefly for the drained server `old_server_pid` to exit.
-/// 2. Collects the old task wrapper PIDs (`wscript`/`cmd` + descendants excluding `$PID`) **before** `/End`.
+/// 2. Collects the old task wrapper PIDs (`wscript`/`cmd` + descendants excluding `$PID`) **before**
+///    `/End`, by the rule of [`WinProcessRow::is_child_of`].
 /// 3. Ends the scheduled task first (`schtasks.exe /End`) so `<RestartOnFailure>` is never armed.
 /// 4. Terminates each surviving collected PID individually via `Stop-Process -Force` (never
 ///    `taskkill /T`, because this helper's own `ParentProcessId` chain descends from the old
@@ -964,22 +992,24 @@ pub(crate) fn render_detached_service_handover_ps(
          $swapTmp = \"$staged.swap\"; \
          $dest = {dest_lit}; \
          $logPath = {log_lit}; \
+         function Get-Born($p) {{ if ($p.CreationDate) {{ $p.CreationDate.ToUniversalTime().Ticks }} else {{ 0 }} }}; \
          function Stop-TaskTree {{ \
            $targets = New-Object 'System.Collections.Generic.List[uint32]'; \
            $seen = New-Object 'System.Collections.Generic.HashSet[uint32]'; \
+           $born = @{{}}; \
            for ($pass = 0; $pass -lt 2; $pass++) {{ \
              $all = @(Get-CimInstance Win32_Process); \
              foreach ($p in $all) {{ \
                $c = $p.CommandLine; \
                if ($p.ProcessId -ne $PID -and $c -and ($c.IndexOf($vbs, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or $c.IndexOf($cmdMatch, [StringComparison]::OrdinalIgnoreCase) -ge 0)) {{ \
-                 if ($seen.Add([uint32]$p.ProcessId)) {{ [void]$targets.Add([uint32]$p.ProcessId) }} \
+                 if ($seen.Add([uint32]$p.ProcessId)) {{ [void]$targets.Add([uint32]$p.ProcessId); $born[[uint32]$p.ProcessId] = Get-Born $p }} \
                }} \
              }}; \
              for ($idx = 0; $idx -lt $targets.Count; $idx++) {{ \
                $parent = $targets[$idx]; \
                foreach ($p in $all) {{ \
-                 if ($p.ProcessId -ne $PID -and [uint32]$p.ParentProcessId -eq $parent) {{ \
-                   if ($seen.Add([uint32]$p.ProcessId)) {{ [void]$targets.Add([uint32]$p.ProcessId) }} \
+                 if ($p.ProcessId -ne $PID -and [uint32]$p.ParentProcessId -eq $parent -and $born[$parent] -gt 0 -and (Get-Born $p) -ge $born[$parent]) {{ \
+                   if ($seen.Add([uint32]$p.ProcessId)) {{ [void]$targets.Add([uint32]$p.ProcessId); $born[[uint32]$p.ProcessId] = Get-Born $p }} \
                  }} \
                }} \
              }}; \
@@ -1101,7 +1131,7 @@ pub(crate) fn render_detached_service_handover_ps(
 
 /// Seam for unit-testing Windows `service_stop` command ordering on every OS.
 pub(crate) trait WindowsStopRunner {
-    fn collect_target_pids(&mut self, dir: &Path, label: &str) -> Vec<u32>;
+    fn collect_target_pids(&mut self, dir: &Path, label: &str) -> Result<Vec<u32>>;
     fn schtasks_end(&mut self, label: &str) -> Result<(bool, String)>;
     fn query_task_state(&mut self, label: &str) -> Result<TaskState>;
     fn is_process_alive(&mut self, pid: u32) -> bool;
@@ -1123,7 +1153,8 @@ pub(crate) fn stop_windows_service_with(
     // Cancel any in-flight detached handover helper before and after stopping so its `/Run` step
     // sees the missing staging token and never revives a service the user explicitly stopped.
     remove_staged_handover_files_in_dir(dir, label);
-    let pids = runner.collect_target_pids(dir, label);
+    // Not knowing what runs is an error before `/End`: the loop and the server outlive `/End`.
+    let pids = runner.collect_target_pids(dir, label)?;
     let (ok, stderr) = runner.schtasks_end(label)?;
     // `/End` fails (with a localized message) when the task is missing or not running: stopping is
     // idempotent, so only a task that is still Running counts as a failure — and we must not
@@ -1669,9 +1700,9 @@ mod tests {
     }
 
     impl WindowsStopRunner for FakeWindowsStopRunner {
-        fn collect_target_pids(&mut self, _dir: &Path, label: &str) -> Vec<u32> {
+        fn collect_target_pids(&mut self, _dir: &Path, label: &str) -> Result<Vec<u32>> {
             self.events.push(format!("collect_pids:{label}"));
-            self.initial_pids.clone()
+            Ok(self.initial_pids.clone())
         }
 
         fn schtasks_end(&mut self, label: &str) -> Result<(bool, String)> {
@@ -1703,17 +1734,97 @@ mod tests {
     fn collect_task_tree_pids_orders_parents_before_children_and_excludes_caller() {
         let dir = Path::new(r"C:\Users\홍길동\AppData\Local\teamproxy");
         let stdout = "\
-            100|4|wscript.exe //B //Nologo \"C:\\Users\\홍길동\\AppData\\Local\\teamproxy\\teamgateway-server.vbs\"\r\n\
-            101|100|cmd.exe /d /v:off /s /c \"\"C:\\Users\\홍길동\\AppData\\Local\\teamproxy\\teamgateway-server.cmd\"\"\r\n\
-            102|101|\"C:\\App\\teamproxy.exe\" \"gateway\" \"server\" \"--config\" \"C:\\cfg\\teamgateway.json\"\r\n\
-            103|101|powershell -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 60\"\r\n\
-            200|4|wscript.exe //B //Nologo \"C:\\Users\\홍길동\\AppData\\Local\\teamproxy\\teamclaude-server.vbs\"\r\n\
-            201|200|\"C:\\App\\teamproxy.exe\" \"claude\" \"server\"\r\n\
-            300|4|powershell.exe -File \"C:\\Users\\홍길동\\AppData\\Local\\teamproxy\\.teamgateway-server.cmd.next-99\"\r\n\
-            999|101|caller-itself\r\n";
+            100|4|50|wscript.exe //B //Nologo \"C:\\Users\\홍길동\\AppData\\Local\\teamproxy\\teamgateway-server.vbs\"\r\n\
+            101|100|50|cmd.exe /d /v:off /s /c \"\"C:\\Users\\홍길동\\AppData\\Local\\teamproxy\\teamgateway-server.cmd\"\"\r\n\
+            102|101|51|\"C:\\App\\teamproxy.exe\" \"gateway\" \"server\" \"--config\" \"C:\\cfg\\teamgateway.json\"\r\n\
+            103|101|52|powershell -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 60\"\r\n\
+            200|4|50|wscript.exe //B //Nologo \"C:\\Users\\홍길동\\AppData\\Local\\teamproxy\\teamclaude-server.vbs\"\r\n\
+            201|200|51|\"C:\\App\\teamproxy.exe\" \"claude\" \"server\"\r\n\
+            300|4|50|powershell.exe -File \"C:\\Users\\홍길동\\AppData\\Local\\teamproxy\\.teamgateway-server.cmd.next-99\"\r\n\
+            999|101|53|caller-itself\r\n";
         let rows = parse_win_process_table(stdout);
         let pids = collect_task_tree_pids(999, &rows, dir, "teamgateway");
         assert_eq!(pids, vec![100, 101, 102, 103]);
+    }
+
+    /// Windows never rewrites a parent pid: a program whose parent ended long ago can name the
+    /// very pid our wrapper, cmd or server got later.
+    #[test]
+    fn a_process_older_than_the_task_tree_is_never_part_of_it() {
+        let dir = Path::new(r"C:\p");
+        let table = "\
+            100|4|638000000000000050|wscript.exe //B //Nologo \"C:\\p\\teamagy-server.vbs\"\r\n\
+            101|100|638000000000000060|cmd.exe /c \"\"C:\\p\\teamagy-server.cmd\"\"\r\n\
+            102|101|638000000000000070|\"C:\\App\\teamproxy.exe\" \"agy\" \"server\"\r\n\
+            40|100|638000000000000010|C:\\Windows\\explorer.exe\r\n\
+            41|40|638000000000000090|C:\\Apps\\editor.exe\r\n\
+            42|102|638000000000000069|C:\\Apps\\game.exe\r\n\
+            43|101|0|unknown age\r\n";
+        let rows = parse_win_process_table(table);
+        assert_eq!(rows.len(), 7);
+        assert_eq!(collect_task_tree_pids(1, &rows, dir, "teamagy"), [100, 101, 102]);
+        for (pid, inside) in [(102, true), (40, false), (41, false), (42, false), (43, false), (0, false)] {
+            assert_eq!(process_runs_under_task_scripts(pid, &rows, dir, "teamagy"), inside, "{pid}");
+        }
+
+        // Both queries print the creation time the rows are read with…
+        for query in [win_process_table_query(), scheduled_service_membership_query("teamagy")] {
+            assert!(query.contains("$_.CreationDate.ToUniversalTime().Ticks"), "{query}");
+            assert!(query.contains("$($_.ProcessId)|$($_.ParentProcessId)|$born|$($_.CommandLine)"), "{query}");
+        }
+        // …and the detached helper walks the tree by the same rule, remembering the creation time
+        // of a wrapper that `/End` ends between its two passes.
+        let ps = render_detached_service_handover_ps(
+            7,
+            dir,
+            "teamagy",
+            &dir.join("staged"),
+            &dir.join("dest"),
+            &dir.join("log"),
+        );
+        assert!(ps.contains("$born[$parent] -gt 0 -and (Get-Born $p) -ge $born[$parent]"), "{ps}");
+        assert_eq!(ps.matches("$born[[uint32]$p.ProcessId] = Get-Born $p").count(), 2, "{ps}");
+    }
+
+    #[test]
+    fn a_failed_process_query_is_an_error_not_an_empty_tree() {
+        let dir = Path::new(r"C:\p");
+        let from = |ok: bool, out: &str| task_tree_pids_from_query(ok, out, "Access denied\r\n", 1, dir, "teamagy");
+        let err = from(false, "").unwrap_err();
+        assert!(err.to_string().contains("Access denied"), "{err:#}");
+        // An empty answer is a failure too: at least the query's own process is running.
+        assert!(from(true, "\r\n").is_err());
+        assert!(from(true, "4|0|0|System\r\n").unwrap().is_empty(), "no task process");
+        assert_eq!(from(true, "9|4|5|cmd /c C:\\p\\teamagy-server.cmd\r\n").unwrap(), [9]);
+    }
+
+    /// `/End` leaves the cmd loop and the server running, so stopping without knowing them would
+    /// report success (and an uninstall would delete the task) over a live server.
+    #[test]
+    fn service_stop_fails_before_end_when_the_process_query_fails() {
+        struct Blind(Vec<&'static str>);
+        impl WindowsStopRunner for Blind {
+            fn collect_target_pids(&mut self, _dir: &Path, _label: &str) -> Result<Vec<u32>> {
+                bail!("CIM is broken")
+            }
+            fn schtasks_end(&mut self, _label: &str) -> Result<(bool, String)> {
+                self.0.push("end");
+                Ok((true, String::new()))
+            }
+            fn query_task_state(&mut self, _label: &str) -> Result<TaskState> {
+                Ok(TaskState::Ready)
+            }
+            fn is_process_alive(&mut self, _pid: u32) -> bool {
+                false
+            }
+            fn kill_process_tree(&mut self, _pid: u32) {
+                self.0.push("kill");
+            }
+        }
+        let mut runner = Blind(Vec::new());
+        let err = stop_windows_service_with(Path::new(r"C:\no-such-dir"), "teamagy", &mut runner).unwrap_err();
+        assert!(err.to_string().contains("CIM is broken"));
+        assert!(runner.0.is_empty());
     }
 
     #[test]
@@ -2122,12 +2233,12 @@ if exist \"%LOG%\" for %%F in (\"%LOG%\") do if %%~zF GTR 10485760 move /y \"%LO
         let dir = Path::new(r"C:\Users\홍길동\AppData\Local\teamproxy");
         let running_stdout = "\
 TASK|1\r\n\
-4|0|System\r\n\
-100|4|wscript.exe //B //Nologo \"C:\\Users\\홍길동\\AppData\\Local\\teamproxy\\teamgateway-server.vbs\"\r\n\
-101|100|cmd.exe /d /v:off /s /c \"\"C:\\Users\\홍길동\\AppData\\Local\\teamproxy\\teamgateway-server.cmd\"\"\r\n\
-102|101|\"C:\\App\\teamproxy.exe\" \"gateway\" \"server\"\r\n\
-200|4|pwsh.exe\r\n\
-201|200|\"C:\\App\\teamproxy.exe\" \"gateway\" \"server\"\r\n";
+4|0|10|System\r\n\
+100|4|50|wscript.exe //B //Nologo \"C:\\Users\\홍길동\\AppData\\Local\\teamproxy\\teamgateway-server.vbs\"\r\n\
+101|100|51|cmd.exe /d /v:off /s /c \"\"C:\\Users\\홍길동\\AppData\\Local\\teamproxy\\teamgateway-server.cmd\"\"\r\n\
+102|101|52|\"C:\\App\\teamproxy.exe\" \"gateway\" \"server\"\r\n\
+200|4|50|pwsh.exe\r\n\
+201|200|51|\"C:\\App\\teamproxy.exe\" \"gateway\" \"server\"\r\n";
 
         assert!(parse_scheduled_service_membership(
             running_stdout,
@@ -2324,11 +2435,11 @@ TASK|1\r\n\
             alive: std::collections::HashSet<u32>,
         }
         impl WindowsStopRunner for TokenRaceStopRunner {
-            fn collect_target_pids(&mut self, dir: &Path, _label: &str) -> Vec<u32> {
+            fn collect_target_pids(&mut self, dir: &Path, _label: &str) -> Result<Vec<u32>> {
                 let initial = dir.join(".teamgateway-server.cmd.next-4242");
                 let swap = dir.join(".teamgateway-server.cmd.next-4242.swap");
                 self.cleared_before_collect = !initial.exists() && !swap.exists();
-                vec![101]
+                Ok(vec![101])
             }
             fn schtasks_end(&mut self, _label: &str) -> Result<(bool, String)> {
                 Ok((true, String::new()))

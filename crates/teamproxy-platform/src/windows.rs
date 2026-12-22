@@ -1,15 +1,15 @@
 #![cfg(target_os = "windows")]
 
 use crate::windows_render::{
-    cmd_can_start, cmd_path_value, collect_task_tree_pids, handover_server_cmd, server_cmd_program,
+    cmd_can_start, cmd_path_value, handover_server_cmd, server_cmd_program,
     CmdHost, encode_powershell_encoded_command, encode_utf16le_bom,
     format_detached_powershell_command_line, format_task_user_from_env,
     has_active_staged_handover_in_dir, is_teamproxy_multicall_shim,
     parse_scheduled_service_membership, parse_task_state, parse_whoami_sid, parse_win_process,
-    parse_win_process_table, render_detached_service_handover_ps, render_multicall_shim,
+    render_detached_service_handover_ps, render_multicall_shim,
     render_server_cmd, render_server_vbs, render_task_xml, resolve_handover_log_path,
     restart_windows_service_with, scheduled_service_membership_query, stop_windows_service_with,
-    task_action_query, task_script_owner, task_state_query, win_process_query,
+    task_action_query, task_script_owner, task_state_query, task_tree_pids_from_query, win_process_query,
     win_process_table_query, win_start_token, win_start_token_for, windows_service_status,
     TaskScriptOwner, TaskState, WinProcessInfo, WindowsRestartRunner, WindowsStopRunner,
     WINDOWS_POWERSHELL_REL_PATH,
@@ -311,18 +311,19 @@ struct OsWindowsStopRunner {
 }
 
 impl WindowsStopRunner for OsWindowsStopRunner {
-    fn collect_target_pids(&mut self, dir: &Path, label: &str) -> Vec<u32> {
-        let Ok(out) = hidden_command("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", win_process_table_query()])
+    fn collect_target_pids(&mut self, dir: &Path, label: &str) -> Result<Vec<u32>> {
+        let out = hidden_command("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &win_process_table_query()])
             .output()
-        else {
-            return Vec::new();
-        };
-        if !out.status.success() {
-            return Vec::new();
-        }
-        let rows = parse_win_process_table(&String::from_utf8_lossy(&out.stdout));
-        collect_task_tree_pids(std::process::id(), &rows, dir, label)
+            .context("failed to run powershell Get-CimInstance Win32_Process")?;
+        task_tree_pids_from_query(
+            out.status.success(),
+            &String::from_utf8_lossy(&out.stdout),
+            &String::from_utf8_lossy(&out.stderr),
+            std::process::id(),
+            dir,
+            label,
+        )
     }
 
     fn schtasks_end(&mut self, label: &str) -> Result<(bool, String)> {
