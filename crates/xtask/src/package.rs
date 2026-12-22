@@ -857,8 +857,9 @@ fn readme_cli_txt() -> String {
         "TeamProxy CLI v{VERSION} (100% Pure Rust, no desktop GUI)\n\
          ========================================\n\
          1. Put `teamproxy` on PATH (e.g. ~/.local/bin) and run `teamproxy --help`.\n\
-         2. `teamproxy install` registers the user services and the CLI aliases\n\
-            (teamclaude, teamcodex, teamagy, teamgrok, teambuild, teamgateway).\n"
+         2. `teamproxy install --service` registers the user services and the CLI aliases\n\
+            (teamclaude, teamcodex, teamagy, teamgrok, teambuild, teamgateway);\n\
+            without `--service` it only links the aliases.\n"
     )
 }
 
@@ -1981,6 +1982,14 @@ mod tests {
         expected[..head.len()].copy_from_slice(head);
         expected[hole_offset as usize..].copy_from_slice(tail);
         expected
+    }
+
+    /// `teamproxy install` alone only links the aliases; the services need `--service`.
+    #[test]
+    fn cli_readme_names_the_flag_that_registers_services() {
+        let readme = readme_cli_txt();
+        assert!(readme.contains("`teamproxy install --service` registers the user services"), "{readme}");
+        assert!(!readme.contains("`teamproxy install` registers"), "{readme}");
     }
 
     #[test]
