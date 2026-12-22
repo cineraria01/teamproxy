@@ -111,7 +111,8 @@ fn systemd_line_value(value: &str, what: &str) -> Result<String> {
     Ok(value.replace('%', "%%"))
 }
 
-/// Words of a systemd value line, undoing [`systemd_escape`] (quotes, `\\`/`\"`, `%%`).
+/// Words of a systemd value line, quotes and backslash escapes undone. `systemctl show` prints
+/// lists (`Environment=`) the same way; there and in a unit file `%` specifiers stay as written.
 fn systemd_words(value: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut chars = value.chars().peekable();
@@ -137,58 +138,60 @@ fn systemd_words(value: &str) -> Vec<String> {
                 }
             }
         }
-        words.push(word.replace("%%", "%"));
+        words.push(word);
     }
     words
 }
 
+/// Value of `key` in one `Environment=` value (the last assignment counts).
+fn env_list_value(list: &str, key: &str) -> Option<String> {
+    let words = systemd_words(list);
+    words.iter().rev().find_map(|w| w.strip_prefix(key)?.strip_prefix('=')).map(str::to_string)
+}
+
 /// Value of `key` from the unit's `Environment=` lines (the inverse of [`render_unit`]).
 fn unit_env_value(unit: &str, key: &str) -> Option<String> {
-    let mut found = None;
-    for line in unit.lines() {
-        let Some(rest) = line.trim().strip_prefix("Environment=") else {
-            continue;
-        };
-        for word in systemd_words(rest) {
-            if let Some((k, v)) = word.split_once('=') {
-                if k == key {
-                    found = Some(v.to_string());
-                }
-            }
-        }
-    }
-    found
+    unit.lines()
+        .rev()
+        .find_map(|line| env_list_value(line.trim().strip_prefix("Environment=")?, key))
+        .map(|value| value.replace("%%", "%"))
 }
 
 pub fn service_definition(label: &str) -> ServiceDefinition {
     unit_definition(label, &unit_path(label), &run_systemctl)
 }
 
-/// What the unit file at `path` runs. Without a config of its own the server opens the defaults of
-/// the config dir whose `systemd/user` holds the unit.
+/// What the unit at `path` runs, given the `TEAMCLAUDE_CONFIG` value it sets. Without one the server
+/// opens the defaults of the config dir whose `systemd/user` holds the unit.
+fn definition_of_unit_at(path: &Path, config: Option<String>) -> ServiceDefinition {
+    let config_dir = path
+        .parent()
+        .filter(|dir| dir.ends_with("systemd/user"))
+        .and_then(|dir| dir.ancestors().nth(2));
+    ServiceDefinition::new(config, config_dir.map(Path::to_path_buf))
+}
+
+/// [`definition_of_unit_at`] of a unit file systemd has not loaded.
 fn unit_file_definition(path: &Path) -> ServiceDefinition {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ServiceDefinition::Absent,
         Err(_) => return ServiceDefinition::Unknown,
     };
-    let config_dir = path
-        .parent()
-        .filter(|dir| dir.ends_with("systemd/user"))
-        .and_then(|dir| dir.ancestors().nth(2))
-        .map(Path::to_path_buf);
-    ServiceDefinition::new(unit_env_value(&text, crate::SERVICE_CONFIG_ENV), config_dir)
+    definition_of_unit_at(path, unit_env_value(&text, crate::SERVICE_CONFIG_ENV))
 }
 
-/// [`service_definition`] over an explicit unit file and `systemctl` runner (the test seam): the
-/// file the user manager loaded the unit from, else `own_unit` when it has none loaded (or there
-/// is no user manager at all, so nothing runs under one).
+/// [`service_definition`] over an explicit unit file and `systemctl` runner (the test seam): what
+/// the user manager loaded, with its environment as systemd resolved it (`%h`, drop-ins), else
+/// `own_unit` when it has none loaded (or there is no user manager at all, so nothing runs under
+/// one).
 fn unit_definition(
     label: &str,
     own_unit: &Path,
     systemctl: &dyn Fn(&[&str]) -> SystemctlResult,
 ) -> ServiceDefinition {
-    let shown = systemctl(&["--user", "show", "-p", "LoadState", "-p", "FragmentPath", label]);
+    let shown =
+        systemctl(&["--user", "show", "-p", "LoadState", "-p", "FragmentPath", "-p", "Environment", label]);
     let run = match &shown {
         Ok(run) if run.success => run,
         _ if systemctl_unavailable(&shown) => return unit_file_definition(own_unit),
@@ -200,11 +203,10 @@ fn unit_definition(
     };
     match (property("LoadState"), property("FragmentPath")) {
         ("not-found", _) => unit_file_definition(own_unit),
-        ("loaded", loaded_from) if !loaded_from.is_empty() => match unit_file_definition(Path::new(loaded_from)) {
-            // Deleted since it was loaded: still the manager's, but nothing says what it runs.
-            ServiceDefinition::Absent => ServiceDefinition::Unknown,
-            known => known,
-        },
+        ("loaded", loaded_from) => {
+            let config = env_list_value(property("Environment"), crate::SERVICE_CONFIG_ENV);
+            definition_of_unit_at(Path::new(loaded_from), config)
+        }
         _ => ServiceDefinition::Unknown,
     }
 }
@@ -1754,21 +1756,39 @@ mod tests {
             unit
         };
         let real = write_unit("real", &render_unit(&unit_config("/real/teamclaude.json")).unwrap());
-        // The old hand-written units name no config: the server opens that home's default.
-        let old = write_unit("old", "[Service]\nExecStart=/x/teamclaude server --headless\n");
         let own_missing = tmp.join("fake/.config/systemd/user/teamclaude.service");
-        let loaded = |unit: &Path| {
-            let shown = format!("LoadState=loaded\nFragmentPath={}\n", unit.display());
+        let loaded = |unit: &str, env: &str| {
+            let shown = format!("Environment={env}\nLoadState=loaded\nFragmentPath={unit}\n");
             FakeSystemctl::new(move |_| ok(&shown))
         };
         let define = |fake: &FakeSystemctl, own: &Path| unit_definition("teamclaude", own, &|a| fake.run(a));
 
-        let fake = loaded(&real);
+        // The values systemd resolved count (`%h` and drop-ins included), quoted the way `systemctl
+        // show` prints them, not the text of the unit file.
+        let unit = "/home/u/.config/systemd/user/teamclaude.service";
+        let fake = loaded(unit, "TEAMCLAUDE_CONFIG=/real/teamclaude.json TEAMCLAUDE_PROVIDER=anthropic");
         let real_config = ServiceDefinition::Config("/real/teamclaude.json".into());
         assert_eq!(define(&fake, &own_missing), real_config);
-        assert_eq!(fake.calls.borrow().as_slice(), ["--user show -p LoadState -p FragmentPath teamclaude"]);
-        assert_eq!(define(&loaded(&old), &own_missing), ServiceDefinition::DefaultsIn(tmp.join("old/.config")));
-        assert_eq!(define(&loaded(&own_missing), &own_missing), ServiceDefinition::Unknown);
+        assert_eq!(
+            fake.calls.borrow().as_slice(),
+            ["--user show -p LoadState -p FragmentPath -p Environment teamclaude"]
+        );
+        for (shown, path) in [
+            (r#"A=1 "TEAMCLAUDE_CONFIG=/home/u/my cfg/c.json" B=2"#, "/home/u/my cfg/c.json"),
+            (r#""TEAMCLAUDE_CONFIG=/home/u/\$x/\"q\"/100%%.json""#, r#"/home/u/$x/"q"/100%%.json"#),
+        ] {
+            assert_eq!(define(&loaded(unit, shown), &own_missing), ServiceDefinition::Config(path.into()), "{shown}");
+        }
+
+        // The old hand-written units (`ExecStart=/home/x/.local/bin/teamclaude server --headless`,
+        // `ExecStart=%h/.local/bin/teambuild server`) set no environment at all: the server opens
+        // the default config of the home that holds the unit.
+        let defaults = ServiceDefinition::DefaultsIn("/home/u/.config".into());
+        assert_eq!(define(&loaded(unit, ""), &own_missing), defaults);
+        let old = write_unit("old", "[Service]\nExecStart=%h/.local/bin/teambuild server\nRestart=always\n");
+        assert_eq!(unit_file_definition(&old), ServiceDefinition::DefaultsIn(tmp.join("old/.config")));
+        assert_eq!(define(&loaded("/opt/x/teamclaude.service", ""), &own_missing), ServiceDefinition::Unknown);
+        assert_eq!(define(&loaded("", ""), &own_missing), ServiceDefinition::Unknown);
 
         // Nothing loaded, or no user manager at all: this home's own file.
         for answer in [|| ok("LoadState=not-found\nFragmentPath=\n"), not_installed, || failed(NO_BUS)] {

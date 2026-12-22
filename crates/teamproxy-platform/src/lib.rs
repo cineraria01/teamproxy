@@ -3875,21 +3875,27 @@ mod tests {
         assert!(launchd::find_entry(&entries, "com.teamproxy.grok").is_none());
     }
 
-    /// `launchctl print gui/501/<label>` of a loaded LaunchAgent, shortened.
+    /// `launchctl print gui/501/<label>` of a loaded LaunchAgent, shortened. The `path` line and the
+    /// three environment blocks, in this order, were checked against a real Mac on 2026-12-23.
     fn launchctl_print(path: &str, env: &str) -> String {
         format!(
-            "gui/501/com.teamproxy.claude = {{\n\tactive count = 1\n\tpath = {path}\n\ttype = LaunchAgent\n\
-             \tstate = running\n\n\tprogram = /Users/u/.local/bin/teamproxy\n\targuments = {{\n\t\tclaude\n\t}}\n\n\
+            "gui/501/com.teamproxy.gateway = {{\n\tactive count = 1\n\tpath = {path}\n\ttype = LaunchAgent\n\
+             \tstate = running\n\n\tprogram = /Users/u/.local/bin/teamproxy\n\targuments = {{\n\t\tgateway\n\t}}\n\n\
              \tinherited environment = {{\n\t\tTEAMCLAUDE_CONFIG => /inherited.json\n\t}}\n\n\
-             \tdefault environment = {{\n\t\tPATH => /usr/bin:/bin\n\t}}\n\n\
-             \tenvironment = {{\n{env}\t\tXPC_SERVICE_NAME => com.teamproxy.claude\n\t}}\n\n\tpid = 812\n}}\n"
+             \tdefault environment = {{\n\t\tPATH => /usr/bin:/bin:/usr/sbin:/sbin\n\t}}\n\n\
+             \tenvironment = {{\n\t\tTEAMCLAUDE_PROVIDER => gateway\n{env}\
+             \t\tXPC_SERVICE_NAME => com.teamproxy.gateway\n\t}}\n\n\tpid = 812\n}}\n"
         )
     }
 
     #[test]
     fn the_job_launchd_loaded_says_which_config_it_runs() {
         let print = |path: &str, env: &str| launchd::loaded_job_definition(true, &launchctl_print(path, env), "");
-        let agents = "/Users/u/Library/LaunchAgents/com.teamproxy.claude.plist";
+        let agents = "/Users/u/Library/LaunchAgents/com.teamproxy.gateway.plist";
+        assert_eq!(
+            print(agents, "\t\tTEAMCLAUDE_CONFIG => /Users/u/.config/teamgateway.json\n"),
+            Some(ServiceDefinition::Config("/Users/u/.config/teamgateway.json".into()))
+        );
         assert_eq!(
             print(agents, "\t\tTEAMCLAUDE_CONFIG => /Users/u/my cfg/teamclaude.json\n"),
             Some(ServiceDefinition::Config("/Users/u/my cfg/teamclaude.json".into()))

@@ -1941,6 +1941,43 @@ mod tests {
         }
     }
 
+    /// The hand-written systemd units on the Linux machines name no config (only `ExecStart=`):
+    /// they run their user's default config, so stop and restart go through that service — also
+    /// for `teambuild`, whose config may still have its old file name.
+    #[tokio::test]
+    async fn lifecycle_treats_a_unit_without_a_config_as_the_default_configs_own_service() {
+        for (pool, file) in [
+            (PoolKind::Anthropic, "teamclaude.json"),
+            (PoolKind::Cursor, "teambuild.json"),
+            (PoolKind::Cursor, "teamcursor.json"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let port = reserved_port();
+            let cfg = dir.path().join(file);
+            std::fs::rename(write_config(dir.path(), port, false), &cfg).unwrap();
+            let label = format!("teamproxy.{}", pool.pool_key());
+            let (fake, ops) = fake_ops(Fake {
+                default_config: cfg.clone(),
+                definitions: vec![(label.clone(), ServiceDefinition::DefaultsIn(dir.path().to_path_buf()))],
+                ..Fake::default()
+            });
+            let running = ServiceStatus { label: label.clone(), ..service_status(true, true, true, Some(55)) };
+            *fake.service.lock().unwrap() = Some(running);
+            fake.add_server(55, None);
+            record_state(&cfg, 55, port);
+
+            *fake.start_as.lock().unwrap() = Some((cfg.clone(), 56, port));
+            let launch = ServerLaunch::new("/bin/teamproxy");
+            let r = restart_local_server_with(&ops, pool, &cfg, port, &launch, PATIENT).await.unwrap();
+            assert_eq!(r.plan, RestartPlan::Service(label.clone()), "{file}");
+
+            fake.service.lock().unwrap().as_mut().unwrap().pid = Some(56);
+            let r = stop_local_server_with(&ops, pool, &cfg, port).await.unwrap();
+            assert_eq!(r.service.as_deref(), Some(label.as_str()), "{file}");
+            assert!(!fake.calls().iter().any(|c| c.starts_with("spawn")), "{file}: {:?}", fake.calls());
+        }
+    }
+
     #[tokio::test]
     async fn purge_stops_the_running_server_before_deleting_its_files() {
         let dir = tempfile::tempdir().unwrap();
