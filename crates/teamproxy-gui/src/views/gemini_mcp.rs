@@ -396,6 +396,7 @@ fn relay_line(ui: &GeminiMcpUi) -> (String, Tone) {
         (None, None) if ui.reading => ("확인 중…", Tone::Busy),
         (None, None) => ("아직 확인하지 않음", Tone::Neutral),
         (None, Some(r)) if !r.agy_available => ("agy CLI를 찾지 못했습니다", Tone::Attention),
+        (None, Some(r)) if r.status_error.is_some() => ("상태를 확인하지 못함", Tone::Attention),
         (None, Some(r)) if r.installed && r.enabled => ("설치됨(켜짐)", Tone::Good),
         (None, Some(r)) if r.installed => ("설치됨(꺼짐)", Tone::Attention),
         (None, Some(_)) => ("설치 안 됨", Tone::Neutral),
@@ -1554,6 +1555,13 @@ mod tests {
             err_hint.contains("상태를 확인하지 못했습니다"),
             "unexpected status-error hint: {err_hint}"
         );
+        // The status line says so too, whether or not 「항상 중계」 is on.
+        ui.relay_default = Some(RelaySessionState::default());
+        assert_eq!(
+            card_model(&ui).relay,
+            ("중계 모드(Antigravity): 상태를 확인하지 못함".to_string(), Tone::Attention)
+        );
+        ui.relay_default = Some(RelaySessionState { enabled: true, ..Default::default() });
 
         // 3) installed && !enabled
         ui.relay = Some(sample_relay(true, true, false));

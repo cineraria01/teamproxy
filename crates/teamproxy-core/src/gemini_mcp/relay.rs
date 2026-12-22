@@ -109,10 +109,11 @@ pub fn default_relay_default_path() -> PathBuf {
 
 /// Convert an arbitrary conversation identifier into a filename-safe key.
 ///
-/// Empty or whitespace-only inputs yield `None`. Short ASCII `[A-Za-z0-9_-]` strings (1..=80
-/// bytes) are lowercased as-is; anything else (path separators, dots, whitespace, control
-/// characters, non-ASCII, or strings over 80 bytes) is hashed to `k_<first 32 SHA-256 hex chars>`
-/// so path traversal is impossible.
+/// Empty or whitespace-only inputs yield `None`. Short ASCII `[a-z0-9_-]` strings (1..=80 bytes,
+/// what Antigravity's conversation UUIDs are) stay as they are; anything else (upper case, path
+/// separators, dots, whitespace, control characters, non-ASCII, or strings over 80 bytes) is
+/// hashed to `k_<first 32 SHA-256 hex chars>`, so path traversal is impossible and keys that
+/// differ only in case never share a file, even where file names ignore case.
 pub fn normalize_conversation_key(raw: &str) -> Option<String> {
     let s = raw.trim();
     if s.is_empty() {
@@ -120,9 +121,9 @@ pub fn normalize_conversation_key(raw: &str) -> Option<String> {
     }
     if s.len() <= 80
         && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'))
     {
-        return Some(s.to_ascii_lowercase());
+        return Some(s.to_string());
     }
     let digest = Sha256::digest(s.as_bytes());
     let hex_digest = hex::encode(digest);
@@ -2217,20 +2218,26 @@ pub fn install_with(
 /// When the relay plugin is already installed in Antigravity, regenerate its staged skills from
 /// `models` (pruning removed model shortcuts inside our plugin folder only), validate strictly,
 /// and reinstall in place (preserving the plugin's enabled/disabled state). Returns `Ok(None)`
-/// without writing any files when the plugin is not installed.
+/// without writing any files when the plugin is not installed, and the reason when that could not
+/// be told.
 pub fn refresh_if_installed_with(
     config_dir: &Path,
     exe: &Path,
     runner: &dyn AgyPluginRunner,
     models: &[AccountModelSummary],
 ) -> Result<Option<RelayStatus>> {
+    // A plugin list that could not be read says nothing about being installed: report it.
+    let installed = || match status_with(config_dir, true, Some(runner)) {
+        RelayStatus { status_error: Some(e), .. } => Err(anyhow!(e)),
+        st => Ok(st.installed),
+    };
     // Fast read-only check before creating any lock directory when not installed.
-    if !status_with(config_dir, true, Some(runner)).installed {
+    if !installed()? {
         return Ok(None);
     }
     let _lock = acquire_plugin_op_lock(config_dir)?;
     // Re-check under the shared plugin op lock so a concurrent uninstall is never undone.
-    if !status_with(config_dir, true, Some(runner)).installed {
+    if !installed()? {
         return Ok(None);
     }
     let dir = plugin_dir(config_dir);
@@ -2844,9 +2851,16 @@ mod tests {
         assert_eq!(normalize_conversation_key(""), None);
         assert_eq!(normalize_conversation_key("   \t\n "), None);
         assert_eq!(
-            normalize_conversation_key("  EC33EBF9-0cba_4100  "),
+            normalize_conversation_key("  ec33ebf9-0cba_4100  "),
             Some("ec33ebf9-0cba_4100".to_string())
         );
+        // Keys that differ only in case stay two conversations, on any file system.
+        let keys: std::collections::HashSet<String> = ["TaskA", "taska", "TASKA"]
+            .iter()
+            .map(|k| normalize_conversation_key(k).unwrap())
+            .collect();
+        assert_eq!(keys.len(), 3, "{keys:?}");
+        assert!(keys.iter().all(|k| *k == k.to_ascii_lowercase()), "{keys:?}");
 
         let exact_80 = "a".repeat(80);
         assert_eq!(normalize_conversation_key(&exact_80), Some(exact_80));
@@ -2892,7 +2906,7 @@ mod tests {
             thread: None,
             updated_at_ms: 1_700_000_000_000,
         };
-        let key = write_session_state(&state_dir, "Conv_ABC-1", &state).unwrap();
+        let key = write_session_state(&state_dir, "conv_abc-1", &state).unwrap();
         assert_eq!(key, "conv_abc-1");
 
         let path = session_state_path(&state_dir, &key);
@@ -2901,7 +2915,7 @@ mod tests {
             !PathBuf::from(format!("{}.lock", path.display())).exists(),
             "lock must be released"
         );
-        assert_eq!(read_session_state(&state_dir, "Conv_ABC-1").unwrap(), Some(state));
+        assert_eq!(read_session_state(&state_dir, "conv_abc-1").unwrap(), Some(state));
 
         // Broken JSON is reported as an error.
         let broken = session_state_path(&state_dir, "broken");
@@ -4463,6 +4477,23 @@ mod tests {
     }
 
     #[test]
+    fn refresh_reports_a_failed_plugin_list_instead_of_not_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path();
+        let runner = FakeAgyRunner::new();
+        *runner.installed.lock().unwrap() = true;
+        *runner.list_override.lock().unwrap() = Some(AgyCmdOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: "list exploded".to_string(),
+        });
+        let err = refresh_if_installed_with(cfg, &fake_exe(cfg), &runner, &[]).unwrap_err();
+        assert!(err.to_string().contains("플러그인 목록 조회 실패"), "{err}");
+        assert!(!plugin_dir(cfg).exists(), "nothing staged");
+        assert_eq!(runner.calls().len(), 1, "only the list was asked for");
+    }
+
+    #[test]
     fn plugin_op_lock_serializes_install_uninstall_and_rechecks_refresh() {
         use std::sync::{mpsc, Arc};
         use teamproxy_testkit::{HANG_GUARD, NEVER_HAPPENS};
@@ -5136,7 +5167,7 @@ mod tests {
         )
         .unwrap();
         let (missing_key, cleared_missing, state_missing) =
-            clear_session_thread(cfg, "Fresh_Chat", 200).unwrap();
+            clear_session_thread(cfg, "fresh_chat", 200).unwrap();
         assert_eq!(missing_key, "fresh_chat");
         assert!(!cleared_missing);
         assert!(state_missing.enabled);
@@ -5149,7 +5180,7 @@ mod tests {
         assert!(!state_dir.exists(), "clear must not create state_dir when absent");
 
         let default_turn = json!({
-            "conversationId": "Fresh_Chat",
+            "conversationId": "fresh_chat",
             "invocationNum": 0,
             "lastUserInput": "안녕"
         })
