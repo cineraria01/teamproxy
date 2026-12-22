@@ -1495,7 +1495,7 @@ impl AccountManager {
         };
         let provider = st.accounts[pos].provider;
         let is_oauth = st.accounts[pos].account_type == "oauth";
-        let weekly_was_known = st.weekly_reset_known(pos, now);
+        let place_before = st.place_known(pos, now);
 
         let hdr = |name: &str| {
             headers
@@ -1709,7 +1709,7 @@ impl AccountManager {
         if record_request {
             st.accounts[pos].usage.record_request(now);
         }
-        st.reevaluate_if_weekly_reset_learned(pos, weekly_was_known, now);
+        st.reevaluate_if_place_learned(pos, place_before, now);
     }
 
     /// Fold authoritative Codex `/wham/usage` payload into quota state.
@@ -1719,7 +1719,7 @@ impl AccountManager {
         let Some(pos) = st.index_of_id(account_id) else {
             return false;
         };
-        let weekly_was_known = st.weekly_reset_known(pos, now);
+        let place_before = st.place_known(pos, now);
         let q = &mut st.accounts[pos].quota;
         q.codex_usage_at = Some(now);
         q.codex_reset_credits = parse_codex_reset_credits_available(payload);
@@ -1788,7 +1788,7 @@ impl AccountManager {
                 }
             }
         }
-        st.reevaluate_if_weekly_reset_learned(pos, weekly_was_known, now);
+        st.reevaluate_if_place_learned(pos, place_before, now);
         if applied {
             // The authoritative reading may have pushed the current account over its limit, or
             // freed another one: move the current pick off an unusable account now (the
@@ -4225,17 +4225,20 @@ impl ManagerState {
             || q.requests_limit.is_some()
     }
 
-    /// Whether the end of the account's current week, which places it in the order, is known.
-    /// A week that has ended is not, whether it was swept yet or not.
-    fn weekly_reset_known(&self, pos: usize, now: i64) -> bool {
-        self.weekly_reset_time(&self.accounts[pos], None, now) != i64::MAX
+    /// What is known of the account's place in the order: whether it is measured at all, and
+    /// whether the end of its current week is known (not once that week ended, swept or not).
+    fn place_known(&self, pos: usize, now: i64) -> [bool; 2] {
+        let a = &self.accounts[pos];
+        [self.is_measured(a), self.weekly_reset_time(a, None, now) != i64::MAX]
     }
 
-    /// A reading just told when the account's week ends, for the first time or for the week after
-    /// the one that ended (`was_known` is [`Self::weekly_reset_known`] ahead of it): the next
-    /// request re-evaluates instead of waiting out `reeval_interval_ms`.
-    fn reevaluate_if_weekly_reset_learned(&mut self, pos: usize, was_known: bool, now: i64) {
-        if !was_known && self.weekly_reset_known(pos, now) {
+    /// A reading just told either of those (`before` is [`Self::place_known`] ahead of it): the
+    /// next request re-evaluates instead of waiting out `reeval_interval_ms`. The week covers a
+    /// rollover on an account that never looked unmeasured; the measurement covers accounts that
+    /// have no week (API keys).
+    fn reevaluate_if_place_learned(&mut self, pos: usize, before: [bool; 2], now: i64) {
+        let after = self.place_known(pos, now);
+        if before.iter().zip(after).any(|(&was, is)| !was && is) {
             self.last_eval_at = 0;
         }
     }
@@ -5865,6 +5868,26 @@ mod tests {
         assert_eq!(pick(&am), "other");
     }
 
+    /// An API key has no week: its first reading (token limits) re-evaluates all the same, so the
+    /// pool does not stay on the key it just measured.
+    #[test]
+    fn a_measured_api_key_hands_back_to_the_login_on_the_next_request() {
+        let am = claude_pool(&["login", "key"]);
+        measure_weekly(&am, "login", 5);
+        {
+            let mut st = am.state.lock().unwrap();
+            st.accounts[1].account_type = "apikey".to_string();
+            st.last_eval_at = now_ms();
+        }
+        assert_eq!(pick(&am), "key", "one request measures it");
+        let mut h = HeaderMap::new();
+        h.insert("anthropic-ratelimit-tokens-limit", "1000".parse().unwrap());
+        h.insert("anthropic-ratelimit-tokens-remaining", "900".parse().unwrap());
+        h.insert("anthropic-ratelimit-tokens-reset", iso_from_ms(now_ms() + 60_000).parse().unwrap());
+        am.update_quota(id_of(&am, "key"), &h, Some(200));
+        assert_eq!([pick(&am), pick(&am)], ["login", "login"]);
+    }
+
     /// A reading of the same week (its reset drifting by a second) starts no re-evaluation.
     #[test]
     fn another_reading_of_the_same_week_waits_for_the_interval() {
@@ -5886,10 +5909,14 @@ mod tests {
             let am = pool_with_a_lapsed_week();
             {
                 let mut st = am.state.lock().unwrap();
-                st.accounts[1].quota.unified5h = Some(if reset_5h.is_some() { 0.1 } else { 0.0 });
-                st.accounts[1].quota.unified5h_reset = reset_5h;
+                let q = &mut st.accounts[1].quota;
+                q.session_window_stated = Some(true);
+                q.unified5h = Some(if reset_5h.is_some() { 0.1 } else { 0.0 });
+                q.unified5h_reset = reset_5h;
             }
             assert_eq!(pick(&am), "other", "{reset_5h:?}: one request measures the new week");
+            let q = am.account_quota(id_of(&am, "other")).unwrap();
+            assert!(q.unified5h.is_some() && q.unified7d.is_none(), "only the week lapsed: {q:?}");
             measure_weekly(&am, "other", 7);
             assert_eq!(pick(&am), "late", "{reset_5h:?}: and the order follows at once");
         }
