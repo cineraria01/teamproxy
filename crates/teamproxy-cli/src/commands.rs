@@ -6377,8 +6377,8 @@ fn self_update_help() -> String {
          안에) 적용됩니다. 실행 중인 서버나 앱이 없으면 저절로 받지 않습니다.\n\
          {DISABLE_AUTO_UPDATE_ENV}=1이면 설정과 관계없이 실행하지 않습니다.\n\
            --json    {{\"autoUpdate\":bool,\"disabledByEnv\":bool,\"path\":\"…\",\"supported\":bool,\n\
-                     \"unsupportedReason\":\"…\"|null,\"checksRunning\":bool,\n\
-                     \"checkers\":[{{\"name\":\"claude\"|\"app\"|…,\"pid\":n}}],\"serversNotChecking\":[\"…\"]}}"
+                     \"unsupportedReason\":\"…\"|null,\"checksRunning\":bool|null(알 수 없음),\n\
+                     \"checkers\":[{{\"name\":\"claude\"|\"app\"|…,\"pid\":n}}],\"serversUnconfirmed\":[\"…\"]}}"
     )
 }
 
@@ -6395,9 +6395,10 @@ pub fn self_update_auto_at(path: &Path, mode: &str, disabled_by_env: bool) -> Re
 
 /// What carries out the setting on this machine right now, merged into [`self_update_auto_at`]'s
 /// object: `checkers` are the running servers / app that check by themselves, `servers` every
-/// verified pool server, `target` this CLI's own install. A server that is not a checker is an
-/// older build that was started with auto-update off, or one that never checks (environment
-/// switch, dev build).
+/// verified pool server, `target` this CLI's own install. A server that announced nothing is
+/// `serversUnconfirmed`: builds up to 2.0.44 never announce themselves (one started with the
+/// setting on does check), and one that never checks (environment switch, dev build) does not
+/// either. While such servers are all there is, `checksRunning` is `null`: it cannot be told.
 pub fn self_update_auto_runtime_json(
     enabled: bool,
     checkers: &[UpdateChecker],
@@ -6405,17 +6406,21 @@ pub fn self_update_auto_runtime_json(
     target: &SelfUpdateTarget,
 ) -> Value {
     let unsupported = unsupported_install_message(target);
-    let not_checking: Vec<&str> = servers
+    let unconfirmed: Vec<&str> = servers
         .iter()
         .filter(|(_, pid)| !checkers.iter().any(|c| c.pid == *pid))
         .map(|(pool, _)| pool.pool_key())
         .collect();
+    let checks_running = match (enabled, checkers.is_empty()) {
+        (true, true) if !unconfirmed.is_empty() => None,
+        (enabled, none) => Some(enabled && !none),
+    };
     json!({
         "supported": unsupported.is_none(),
         "unsupportedReason": unsupported,
-        "checksRunning": enabled && !checkers.is_empty(),
+        "checksRunning": checks_running,
         "checkers": checkers.iter().map(|c| json!({ "name": c.name, "pid": c.pid })).collect::<Vec<_>>(),
-        "serversNotChecking": not_checking,
+        "serversUnconfirmed": unconfirmed,
     })
 }
 
@@ -6451,18 +6456,23 @@ pub fn self_update_auto_lines(v: &Value, mode: &str) -> Vec<String> {
     };
     let unsupported = v["unsupportedReason"].as_str();
     let mut out = Vec::new();
-    if on && v["checksRunning"].as_bool() == Some(false) {
+    let unconfirmed = names("serversUnconfirmed");
+    if on && v["checksRunning"].is_null() && !unconfirmed.is_empty() {
+        out.push(format!(
+            "자동 업데이트: 켜짐 — 다만 떠 있는 서버({})가 업데이트를 확인하는지는 알 수 없습니다.",
+            unconfirmed.join(", ")
+        ));
+        out.push(format!(
+            "옛 버전(2.0.44까지) 서버는 확인 여부를 알리지 않습니다. '<풀> restart' 뒤에 다시 보면 알 수 있습니다 \
+             ({DISABLE_AUTO_UPDATE_ENV}로 막혔거나 교체할 수 없는 설치의 서버는 확인하지 않습니다)."
+        ));
+    } else if on && v["checksRunning"].as_bool() == Some(false) {
         let by_hand = if unsupported.is_none() { " `teamproxy self-update`로 받으세요" } else { "" };
         out.push(format!(
             "자동 업데이트: 켜짐 — 다만 지금 확인을 돌릴 서버·앱이 없어 저절로 받지 않습니다.{by_hand}"
         ));
-        let idle = names("serversNotChecking");
-        if !idle.is_empty() {
-            out.push(format!(
-                "떠 있는 서버({})는 업데이트를 확인하지 않습니다 — 옛 버전이면 '<풀> restart' 뒤부터 확인합니다 \
-                 ({DISABLE_AUTO_UPDATE_ENV}로 막혔거나 교체할 수 없는 설치면 확인하지 않습니다).",
-                idle.join(", ")
-            ));
+        if unsupported.is_none() {
+            out.push("옛 버전(2.0.44까지) 앱은 떠 있어도 여기에 나오지 않습니다. 다시 시작하면 나옵니다.".to_string());
         }
     } else {
         out.push(format!("자동 업데이트: {}", if on { "켜짐" } else { "꺼짐" }));
@@ -7911,7 +7921,7 @@ mod tests {
             json!({
                 "autoUpdate": true, "disabledByEnv": false, "path": "/x/teamproxy-gui.json",
                 "supported": true, "unsupportedReason": null, "checksRunning": false,
-                "checkers": [], "serversNotChecking": [],
+                "checkers": [], "serversUnconfirmed": [],
             }),
             "the first three keys are the old contract"
         );
@@ -7920,23 +7930,31 @@ mod tests {
                 self_update_auto_lines(&none, mode),
                 [
                     "자동 업데이트: 켜짐 — 다만 지금 확인을 돌릴 서버·앱이 없어 저절로 받지 않습니다. `teamproxy self-update`로 받으세요",
+                    "옛 버전(2.0.44까지) 앱은 떠 있어도 여기에 나오지 않습니다. 다시 시작하면 나옵니다.",
                     "설정 파일: /x/teamproxy-gui.json",
                 ],
                 "{mode}"
             );
         }
 
-        // A server that runs but keeps no schedule (older build started with the setting off).
+        // A server up to 2.0.44 never announces itself, although one started with the setting on
+        // does check: neither "checks" nor "does not check" may be claimed about it.
         let old = auto_view(true, &[], &[(PoolKind::Grok, 7)], &installed);
-        assert_eq!((&old["checksRunning"], &old["serversNotChecking"]), (&json!(false), &json!(["grok"])));
-        let lines = self_update_auto_lines(&old, "status");
-        assert!(lines[0].contains("저절로 받지 않습니다") && lines[1].contains("(grok)"), "{lines:?}");
+        assert_eq!((&old["checksRunning"], &old["serversUnconfirmed"]), (&json!(null), &json!(["grok"])));
+        for mode in ["status", "on"] {
+            let lines = self_update_auto_lines(&old, mode);
+            assert!(lines[0].starts_with("자동 업데이트: 켜짐") && lines[0].contains("알 수 없습니다"), "{lines:?}");
+            assert!(lines[0].contains("(grok)") && lines[1].contains("restart"), "{lines:?}");
+            let text = lines.join("\n");
+            assert!(!text.contains("없어 저절로 받지 않습니다") && !text.contains("(grok)는 업데이트를 확인하지"), "{text}");
+        }
+        assert_eq!(auto_view(false, &[], &[(PoolKind::Grok, 7)], &installed)["checksRunning"], false);
 
         // A checking server or the app: plainly on, and they are named.
         let live = auto_view(true, &[("claude", 3), ("app", 4)], &[(PoolKind::Anthropic, 3), (PoolKind::Grok, 7)], &installed);
         assert_eq!(live["checksRunning"], true);
         assert_eq!(live["checkers"], json!([{"name": "claude", "pid": 3}, {"name": "app", "pid": 4}]));
-        assert_eq!(live["serversNotChecking"], json!(["grok"]));
+        assert_eq!(live["serversUnconfirmed"], json!(["grok"]));
         let lines = self_update_auto_lines(&live, "on");
         assert_eq!(lines[0], "자동 업데이트: 켜짐");
         assert!(lines[1].contains("다음 확인부터") && !lines[1].contains("다시 시작"), "{lines:?}");
@@ -7962,7 +7980,7 @@ mod tests {
         let target = SelfUpdateTarget::LinuxStaticCli { bin_path: "/opt/tp/teamproxy".into(), arch: "x64".into() };
         // An empty config dir names no server; no state file names no checker.
         let v = self_update_auto_runtime(true, state.clone(), dir.path(), &target).await;
-        assert_eq!((&v["checksRunning"], &v["serversNotChecking"]), (&json!(false), &json!([])));
+        assert_eq!((&v["checksRunning"], &v["serversUnconfirmed"]), (&json!(false), &json!([])));
 
         let gate = teamproxy_core::auto_update::AutoUpdateGate {
             prefs: dir.path().join("teamproxy-gui.json"),

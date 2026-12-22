@@ -36,10 +36,12 @@ const HTTP_SYNC_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How long a stopped server gets before it may be killed, whoever stops it: its request drain
 /// plus the time [`crate::ProxyHandle::shutdown`] takes to bring rotated tokens to disk. A kill
-/// inside this window can log accounts out. Every Unix stop uses this one value: `stop`,
-/// `restart` (daemon, OS service or supervised), a daemon that never became ready, and the
-/// `ExitTimeOut` of the launchd plist (systemd's default of 90s is longer). A server that ends
-/// sooner is never waited for.
+/// inside this window can log accounts out. Every Unix stop teamproxy itself times uses this one
+/// value: `stop`, `restart` (daemon, OS service or supervised), a daemon that never became ready,
+/// and the `ExitTimeOut` of the launchd plist (systemd's default of 90s is longer). A server that
+/// ends sooner is never waited for. Where launchd does the stopping it follows the loaded plist
+/// instead (20s without `ExitTimeOut`): a legacy `com.hyeongsu.team*` agent, and `stop` of a
+/// service whose plist predates that key.
 pub const SERVER_STOP_GRACE: Duration =
     UPGRADE_DRAIN_TIMEOUT.saturating_add(crate::proxy::TOKEN_SAVE_SHUTDOWN_WAIT);
 
