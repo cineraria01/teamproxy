@@ -18,9 +18,9 @@
 //! marker only when probing returns `None`), and what this loop already installed.
 //!
 //! After a swap this task stops or restarts no server, not even the other pools: every server
-//! (this one included) notices the swap itself through its `BinaryUpgradeWatcher` (marker +
-//! fingerprint) and hands over the way its own supervision allows, or holds with
-//! `pendingUpgrade`. Restarting other pools from here would turn supervised ones (an hc
+//! (this one included) notices the swap itself through its `BinaryUpgradeWatcher` (fingerprint +
+//! the new file's own `--version`) and hands over the way its own supervision allows, or holds
+//! with `pendingUpgrade`. Restarting other pools from here would turn supervised ones (an hc
 //! terminal, a launch agent) into unsupervised daemons.
 
 use std::future::Future;

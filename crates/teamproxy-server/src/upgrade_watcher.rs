@@ -1,21 +1,26 @@
 //! Graceful drain-and-restart after a binary update (v2.0.21): a running server notices the
 //! swapped binary, waits until it is idle, drains and hands over to the new binary.
 //!
-//! Detection (checked every [`UPGRADE_POLL_INTERVAL`] once [`UPGRADE_MIN_UPTIME`] has passed):
-//! the applied marker (`self-update-applied.json`) names a version newer than this build, the
-//! binary this process was started from has a different [`FileFingerprint`] than at start, and
-//! that binary itself reports a newer `--version`. A changed binary without a newer marker
-//! (a dev rebuild, a hand copy) and a newer marker for another install (fingerprint unchanged)
-//! are both ignored; a binary that failed the version check is never retried with the same
-//! fingerprint, so nothing can restart in a loop.
+//! Detection (checked every [`UPGRADE_POLL_INTERVAL`] once [`UPGRADE_MIN_UPTIME`] has passed) has
+//! one ground, whoever swapped the file (our updater, Suya Apps, a package manager, a hand copy):
+//! the binary this process was started from has a different [`FileFingerprint`] than at start and
+//! itself reports a newer `--version`. It is asked only once two checks in a row saw the same
+//! fingerprint, so a copy or bundle swap still under way is left alone. The applied marker
+//! (`self-update-applied.json`) is only a hint: naming a version newer than this build, it says
+//! our updater's swap is over, and that one wait is skipped.
 //!
-//! Once detected, `pendingUpgrade` is shown and the server waits for [`UPGRADE_IDLE_STABLE`] of
+//! The answer is remembered per fingerprint. A file that says the same version (a rebuild), an
+//! older one or nothing usable is ignored and not asked again — unless a newer marker appears
+//! that was not there when it was asked — so nothing can restart in a loop.
+//!
+//! Once detected, `pendingUpgrade` is shown (and withdrawn when the file this process runs is
+//! back, or one that says it is no newer) and the server waits for [`UPGRADE_IDLE_STABLE`] of
 //! continuous idleness, then the caller drains and hands over per [`plan_handover`]. Who would
 //! bring the server back is read from explicit evidence only ([`supervision_from_env`]: never
 //! `HC_TERMINAL_ID`); without it the server holds and shows `pendingUpgrade`. This watcher is
 //! the only hand-over path: the headless auto-update task restarts no server itself.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,7 +33,7 @@ use teamproxy_core::updater::is_newer_version;
 use teamproxy_platform::{file_fingerprint, FileFingerprint, SelfUpdateTarget, ServiceConfig};
 use tokio::time::Instant;
 
-/// How often the marker and the binary on disk are checked.
+/// How often the binary on disk is checked.
 pub const UPGRADE_POLL_INTERVAL: Duration = Duration::from_secs(15);
 /// No upgrade is acted on before the server has run this long (a fresh restart settles first).
 pub const UPGRADE_MIN_UPTIME: Duration = Duration::from_secs(15);
@@ -278,15 +283,32 @@ impl UpgradeWatcherConfig {
 /// `<binary> --version` → the version it reports (`None` = not a usable teamproxy binary).
 pub type VersionProbe = Arc<dyn Fn(&Path) -> Option<String> + Send + Sync>;
 
-type Candidate = (FileFingerprint, String);
+/// What a changed file said when it was asked for its version.
+struct Answer {
+    /// The version it reported (`None` = nothing usable, or it failed the pre-shutdown probe).
+    version: Option<String>,
+    /// The newer version the applied marker named at that moment.
+    marker: Option<String>,
+}
+
+/// What one check found at the launch path.
+enum OnDisk {
+    /// A changed file that reports this newer version: the only ground for a hand-over.
+    Newer(String),
+    /// The file this process was started from, or one that reports no newer version.
+    NotNewer,
+    /// Missing, still changing, unusable, or too early to tell.
+    Unknown,
+}
 
 pub struct BinaryUpgradeWatcher {
     cfg: UpgradeWatcherConfig,
     initial: Option<FileFingerprint>,
     started: Instant,
     probe: VersionProbe,
-    verified: Option<(Candidate, String)>,
-    rejected: HashSet<Candidate>,
+    /// Fingerprint at the previous check.
+    last_seen: Option<FileFingerprint>,
+    answers: HashMap<FileFingerprint, Answer>,
     announced_version: Option<String>,
 }
 
@@ -298,8 +320,8 @@ impl BinaryUpgradeWatcher {
             cfg,
             started: Instant::now(),
             probe: Arc::new(probe_binary_version),
-            verified: None,
-            rejected: HashSet::new(),
+            last_seen: None,
+            answers: HashMap::new(),
             announced_version: None,
         }
     }
@@ -313,52 +335,63 @@ impl BinaryUpgradeWatcher {
         self
     }
 
-    /// Mark the last verified `(fingerprint, marker)` candidate as unusable (e.g. a pre-shutdown
-    /// probe failed) so the server stays up with `pendingUpgrade` intact and does not retry the
-    /// same broken binary, while still detecting a later valid replacement.
+    /// Mark the file that was last reported as an upgrade as unusable (e.g. a pre-shutdown probe
+    /// failed) so the server stays up with `pendingUpgrade` intact and does not retry the same
+    /// broken binary, while still detecting a later valid replacement.
     pub fn reject_current_verified(&mut self) {
-        if let Some((candidate, _)) = self.verified.take() {
-            self.rejected.insert(candidate);
+        if let Some(answer) = self.last_seen.and_then(|fp| self.answers.get_mut(&fp)) {
+            answer.version = None;
         }
     }
 
     /// One detection pass: the newer version a verified swapped binary reports, if any.
     pub async fn check(&mut self) -> Option<String> {
+        match self.inspect().await {
+            OnDisk::Newer(version) => Some(version),
+            OnDisk::NotNewer | OnDisk::Unknown => None,
+        }
+    }
+
+    fn is_newer(&self, version: &str) -> bool {
+        is_newer_version(&self.cfg.current_version, version)
+    }
+
+    async fn inspect(&mut self) -> OnDisk {
         if self.started.elapsed() < self.cfg.min_uptime {
-            return None;
+            return OnDisk::Unknown;
         }
-        let marker = read_applied_marker_at(&self.cfg.marker_path)?;
-        if !is_newer_version(&self.cfg.current_version, &marker.to) {
-            return None;
+        let seen = file_fingerprint(&self.cfg.launch_exe);
+        let settled = std::mem::replace(&mut self.last_seen, seen) == seen;
+        let Some(fp) = seen else {
+            return OnDisk::Unknown;
+        };
+        if seen == self.initial {
+            return OnDisk::NotNewer;
         }
-        let fp = file_fingerprint(&self.cfg.launch_exe)?;
-        if Some(fp) == self.initial {
-            return None;
-        }
-        let key: Candidate = (fp, marker.to);
-        if self.rejected.contains(&key) {
-            return None;
-        }
-        if let Some((seen, version)) = &self.verified {
-            if *seen == key {
-                return Some(version.clone());
+        let marker = read_applied_marker_at(&self.cfg.marker_path).map(|m| m.to).filter(|to| self.is_newer(to));
+        let ask = match self.answers.get(&fp) {
+            None => settled || marker.is_some(),
+            Some(answer) => {
+                !answer.version.as_deref().is_some_and(|v| self.is_newer(v))
+                    && marker.is_some()
+                    && marker != answer.marker
             }
-        }
-        let (probe, exe) = (self.probe.clone(), self.cfg.launch_exe.clone());
-        let reported = tokio::task::spawn_blocking(move || probe(&exe)).await.ok().flatten();
-        match reported.filter(|v| is_newer_version(&self.cfg.current_version, v)) {
-            Some(version) => {
-                self.verified = Some((key, version.clone()));
-                Some(version)
-            }
-            None => {
+        };
+        if ask {
+            let (probe, exe) = (self.probe.clone(), self.cfg.launch_exe.clone());
+            let version = tokio::task::spawn_blocking(move || probe(&exe)).await.ok().flatten();
+            if !version.as_deref().is_some_and(|v| self.is_newer(v)) {
                 tracing::warn!(
                     "[upgrade] 새 실행 파일({})이 새 판으로 확인되지 않아 이 파일로는 재기동하지 않습니다",
                     self.cfg.launch_exe.display()
                 );
-                self.rejected.insert(key);
-                None
             }
+            self.answers.insert(fp, Answer { version, marker });
+        }
+        match self.answers.get(&fp).and_then(|a| a.version.as_deref()) {
+            Some(v) if self.is_newer(v) => OnDisk::Newer(v.to_string()),
+            Some(_) => OnDisk::NotNewer,
+            None => OnDisk::Unknown,
         }
     }
 
@@ -366,8 +399,8 @@ impl BinaryUpgradeWatcher {
     /// `idle_stable`, **without** arming draining yet. Callers that run a pre-shutdown binary
     /// probe should call this first, verify the binary while the server keeps accepting requests,
     /// and only then call `host.try_begin_upgrade_drain()` (looping back here if a request raced
-    /// in). While `hold` is set, never resolves but keeps polling `check()` so subsequent binary
-    /// swaps refresh `pendingUpgrade` (logging once per version change).
+    /// in). While `hold` is set, never resolves but keeps checking so subsequent binary swaps
+    /// refresh `pendingUpgrade` (logging once per version change).
     pub async fn wait_until_idle_ready(&mut self, host: &dyn UpgradeHost) -> String {
         let sample = (self.cfg.idle_stable / 4).clamp(Duration::from_millis(10), Duration::from_millis(250));
         let mut detected: Option<String> = None;
@@ -378,7 +411,13 @@ impl BinaryUpgradeWatcher {
                 || last_check.is_none_or(|t| t.elapsed() >= self.cfg.poll_interval);
             if should_check {
                 last_check = Some(Instant::now());
-                if let Some(version) = self.check().await {
+                let on_disk = self.inspect().await;
+                if matches!(on_disk, OnDisk::NotNewer) && self.announced_version.take().is_some() {
+                    host.set_pending_upgrade(None);
+                    tracing::info!("[upgrade] 실행 파일이 새 판이 아닌 것으로 돌아와 대기 중인 전환을 거둡니다");
+                }
+                detected = None;
+                if let OnDisk::Newer(version) = on_disk {
                     if self.announced_version.as_deref() != Some(version.as_str()) {
                         host.set_pending_upgrade(Some(version.clone()));
                         if let Some(reason) = self.cfg.hold.as_deref() {
@@ -409,6 +448,7 @@ impl BinaryUpgradeWatcher {
                 }
                 tokio::time::sleep(sample).await;
             } else {
+                idle_since = None;
                 tokio::time::sleep(self.cfg.poll_interval).await;
             }
         }
@@ -575,6 +615,16 @@ mod tests {
             }))
         }
 
+        /// A watcher whose fake `--version` probe answers what the file itself contains.
+        fn answering_watcher(&self, cfg: UpgradeWatcherConfig) -> BinaryUpgradeWatcher {
+            let count = self.probes.clone();
+            BinaryUpgradeWatcher::new(cfg).with_version_probe(Arc::new(move |exe| {
+                count.fetch_add(1, Ordering::SeqCst);
+                let said = std::fs::read_to_string(exe).ok()?;
+                said.starts_with(|c: char| c.is_ascii_digit()).then(|| said.trim().to_string())
+            }))
+        }
+
         fn mark(&self, to: &str) {
             let m = SelfUpdateAppliedMarker { from: CURRENT.into(), to: to.into(), applied_at_ms: 1, replaced: vec![] };
             write_applied_marker_at(&self.marker, &m).unwrap();
@@ -632,25 +682,165 @@ mod tests {
         assert_eq!(fx.probes.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
-    async fn same_or_older_marker_is_ignored() {
-        let fx = Fixture::new();
-        let mut w = fx.watcher(fx.cfg(Duration::ZERO), Some("2.0.22"));
-        fx.swap_binary(b"rebuilt");
-        for to in [CURRENT, "2.0.20", "garbage"] {
-            fx.mark(to);
-            assert_eq!(w.check().await, None, "{to}");
+    /// 2026-12-23: Suya Apps swapped the app bundle to 2.0.45 while the marker still named 2.0.44,
+    /// the version already running, and no server ever noticed. The marker is not a condition.
+    #[tokio::test(start_paused = true)]
+    async fn a_swap_nobody_marked_is_detected_and_handed_over() {
+        for stale_marker in [None, Some("2.0.20"), Some(CURRENT), Some("garbage")] {
+            let fx = Fixture::new();
+            if let Some(to) = stale_marker {
+                fx.mark(to);
+            }
+            let mut w = fx.answering_watcher(fx.cfg(Duration::ZERO));
+            fx.swap_binary(b"2.0.22");
+            let host = FakeHost::new(0);
+            let v = within("the unmarked upgrade", w.wait_until_idle_upgrade(host.as_ref())).await;
+            assert_eq!(v, "2.0.22", "{stale_marker:?}");
+            assert_eq!(host.pending.lock().unwrap().as_deref(), Some("2.0.22"));
+            assert_eq!(fx.probes.load(Ordering::SeqCst), 1, "{stale_marker:?}: asked once, then cached");
         }
-        assert_eq!(fx.probes.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
-    async fn changed_binary_without_a_marker_does_not_restart() {
+    async fn an_unmarked_swap_waits_for_two_equal_checks_and_a_marked_one_does_not() {
         let fx = Fixture::new();
-        let mut w = fx.watcher(fx.cfg(Duration::ZERO), Some("2.0.22"));
-        fx.swap_binary(b"dev rebuild");
-        assert_eq!(w.check().await, None);
+        let mut w = fx.answering_watcher(fx.cfg(Duration::ZERO));
+        assert_eq!(w.check().await, None, "untouched");
+        fx.swap_binary(b"2.0.22");
+        assert_eq!(w.check().await, None, "seen once: it may still be changing");
         assert_eq!(fx.probes.load(Ordering::SeqCst), 0);
+        for _ in 0..3 {
+            assert_eq!(w.check().await.as_deref(), Some("2.0.22"));
+        }
+        assert_eq!(fx.probes.load(Ordering::SeqCst), 1);
+
+        let fx = Fixture::new();
+        let mut w = fx.answering_watcher(fx.cfg(Duration::ZERO));
+        fx.mark("2.0.22");
+        fx.swap_binary(b"2.0.22");
+        assert_eq!(w.check().await.as_deref(), Some("2.0.22"), "the marker says the swap is over");
+        assert_eq!(fx.probes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_file_still_being_replaced_is_not_asked() {
+        let fx = Fixture::new();
+        let mut w = fx.answering_watcher(fx.cfg(Duration::ZERO));
+        // An in-place copy grows between checks, with a moment where the path is gone.
+        for content in [b"2".as_slice(), b"2.", b"2.0", b"2.0.2"] {
+            std::fs::write(&fx.exe, content).unwrap();
+            assert_eq!(w.check().await, None);
+        }
+        let aside = fx.dir.path().join("aside");
+        std::fs::rename(&fx.exe, &aside).unwrap();
+        for _ in 0..2 {
+            assert_eq!(w.check().await, None, "no file to ask");
+        }
+        std::fs::rename(&aside, &fx.exe).unwrap();
+        assert_eq!(w.check().await, None, "back, but seen only once since");
+        std::fs::write(&fx.exe, b"2.0.22").unwrap();
+        assert_eq!(w.check().await, None);
+        assert_eq!(fx.probes.load(Ordering::SeqCst), 0, "never asked while it kept changing");
+        assert_eq!(w.check().await.as_deref(), Some("2.0.22"));
+        assert_eq!(fx.probes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unmarked_rebuild_older_or_unusable_file_is_asked_once_and_ignored() {
+        for content in [CURRENT, "2.0.20", "garbage"] {
+            let fx = Fixture::new();
+            let mut w = fx.answering_watcher(fx.cfg(Duration::ZERO));
+            fx.swap_binary(content.as_bytes());
+            for _ in 0..5 {
+                assert_eq!(w.check().await, None, "{content}");
+            }
+            assert_eq!(fx.probes.load(Ordering::SeqCst), 1, "{content}: never asked again");
+            // The next file at the path is a new question.
+            fx.swap_binary(b"2.0.22 ");
+            assert_eq!(w.check().await, None, "{content}");
+            assert_eq!(w.check().await.as_deref(), Some("2.0.22"), "{content}");
+            assert_eq!(fx.probes.load(Ordering::SeqCst), 2, "{content}");
+        }
+    }
+
+    /// The real probe on a file that cannot be run: ignored without asking again, until our
+    /// updater's marker says a swap to a newer version finished there (one more question).
+    #[tokio::test]
+    async fn an_unrunnable_file_is_asked_again_only_when_a_newer_marker_appears() {
+        let fx = Fixture::new();
+        let count = fx.probes.clone();
+        let mut w = BinaryUpgradeWatcher::new(fx.cfg(Duration::ZERO)).with_version_probe(Arc::new(move |exe| {
+            count.fetch_add(1, Ordering::SeqCst);
+            probe_binary_version(exe)
+        }));
+        fx.swap_binary(b"not a program");
+        for _ in 0..5 {
+            assert_eq!(w.check().await, None);
+        }
+        assert_eq!(fx.probes.load(Ordering::SeqCst), 1);
+        fx.mark("2.0.22");
+        for _ in 0..3 {
+            assert_eq!(w.check().await, None);
+        }
+        assert_eq!(fx.probes.load(Ordering::SeqCst), 2);
+        std::fs::remove_file(&fx.marker).unwrap();
+        assert_eq!(w.check().await, None);
+        assert_eq!(fx.probes.load(Ordering::SeqCst), 2, "a marker going away is no new evidence");
+    }
+
+    /// `pendingUpgrade` says what waits on disk: it goes away when the old file is moved back and
+    /// when an older build is installed over the new one, and returns with the new file.
+    #[tokio::test]
+    async fn pending_upgrade_is_withdrawn_when_the_old_version_is_back() {
+        let fx = Fixture::new();
+        let mut cfg = fx.cfg(Duration::ZERO);
+        cfg.hold = Some("test".into());
+        let mut w = fx.answering_watcher(cfg);
+        let (old, new) = (fx.dir.path().join("old"), fx.dir.path().join("new"));
+        std::fs::rename(&fx.exe, &old).unwrap();
+        fx.swap_binary(b"2.0.22");
+        let host = FakeHost::new(0);
+        let h = host.clone();
+        let task = tokio::spawn(async move { w.wait_until_idle_upgrade(h.as_ref()).await });
+        let shows = |want: Option<&'static str>| {
+            let host = host.clone();
+            move || host.pending.lock().unwrap().as_deref() == want
+        };
+        wait_until("the pending upgrade", shows(Some("2.0.22"))).await;
+
+        std::fs::rename(&fx.exe, &new).unwrap();
+        std::fs::rename(&old, &fx.exe).unwrap();
+        wait_until("nothing pending once the old file is back", shows(None)).await;
+        assert_eq!(fx.probes.load(Ordering::SeqCst), 1, "the file it runs is never asked");
+
+        std::fs::rename(&fx.exe, &old).unwrap();
+        std::fs::rename(&new, &fx.exe).unwrap();
+        wait_until("pending again with the same new file", shows(Some("2.0.22"))).await;
+        assert_eq!(fx.probes.load(Ordering::SeqCst), 1, "its answer is remembered");
+
+        fx.swap_binary(b"2.0.20");
+        wait_until("nothing pending after a downgrade", shows(None)).await;
+        assert_eq!(fx.probes.load(Ordering::SeqCst), 2);
+        assert_eq!(host.pending_updates.load(Ordering::SeqCst), 4, "one update per change");
+        never_finishes("a held restart", task).await;
+    }
+
+    /// The verified file is replaced again before the server goes idle: it must not hand over to
+    /// whatever is there now on the strength of the earlier answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_file_replaced_after_verification_is_not_handed_over_to() {
+        let fx = Fixture::new();
+        let mut w = fx.answering_watcher(fx.cfg(Duration::ZERO));
+        fx.swap_binary(b"2.0.22");
+        let host = FakeHost::new(1);
+        let h = host.clone();
+        let task = tokio::spawn(async move { w.wait_until_idle_upgrade(h.as_ref()).await });
+        wait_until("the pending upgrade", || host.pending.lock().unwrap().is_some()).await;
+        fx.swap_binary(b"half of the next build");
+        host.active.store(0, Ordering::Release);
+        never_finishes("a hand-over to an unusable file", task).await;
+        assert_eq!(host.drain_attempts.load(Ordering::SeqCst), 0);
+        assert_eq!(host.pending.lock().unwrap().as_deref(), Some("2.0.22"), "an unusable file keeps the notice");
     }
 
     #[tokio::test]
