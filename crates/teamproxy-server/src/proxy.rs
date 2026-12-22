@@ -1550,7 +1550,7 @@ where
         let conn_id = conn_id.clone();
         async move { Ok::<_, Infallible>(handle_http_request(req, peer, &conn_id, shared).await) }
     });
-    let _ = hyper::server::conn::http1::Builder::new()
+    let _ = crate::http1_server()
         .keep_alive(true)
         .serve_connection(io, svc)
         .await;

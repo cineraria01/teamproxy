@@ -815,7 +815,7 @@ pub async fn start_remote_relay_tracked(
                             )
                         }
                     });
-                    let conn = hyper::server::conn::http1::Builder::new()
+                    let conn = crate::http1_server()
                         .serve_connection(io, svc);
                     tokio::pin!(conn);
                     tokio::select! {

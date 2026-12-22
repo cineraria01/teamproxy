@@ -22,6 +22,21 @@ use tokio::sync::watch;
 const ACCEPT_BACKOFF_INITIAL: Duration = Duration::from_millis(5);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_millis(200);
 
+/// How long a connection may go without a whole request head: one that never finishes its head, or
+/// sits idle after an answer, is closed. Longer than the 90 s common HTTP clients keep an idle
+/// connection, so it is the client that lets go of one it might still reuse.
+const REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The HTTP/1.1 connection settings of every listener (pool servers and the client-mode relay).
+/// hyper applies its head timeout only when it is given a timer.
+pub(crate) fn http1_server() -> hyper::server::conn::http1::Builder {
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(REQUEST_HEAD_TIMEOUT);
+    builder
+}
+
 fn is_per_connection_accept_error(err: &io::Error) -> bool {
     matches!(
         err.kind(),
