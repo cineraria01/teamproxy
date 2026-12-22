@@ -938,9 +938,20 @@ pub fn save_config_atomic(path: &Path, config: &TeamProxyConfig) -> Result<()> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct LockRecord {
     pid: u32,
     nonce: String,
+    /// Start token of `pid`: a process that got the pid later is not the owner. Absent when it
+    /// could not be read, and in records of builds up to 2.0.45 (which ignore it): pid alone then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_token: Option<String>,
+}
+
+/// This process's own start token, read from the OS (which may start a program) once.
+fn own_start_token() -> Option<&'static str> {
+    static TOKEN: OnceLock<Option<String>> = OnceLock::new();
+    TOKEN.get_or_init(|| teamproxy_platform::process_start_token(std::process::id())).as_deref()
 }
 
 pub struct ConfigLockGuard {
@@ -1109,11 +1120,14 @@ fn acquire_config_lock_with_grace(
     let record = serde_json::to_string(&LockRecord {
         pid: my_pid,
         nonce: nonce.clone(),
+        start_token: own_start_token().map(str::to_string),
     })?;
     let deadline = Instant::now() + timeout;
-    // Unparsable lock content we have been watching, and since when (independent of mtime, so a
-    // skewed clock cannot keep an abandoned lock alive forever).
-    let mut unparsable_since: Option<(Vec<u8>, Instant)> = None;
+    // Lock content we have been watching, and since when (independent of mtime, so a skewed clock
+    // cannot keep an abandoned lock alive forever).
+    let mut watched: Option<(Vec<u8>, Instant)> = None;
+    // The watched record's owner was looked up and not found to be another process.
+    let mut owner_checked = false;
 
     loop {
         if publish_lock_record(&lock_path, record.as_bytes())? {
@@ -1124,19 +1138,30 @@ fn acquire_config_lock_with_grace(
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err.into()),
         };
-        let stale = match serde_json::from_slice::<LockRecord>(&raw) {
-            Ok(owner) => owner.pid != my_pid && !teamproxy_platform::is_process_alive(owner.pid),
-            Err(_) => {
-                let watched_long_enough = match &unparsable_since {
-                    Some((seen, since)) if *seen == raw => since.elapsed() >= abandoned_grace,
-                    _ => {
-                        unparsable_since = Some((raw.clone(), Instant::now()));
-                        false
-                    }
-                };
-                watched_long_enough
-                    || lock_mtime_age(&lock_path).is_some_and(|age| age >= abandoned_grace)
+        let watched_long_enough = match &watched {
+            Some((seen, since)) if *seen == raw => since.elapsed() >= abandoned_grace,
+            _ => {
+                watched = Some((raw.clone(), Instant::now()));
+                owner_checked = false;
+                false
             }
+        };
+        let long_held =
+            || watched_long_enough || lock_mtime_age(&lock_path).is_some_and(|age| age >= abandoned_grace);
+        let stale = match serde_json::from_slice::<LockRecord>(&raw) {
+            Ok(owner) if owner.pid == my_pid => {
+                owner.start_token.is_some_and(|t| own_start_token().is_some_and(|own| own != t))
+            }
+            Ok(owner) if !teamproxy_platform::is_process_alive(owner.pid) => true,
+            // The owner's pid is in use: by the owner, or by a later process? Asking may start a
+            // program, so ask once per record, and only about a lock held longer than writes take.
+            Ok(LockRecord { pid, start_token: Some(token), .. }) if !owner_checked && long_held() => {
+                let reused = teamproxy_platform::process_started_as(pid, &token) == Some(false);
+                owner_checked = !reused;
+                reused
+            }
+            Ok(_) => false,
+            Err(_) => long_held(),
         };
         if stale && reclaim_stale_lock(&lock_path, &raw)? {
             continue;
@@ -2430,7 +2455,8 @@ mod tests {
         let cfg = dir.path().join("teamcodex.json");
         let lock = lock_path_of(&cfg);
 
-        let dead = serde_json::to_string(&LockRecord { pid: dead_pid(), nonce: "dead".into() }).unwrap();
+        let dead =
+            serde_json::to_string(&LockRecord { pid: dead_pid(), nonce: "dead".into(), start_token: None }).unwrap();
         fs::write(&lock, &dead).unwrap();
         let guard = acquire_config_lock(&cfg, HANG_GUARD).unwrap();
         drop(guard);
@@ -2440,6 +2466,7 @@ mod tests {
         let live = serde_json::to_string(&LockRecord {
             pid: std::process::id(),
             nonce: "other-thread".into(),
+            start_token: None,
         })
         .unwrap();
         fs::write(&lock, &live).unwrap();
@@ -2447,6 +2474,51 @@ mod tests {
         let err = acquire_config_lock(&cfg, NEVER_HAPPENS).err().unwrap();
         assert!(err.to_string().contains("Timed out"), "{err:#}");
         assert_eq!(fs::read_to_string(&lock).unwrap(), live);
+    }
+
+    /// The owner died holding the lock and its pid went to a process that lives on: to another
+    /// program, or (in a container, where pids start over) to this very process.
+    #[test]
+    fn config_lock_reclaims_a_lock_whose_owner_pid_was_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("teamclaude.json");
+        let lock = lock_path_of(&cfg);
+        // `sort` runs until its input ends.
+        let mut other = std::process::Command::new("sort")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let record = |pid: u32, token: Option<&str>| {
+            let mut rec = serde_json::json!({ "pid": pid, "nonce": "dead" });
+            if let Some(token) = token {
+                rec["startToken"] = token.into();
+            }
+            fs::write(&lock, rec.to_string()).unwrap();
+            age_file(&lock, Duration::from_secs(600));
+        };
+        for pid in [std::process::id(), other.id()] {
+            record(pid, Some("the process that had this pid before"));
+            let guard = acquire_config_lock(&cfg, HANG_GUARD).unwrap();
+            // The new owner's record tells it apart from whoever gets its pid next.
+            let own: serde_json::Value = serde_json::from_str(&fs::read_to_string(&lock).unwrap()).unwrap();
+            let token = teamproxy_platform::process_start_token(std::process::id());
+            assert_eq!((own["pid"].as_u64(), own["startToken"].as_str()), (Some(std::process::id().into()), token.as_deref()));
+            drop(guard);
+            assert!(!lock.exists());
+
+            // The process that wrote the record, however old the lock is, and a record of an older
+            // build, which names only the pid, are waited for.
+            let live = teamproxy_platform::process_start_token(pid).unwrap();
+            for held in [Some(live.as_str()), None] {
+                record(pid, held);
+                let err = acquire_config_lock(&cfg, NEVER_HAPPENS).err().unwrap();
+                assert!(err.to_string().contains("Timed out"), "{err:#}");
+                assert!(lock.exists());
+            }
+        }
+        drop(other.stdin.take());
+        other.wait().unwrap();
     }
 
     #[test]
