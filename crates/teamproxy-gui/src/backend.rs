@@ -35,7 +35,9 @@ use teamproxy_core::gemini_mcp::accounts::{
 use teamproxy_core::gemini_mcp::registration::{self as gemini_registration, Registration};
 use teamproxy_core::gemini_mcp::relay::{self as gemini_relay, RelayStatus};
 use teamproxy_core::gemini_mcp::{GeminiError, RelaySessionState, ScanResult, UsageRefreshResult};
-use teamproxy_core::lifecycle::{service_install_conflict, service_owns_config, RestartPlan, SyncOutcome};
+use teamproxy_core::lifecycle::{
+    ensure_reauth_identity, service_install_conflict, service_owns_config, RestartPlan, SyncOutcome,
+};
 use teamproxy_core::subscription::normalize_subscription_cancellation;
 use teamproxy_core::metrics::HostTracker;
 use teamproxy_core::providers::agy::{
@@ -5153,11 +5155,27 @@ async fn run_browser_login(
         .map_err(|e| e.to_string())?;
     let agy_oauth_client = enriched.agy_oauth_client.or(agy_oauth_client);
 
+    let (saved_name, updated_cfg) =
+        save_browser_login(pool, &cfg_path, import_input, reauth_target.as_deref(), agy_oauth_client)
+            .await?;
+    let synced = sync_running_server(pool, &cfg_path, &updated_cfg).await;
+    Ok(format!("계정 \"{saved_name}\"을 저장했습니다 ({}).", saved_suffix(synced)))
+}
+
+/// Write a fresh login to the pool config, then revoke the Codex refresh token it replaced — only
+/// the one `plan_oauth_import` proved to be the same account's. Returns the saved account name
+/// and the config as written.
+async fn save_browser_login(
+    pool: PoolKind,
+    cfg_path: &Path,
+    input: OAuthImportInput,
+    reauth_target: Option<&str>,
+    agy_oauth_client: Option<(String, String)>,
+) -> Result<(String, TeamProxyConfig), String> {
     let mut saved_name = String::new();
     let mut old_codex_rt: Option<String> = None;
-    let updated_cfg = atomic_config_update(&cfg_path, pool, |c| {
-        let (name, prev_rt) =
-            apply_oauth_import(&mut c.accounts, import_input.clone(), reauth_target.as_deref())?;
+    let updated_cfg = atomic_config_update(cfg_path, pool, |c| {
+        let (name, prev_rt) = apply_oauth_import(&mut c.accounts, input.clone(), reauth_target)?;
         saved_name = name;
         old_codex_rt = prev_rt;
         if let Some((ref id, ref secret)) = agy_oauth_client {
@@ -5170,15 +5188,13 @@ async fn run_browser_login(
 
     if pool == PoolKind::Codex {
         if let Some(prev_rt) = old_codex_rt {
-            if Some(prev_rt.as_str()) != import_input.refresh_token.as_deref() {
+            if Some(prev_rt.as_str()) != input.refresh_token.as_deref() {
                 let _ = revoke_codex_refresh_token(&prev_rt, updated_cfg.codex_revoke_url.as_deref())
                     .await;
             }
         }
     }
-
-    let synced = sync_running_server(pool, &cfg_path, &updated_cfg).await;
-    Ok(format!("계정 \"{saved_name}\"을 저장했습니다 ({}).", saved_suffix(synced)))
+    Ok((saved_name, updated_cfg))
 }
 
 /// `source` recorded on an OAuth account: `reauth` when the login replaced an existing
@@ -5307,7 +5323,8 @@ async fn run_codex_cli_login(
 /// Write an imported/logged-in OAuth credential into `accounts`. For a re-authentication the
 /// identity must match `reauth_target` and the plan must land on that exact entry; otherwise
 /// a different account's tokens would silently overwrite it (or be added as a new one).
-/// Returns the saved account name and the replaced refresh token (for Codex revocation).
+/// Returns the saved account name and the same account's replaced refresh token (for Codex
+/// revocation; `None` when the replaced entry is not proven to be the account that logged in).
 fn apply_oauth_import(
     accounts: &mut Vec<AccountConfig>,
     mut input: OAuthImportInput,
@@ -5339,8 +5356,8 @@ fn apply_oauth_import(
     Ok((name, previous))
 }
 
-/// Same rule as CLI `reauth`: when the target has a UUID the new login's UUID must equal it;
-/// only a target without UUID is matched by email (or by its name when it never stored one).
+/// The re-authentication target exists, is an OAuth account, and is the account that logged in
+/// (`ensure_reauth_identity`, the same rule and messages as CLI `reauth`).
 fn verify_reauth_identity(
     accounts: &[AccountConfig],
     target: &str,
@@ -5353,25 +5370,7 @@ fn verify_reauth_identity(
     if acct.account_type == "apikey" || acct.account_type == "api_key" {
         return Err(anyhow!("계정 \"{target}\"은 API 키 계정이라 재인증 대상이 아닙니다."));
     }
-    let non_empty = |v: Option<&str>| v.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let mismatch = || anyhow!("로그인한 계정이 재인증 대상 \"{target}\"과 일치하지 않아 저장하지 않았습니다.");
-    // CLI rule: a target with a UUID is matched by UUID only — a login without (or with another)
-    // UUID never passes on email.
-    if let Some(want) = non_empty(acct.account_uuid.as_deref()) {
-        return if non_empty(input.account_uuid.as_deref()).as_deref() == Some(want.as_str()) {
-            Ok(())
-        } else {
-            Err(mismatch())
-        };
-    }
-    let want_email = non_empty(acct.email.as_deref()).unwrap_or_else(|| acct.name.trim().to_string());
-    match non_empty(input.email.as_deref()) {
-        Some(got) if got.eq_ignore_ascii_case(&want_email) => Ok(()),
-        Some(_) => Err(mismatch()),
-        None => Err(anyhow!(
-            "로그인한 계정의 신원(UUID·이메일)을 확인할 수 없어 \"{target}\" 재인증을 중단했습니다."
-        )),
-    }
+    ensure_reauth_identity(acct, input)
 }
 
 fn strip_ansi(s: &str) -> String {
@@ -8392,6 +8391,70 @@ mod tests {
         let (name, _) = apply_oauth_import(&mut accts, reauth_input(Some("uuid-N"), None), None).unwrap();
         assert_eq!(name, "target-2");
         assert_eq!(accts.len(), 3);
+    }
+
+    /// Two members of one ChatGPT workspace: a browser login of the second adds an account and
+    /// revokes nothing; only the same person's replaced token is ever revoked.
+    #[tokio::test]
+    async fn codex_browser_login_revokes_only_the_same_persons_replaced_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}/revoke", listener.local_addr().unwrap().port());
+        let revoked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = revoked.clone();
+        let server = AbortOnDrop(tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            }
+        }));
+        let dir = unique_temp_dir("codex-revoke");
+        let _guard = TempDirGuard(dir.clone());
+        let cfg_path = dir.join("teamcodex.json");
+        atomic_config_update(&cfg_path, PoolKind::Codex, |c| {
+            c.codex_revoke_url = Some(url.clone());
+            Ok(())
+        })
+        .unwrap();
+        let login = |email: &str, rt: &str| OAuthImportInput {
+            preferred_name: None,
+            provider: PoolKind::Codex,
+            account_id: Some("ws-1".to_string()),
+            refresh_token: Some(rt.to_string()),
+            access_token: format!("at-{rt}"),
+            ..reauth_input(Some("ws-1"), Some(email))
+        };
+        let save = |input: OAuthImportInput, target: Option<&'static str>| {
+            let cfg_path = cfg_path.clone();
+            async move { save_browser_login(PoolKind::Codex, &cfg_path, input, target, None).await }
+        };
+        let revoked = || revoked.load(std::sync::atomic::Ordering::SeqCst);
+
+        save(login("a@x.com", "rt-a"), None).await.unwrap();
+        let (name, cfg) = save(login("b@x.com", "rt-b"), None).await.unwrap();
+        assert_eq!((name.as_str(), cfg.accounts.len(), revoked()), ("b@x.com", 2, 0));
+        assert_eq!(cfg.accounts[0].refresh_token.as_deref(), Some("rt-a"));
+        let err = save(login("b@x.com", "rt-b2"), Some("a@x.com")).await.unwrap_err();
+        assert!(err.contains("일치하지 않아"), "{err}");
+        assert_eq!(revoked(), 0);
+        let (name, cfg) = save(login("a@x.com", "rt-a2"), Some("a@x.com")).await.unwrap();
+        assert_eq!((name.as_str(), cfg.accounts.len(), revoked()), ("a@x.com", 2, 1));
+        assert_eq!(cfg.accounts[0].refresh_token.as_deref(), Some("rt-a2"));
+        drop(server);
+    }
+
+    #[test]
+    fn reauth_tells_an_unverifiable_login_from_another_account() {
+        let mut target = test_oauth_account("target", true);
+        target.account_uuid = Some("uuid-T".to_string());
+        let mut accts = vec![target];
+        let mut message = |uuid| {
+            apply_oauth_import(&mut accts, reauth_input(uuid, None), Some("target")).unwrap_err().to_string()
+        };
+        assert!(message(Some("uuid-X")).contains("일치하지 않아"));
+        let unknown = message(None);
+        assert!(unknown.contains("확인할 수 없어") && !unknown.contains("일치하지 않아"), "{unknown}");
     }
 
     #[tokio::test]

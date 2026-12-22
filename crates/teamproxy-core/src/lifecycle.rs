@@ -6,6 +6,8 @@
 //! it gathers from the OS (`teamproxy-platform`) and acts on the decision.
 
 use crate::config::{pool_config_path, AccountConfig, OAuthImportInput, PoolKind, ServerSupervision};
+use crate::providers::codex::codex_token_user_id;
+use crate::providers::decode_jwt_payload;
 use std::path::Path;
 use teamproxy_platform::{LegacyService, ProcessIdentity, ServiceDefinition, ServiceStatus};
 
@@ -64,10 +66,15 @@ pub fn server_process_identity(
 // ── Re-authentication identity ──────────────────────────────────────────
 
 /// Who a fresh login says it is.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoginIdentity<'a> {
+    /// The provider's account id — for Codex the ChatGPT workspace, shared by all its members.
     pub account_uuid: Option<&'a str>,
     pub email: Option<&'a str>,
+    /// Set for a Codex login: `account_uuid` alone does not tell who it is.
+    pub codex: bool,
+    /// The user the login's own tokens name ([`token_user_id`]).
+    pub token_user: Option<String>,
 }
 
 impl<'a> From<&'a OAuthImportInput> for LoginIdentity<'a> {
@@ -75,7 +82,24 @@ impl<'a> From<&'a OAuthImportInput> for LoginIdentity<'a> {
         Self {
             account_uuid: input.account_uuid.as_deref(),
             email: input.email.as_deref(),
+            codex: input.provider == PoolKind::Codex,
+            token_user: token_user_id(input.provider, input.id_token.as_deref(), &input.access_token),
         }
+    }
+}
+
+/// The user id a login's own tokens carry, where it adds to `accountUuid`: Codex's
+/// `chatgpt_user_id` (the member of the workspace), and the JWT subject Cursor and Grok entries
+/// were saved under when the provider could not be asked (builds up to 2.0.45). It is always read
+/// from the tokens, never stored, so old config files need no new field.
+pub fn token_user_id(pool: PoolKind, id_token: Option<&str>, access_token: &str) -> Option<String> {
+    match pool {
+        PoolKind::Codex => codex_token_user_id(id_token, access_token),
+        PoolKind::Cursor | PoolKind::Grok => decode_jwt_payload(access_token)
+            .get("sub")
+            .and_then(|v| non_empty(v.as_str()))
+            .map(str::to_string),
+        PoolKind::Anthropic | PoolKind::Agy | PoolKind::Gateway => None,
     }
 }
 
@@ -97,11 +121,17 @@ fn non_empty(v: Option<&str>) -> Option<&str> {
 /// The one re-auth identity rule: a target with an account UUID is matched by UUID only (an
 /// e-mail never stands in for it); otherwise by e-mail, case-insensitively, against the
 /// target's stored e-mail or — when that is blank — its name (accounts named by e-mail).
-/// Blank values on either side count as absent.
+/// Blank values on either side count as absent. Codex has its own rule
+/// ([`check_codex_identity`]).
 pub fn check_reauth_identity(target: &AccountConfig, incoming: LoginIdentity<'_>) -> ReauthIdentity {
+    if incoming.codex {
+        return check_codex_identity(target, &incoming);
+    }
     if let Some(want) = non_empty(target.account_uuid.as_deref()) {
         return match non_empty(incoming.account_uuid) {
-            Some(got) if got == want => ReauthIdentity::Matches,
+            Some(got) if got == want || incoming.token_user.as_deref() == Some(want) => {
+                ReauthIdentity::Matches
+            }
             Some(_) => ReauthIdentity::Mismatch,
             None => ReauthIdentity::Unverifiable,
         };
@@ -114,9 +144,48 @@ pub fn check_reauth_identity(target: &AccountConfig, incoming: LoginIdentity<'_>
     }
 }
 
+/// A Codex account is one user in one ChatGPT workspace. Both sides' workspaces must agree, then
+/// the users their tokens name; a side whose tokens name none is compared by e-mail, and without
+/// one it cannot be told (a name is no proof: the workspace has other members).
+fn check_codex_identity(target: &AccountConfig, incoming: &LoginIdentity<'_>) -> ReauthIdentity {
+    let same = |matches: bool| if matches { ReauthIdentity::Matches } else { ReauthIdentity::Mismatch };
+    let workspace = non_empty(target.account_uuid.as_deref()).or(non_empty(target.account_id.as_deref()));
+    match (workspace, non_empty(incoming.account_uuid)) {
+        (Some(want), Some(got)) if want != got => return ReauthIdentity::Mismatch,
+        (Some(_), None) => return ReauthIdentity::Unverifiable,
+        _ => {}
+    }
+    let stored_user = codex_token_user_id(
+        target.id_token.as_deref(),
+        target.access_token.as_deref().unwrap_or(""),
+    );
+    if let (Some(want), Some(got)) = (stored_user, incoming.token_user.as_deref()) {
+        return same(want == got);
+    }
+    match (non_empty(target.email.as_deref()), non_empty(incoming.email)) {
+        (Some(want), Some(got)) => same(want.eq_ignore_ascii_case(got)),
+        _ => ReauthIdentity::Unverifiable,
+    }
+}
+
 /// `true` only when [`check_reauth_identity`] proves the login is the target account.
 pub fn reauth_identity_matches(target: &AccountConfig, incoming: LoginIdentity<'_>) -> bool {
     check_reauth_identity(target, incoming) == ReauthIdentity::Matches
+}
+
+/// The gate every re-authentication (CLI and GUI) passes before it replaces a credential: a
+/// different account and a login that cannot be told are refused with their own message.
+pub fn ensure_reauth_identity(target: &AccountConfig, input: &OAuthImportInput) -> anyhow::Result<()> {
+    let name = &target.name;
+    match check_reauth_identity(target, LoginIdentity::from(input)) {
+        ReauthIdentity::Matches => Ok(()),
+        ReauthIdentity::Mismatch => Err(anyhow::anyhow!(
+            "로그인한 계정이 재인증 대상 \"{name}\"과 일치하지 않아 저장하지 않았습니다."
+        )),
+        ReauthIdentity::Unverifiable => Err(anyhow::anyhow!(
+            "로그인한 계정이 재인증 대상 \"{name}\"과 같은 계정인지 확인할 수 없어 저장하지 않았습니다. 새 계정으로 추가하려면 로그인으로 진행하세요."
+        )),
+    }
 }
 
 // ── Service ownership ────────────────────────────────────────────────────
@@ -428,7 +497,7 @@ mod tests {
     }
 
     fn login<'a>(uuid: Option<&'a str>, email: Option<&'a str>) -> LoginIdentity<'a> {
-        LoginIdentity { account_uuid: uuid, email }
+        LoginIdentity { account_uuid: uuid, email, ..Default::default() }
     }
 
     #[test]
@@ -494,6 +563,48 @@ mod tests {
             expires_at: None,
         };
         assert!(reauth_identity_matches(&target, LoginIdentity::from(&input)));
+    }
+
+    #[test]
+    fn chatgpt_reauth_needs_the_same_user_not_just_the_same_workspace() {
+        let token = |user: &str| {
+            crate::providers::test_support::fake_jwt(&serde_json::json!({
+                "https://api.openai.com/auth": { "chatgpt_account_id": "ws-1", "chatgpt_user_id": user }
+            }))
+        };
+        let target = AccountConfig {
+            name: "alice".into(),
+            account_uuid: Some("ws-1".into()),
+            email: Some("a@x.com".into()),
+            access_token: Some(token("user-a")),
+            ..Default::default()
+        };
+        let login_of = |access_token: String, email: Option<&str>| OAuthImportInput {
+            preferred_name: None,
+            provider: PoolKind::Codex,
+            source: "login".into(),
+            account_uuid: Some("ws-1".into()),
+            account_id: Some("ws-1".into()),
+            email: email.map(str::to_string),
+            team_id: None,
+            plan_type: None,
+            tier_id: None,
+            project_id: None,
+            access_token,
+            refresh_token: None,
+            id_token: None,
+            expires_at: None,
+        };
+        let check = |target: &AccountConfig, input: &OAuthImportInput| check_reauth_identity(target, LoginIdentity::from(input));
+        assert_eq!(check(&target, &login_of(token("user-b"), Some("b@x.com"))), ReauthIdentity::Mismatch);
+        assert_eq!(check(&target, &login_of(token("user-a"), Some("a@new.com"))), ReauthIdentity::Matches);
+        // A side whose tokens name no user is compared by e-mail …
+        let old = AccountConfig { access_token: Some("opaque".into()), ..target.clone() };
+        assert_eq!(check(&old, &login_of(token("user-a"), Some("A@x.com"))), ReauthIdentity::Matches);
+        assert_eq!(check(&old, &login_of(token("user-b"), Some("b@x.com"))), ReauthIdentity::Mismatch);
+        // … and without one there is no telling (its name is no proof).
+        let bare = AccountConfig { name: "b@x.com".into(), email: None, ..old };
+        assert_eq!(check(&bare, &login_of(token("user-b"), Some("b@x.com"))), ReauthIdentity::Unverifiable);
     }
 
     #[test]

@@ -1764,6 +1764,118 @@ fn uninstall_without_a_service_manager_succeeds_when_no_unit_exists() {
     assert_eq!(j["serviceFailures"], json!([]), "{j}");
 }
 
+/// An unsigned JWT carrying `payload` (only the payload part is ever decoded).
+fn fake_jwt(payload: &Value) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::from("e30.");
+    for chunk in payload.to_string().as_bytes().chunks(3) {
+        let bits = chunk.iter().fold(0u32, |acc, b| (acc << 8) | u32::from(*b)) << (8 * (3 - chunk.len()));
+        for i in 0..=chunk.len() {
+            out.push(char::from(ALPHABET[(bits >> (18 - 6 * i)) as usize & 63]));
+        }
+    }
+    out + ".sig"
+}
+
+/// The `auth.json` Codex writes for `user` of the ChatGPT workspace `ws-1`.
+fn chatgpt_auth(user: &str, refresh: &str) -> Value {
+    let access = fake_jwt(&json!({
+        "https://api.openai.com/auth": { "chatgpt_account_id": "ws-1", "chatgpt_user_id": user },
+        "https://api.openai.com/profile": { "email": format!("{user}@example.com") },
+        "rt": refresh,
+    }));
+    json!({ "tokens": { "access_token": access, "refresh_token": refresh, "account_id": "ws-1" } })
+}
+
+/// `login` and `reauth` revoke the token they replace — and only the same person's: a second
+/// member of the same ChatGPT workspace becomes a second account and nothing is revoked.
+#[test]
+fn codex_login_of_another_workspace_member_revokes_and_replaces_nothing() {
+    let mock = MockServer::start(|_, _| (200, json!({})));
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let auth = home.join("next-auth.json");
+    let Some(codex) = fake_cli(&home.join("fake-bin"), "codex", "codex-cli 0.172.0") else { return };
+    std::fs::write(
+        &codex,
+        format!("#!/bin/sh\n[ \"$1\" = login ] && /bin/cp '{}' \"$CODEX_HOME/auth.json\"\n", auth.display()),
+    )
+    .unwrap();
+    let cfg_path = home.join("teamcodex.json");
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Codex);
+    cfg.proxy.port = closed_port();
+    cfg.codex_revoke_url = Some(format!("{}/oauth/revoke", mock.url()));
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let run = |login: Value, args: &[&str]| {
+        std::fs::write(&auth, login.to_string()).unwrap();
+        let mut all = vec!["codex"];
+        all.extend_from_slice(args);
+        all.extend_from_slice(&["--json", "--config", cfg_path.to_str().unwrap()]);
+        let out = run_isolated(isolated_cli_command(home, &all).env("TEAMCODEX_CODEX_BIN", &codex));
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        (out.status.success(), text)
+    };
+    let stored = || -> Vec<(String, String)> {
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        let text = |a: &Value, k: &str| a[k].as_str().unwrap_or("").to_string();
+        saved["accounts"].as_array().unwrap().iter().map(|a| (text(a, "name"), text(a, "refreshToken"))).collect()
+    };
+    let pair = |n: &str, r: &str| (n.to_string(), r.to_string());
+
+    let (ok, text) = run(chatgpt_auth("alice", "rt-a1"), &["login"]);
+    assert!(ok, "{text}");
+    let (ok, text) = run(chatgpt_auth("bob", "rt-b1"), &["login"]);
+    assert!(ok, "{text}");
+    let both = vec![pair("alice@example.com", "rt-a1"), pair("bob@example.com", "rt-b1")];
+    assert_eq!(stored(), both);
+    assert!(mock.seen().is_empty(), "nobody's token may be revoked: {:?}", mock.seen());
+
+    // Re-authenticating Alice with Bob's login is refused: nothing written, nothing revoked.
+    let (ok, text) = run(chatgpt_auth("bob", "rt-b2"), &["reauth", "alice@example.com"]);
+    assert!(!ok && text.contains("일치하지 않아"), "{text}");
+    assert_eq!(stored(), both);
+    assert!(mock.seen().is_empty(), "{:?}", mock.seen());
+
+    // Alice herself: her entry is updated and exactly her own old token is revoked.
+    let (ok, text) = run(chatgpt_auth("alice", "rt-a2"), &["reauth", "alice@example.com"]);
+    assert!(ok, "{text}");
+    assert_eq!(stored(), vec![pair("alice@example.com", "rt-a2"), pair("bob@example.com", "rt-b1")]);
+    let revoked: Vec<Value> = mock.seen().iter().map(|r| serde_json::from_str::<Value>(&r.body).unwrap()["token"].clone()).collect();
+    assert_eq!(revoked, [json!("rt-a1")]);
+}
+
+/// A login that cannot be told apart is reported as such, not as "a different account".
+#[test]
+fn codex_reauth_says_when_the_identity_cannot_be_checked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let auth = home.join("next-auth.json");
+    std::fs::write(&auth, chatgpt_auth("alice", "rt-a2").to_string()).unwrap();
+    let Some(codex) = fake_cli(&home.join("fake-bin"), "codex", "codex-cli 0.172.0") else { return };
+    std::fs::write(
+        &codex,
+        format!("#!/bin/sh\n[ \"$1\" = login ] && /bin/cp '{}' \"$CODEX_HOME/auth.json\"\n", auth.display()),
+    )
+    .unwrap();
+    let cfg_path = home.join("teamcodex.json");
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Codex);
+    cfg.proxy.port = closed_port();
+    cfg.accounts = vec![AccountConfig {
+        name: "old".into(),
+        account_type: "oauth".into(),
+        account_uuid: Some("ws-1".into()),
+        access_token: Some("opaque".into()),
+        refresh_token: Some("rt-old".into()),
+        ..Default::default()
+    }];
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let args = ["codex", "reauth", "old", "--config", cfg_path.to_str().unwrap()];
+    let out = run_isolated(isolated_cli_command(home, &args).env("TEAMCODEX_CODEX_BIN", &codex));
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(text.contains("확인할 수 없어") && !text.contains("일치하지 않아"), "{text}");
+}
+
 #[test]
 fn codex_import_never_revokes_the_replaced_refresh_token() {
     // Any revoke call would land on this loopback mock (never on OpenAI).
@@ -1777,20 +1889,16 @@ fn codex_import_never_revokes_the_replaced_refresh_token() {
         name: "work".into(),
         account_type: "oauth".into(),
         provider: Some("codex".into()),
-        account_uuid: Some("acct-1".into()),
-        account_id: Some("acct-1".into()),
+        account_uuid: Some("ws-1".into()),
+        account_id: Some("ws-1".into()),
+        email: Some("alice@example.com".into()),
         access_token: Some("old-at".into()),
         refresh_token: Some("old-rt".into()),
         ..Default::default()
     }];
     save_config_atomic(&cfg_path, &cfg).unwrap();
     let auth = tmp.path().join("auth.json");
-    std::fs::write(
-        &auth,
-        json!({ "tokens": { "access_token": "new-at", "refresh_token": "new-rt", "account_id": "acct-1" } })
-            .to_string(),
-    )
-    .unwrap();
+    std::fs::write(&auth, chatgpt_auth("alice", "new-rt").to_string()).unwrap();
 
     let out = run_in(
         tmp.path(),

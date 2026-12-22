@@ -1,6 +1,7 @@
 //! Configuration schema, 5-pool path resolution, atomic persistence, cross-process locking,
 //! and account identity / import helpers. 100% bidirectionally compatible with existing JSON files.
 
+use crate::lifecycle::{check_reauth_identity, LoginIdentity, ReauthIdentity};
 use crate::providers::RefreshedTokens;
 use crate::subscription::SubscriptionCancellation;
 use anyhow::{anyhow, Context, Result};
@@ -1519,6 +1520,9 @@ pub struct OAuthImportInput {
 pub struct PlannedOAuthImport {
     pub index: Option<usize>,
     pub account: AccountConfig,
+    /// The replaced entry's refresh token, only when that entry is proven to be the account that
+    /// logged in (`check_reauth_identity`): the one token a login may revoke. `None` whenever it
+    /// could be somebody else's.
     pub previous_refresh_token: Option<String>,
 }
 
@@ -1526,9 +1530,10 @@ fn non_empty_uuid(account: &AccountConfig) -> Option<&str> {
     account.account_uuid.as_deref().filter(|s| !s.is_empty())
 }
 
-/// Plan where an imported/logged-in OAuth credential goes (matching `planOAuthImport` in `src/config.js`):
-/// UUID -> same refresh/access token -> name, preserving manual routing settings (`enabled`, `priority`,
-/// `maxConcurrent`, `subscriptionCancellation`).
+/// Plan where an imported/logged-in OAuth credential goes: the entry with this account UUID that
+/// `check_reauth_identity` proves to be the same account -> same refresh/access token -> name,
+/// preserving manual routing settings (`enabled`, `priority`, `maxConcurrent`,
+/// `subscriptionCancellation`).
 pub fn plan_oauth_import(
     existing: &[AccountConfig],
     input: OAuthImportInput,
@@ -1538,11 +1543,20 @@ pub fn plan_oauth_import(
         .as_deref()
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-
-    let mut index = uuid.as_deref().and_then(|u| {
+    let proven: Vec<bool> = {
+        let login = LoginIdentity::from(&input);
         existing
             .iter()
-            .position(|a| a.account_uuid.as_deref() == Some(u))
+            .map(|a| {
+                a.account_type == "oauth"
+                    && check_reauth_identity(a, login.clone()) == ReauthIdentity::Matches
+            })
+            .collect()
+    };
+
+    // An e-mail alone (an entry that never learned its UUID) proves it only for Codex or by name.
+    let mut index = existing.iter().enumerate().position(|(i, a)| {
+        proven[i] && (input.provider == PoolKind::Codex || non_empty_uuid(a).is_some())
     });
 
     // Same refresh chain (or access token). Empty tokens never identify an account.
@@ -1551,7 +1565,10 @@ pub fn plan_oauth_import(
     if index.is_none() {
         index = existing.iter().position(|a| {
             a.account_type == "oauth"
-                && (uuid.is_none() || non_empty_uuid(a).is_none())
+                && match (uuid.as_deref(), non_empty_uuid(a)) {
+                    (Some(u), Some(stored)) => u == stored,
+                    _ => true,
+                }
                 && ((input_refresh.is_some() && a.refresh_token.as_deref() == input_refresh)
                     || (input_access.is_some() && a.access_token.as_deref() == input_access))
         });
@@ -1587,14 +1604,19 @@ pub fn plan_oauth_import(
         }
     }
     let mut name = name.unwrap();
-    // The entry named `name` is the target only when it cannot be a different account: an entry
-    // whose `accountUuid` differs from the imported one is never overwritten by a name clash.
-    let uuid_conflicts =
-        |a: &AccountConfig| matches!((uuid.as_deref(), non_empty_uuid(a)), (Some(u), Some(o)) if u != o);
+    // A name alone never proves whose entry it is. The OAuth entry named `name` is the target when
+    // it is proven the same account, or when it never recorded any identity (a hand-written
+    // entry) — except for Codex, whose stored tokens name their user. An API-key entry never is.
     if index.is_none() {
-        index = existing
-            .iter()
-            .position(|a| a.name == name && !uuid_conflicts(a));
+        let blank = |v: &Option<String>| v.as_deref().is_none_or(|s| s.trim().is_empty());
+        index = existing.iter().enumerate().position(|(i, a)| {
+            a.name == name
+                && a.account_type == "oauth"
+                && (proven[i]
+                    || (input.provider != PoolKind::Codex
+                        && blank(&a.account_uuid)
+                        && blank(&a.email)))
+        });
     }
     // Names stay unique: a clash with any other entry gets the first free `-2`, `-3`, … suffix.
     if existing
@@ -1618,7 +1640,9 @@ pub fn plan_oauth_import(
         }
     }
     let previous = index.map(|i| &existing[i]);
-    let previous_refresh_token = previous.and_then(|p| p.refresh_token.clone());
+    let previous_refresh_token = index
+        .filter(|&i| proven[i])
+        .and_then(|i| existing[i].refresh_token.clone());
 
     let account = AccountConfig {
         id: previous
@@ -1725,6 +1749,7 @@ pub fn redact_log_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use teamproxy_testkit::{HANG_GUARD, NEVER_HAPPENS};
 
     #[test]
@@ -2593,6 +2618,120 @@ mod tests {
         let plan = plan_oauth_import(&existing, oauth_input(Some("uuid-3"), None, "at-new", Some("rt-same")));
         assert_eq!(plan.index, Some(0));
         assert_eq!(plan.account.name, "legacy");
+    }
+
+    /// A ChatGPT login of `user` in `workspace` (`account_uuid` is the workspace id every member shares).
+    fn chatgpt_input(workspace: &str, user: Option<&str>, email: Option<&str>, rt: &str) -> OAuthImportInput {
+        let mut auth = json!({ "chatgpt_account_id": workspace });
+        if let Some(u) = user {
+            auth["chatgpt_user_id"] = json!(u);
+        }
+        let access = crate::providers::test_support::fake_jwt(&json!({ "https://api.openai.com/auth": auth, "rt": rt }));
+        OAuthImportInput {
+            provider: PoolKind::Codex,
+            account_id: Some(workspace.into()),
+            ..oauth_input(Some(workspace), email, &access, Some(rt))
+        }
+    }
+
+    #[test]
+    fn plan_oauth_import_keeps_members_of_one_chatgpt_workspace_apart() {
+        let alice = plan_oauth_import(&[], chatgpt_input("ws-1", Some("user-a"), Some("a@x.com"), "rt-a")).account;
+        let accounts = vec![alice.clone()];
+
+        // Another member of the same workspace is a new account; nothing of Alice's is replaced,
+        // so there is nothing to revoke either.
+        let bob = chatgpt_input("ws-1", Some("user-b"), Some("b@x.com"), "rt-b");
+        let plan = plan_oauth_import(&accounts, bob.clone());
+        assert_eq!(plan.index, None);
+        assert_eq!(plan.account.name, "b@x.com");
+        assert_eq!(plan.account.account_id.as_deref(), Some("ws-1"));
+        assert_eq!(plan.previous_refresh_token, None);
+        // Not even when the new login is told to take Alice's name.
+        let mut named_alice = bob;
+        named_alice.preferred_name = Some("a@x.com".into());
+        let plan = plan_oauth_import(&accounts, named_alice);
+        assert_eq!((plan.index, plan.account.name.as_str()), (None, "a@x.com-2"));
+        assert_eq!(plan.previous_refresh_token, None);
+
+        // Alice again — also after she changed her e-mail — updates her own entry.
+        for email in ["a@x.com", "alice@new.com"] {
+            let plan = plan_oauth_import(&accounts, chatgpt_input("ws-1", Some("user-a"), Some(email), "rt-a2"));
+            assert_eq!(plan.index, Some(0), "{email}");
+            assert_eq!(plan.account.name, "a@x.com");
+            assert_eq!(plan.previous_refresh_token.as_deref(), Some("rt-a"));
+        }
+        // Alice in another workspace is another account.
+        let plan = plan_oauth_import(&accounts, chatgpt_input("ws-2", Some("user-a"), Some("a@x.com"), "rt-a3"));
+        assert_eq!(plan.index, None);
+        assert_eq!(plan.previous_refresh_token, None);
+    }
+
+    #[test]
+    fn plan_oauth_import_matches_a_chatgpt_entry_without_user_id_by_email_only() {
+        let stored = |email: Option<&str>| {
+            vec![AccountConfig {
+                email: email.map(str::to_string),
+                account_id: Some("ws-1".into()),
+                ..named("old", Some("ws-1"), Some("opaque"), Some("rt-old"))
+            }]
+        };
+        let login = |email: &str, rt: &str| chatgpt_input("ws-1", Some("user-a"), Some(email), rt);
+
+        let plan = plan_oauth_import(&stored(Some("A@X.com")), login("a@x.com", "rt-new"));
+        assert_eq!(plan.index, Some(0));
+        assert_eq!(plan.previous_refresh_token.as_deref(), Some("rt-old"));
+        let plan = plan_oauth_import(&stored(Some("a@x.com")), login("b@x.com", "rt-new"));
+        assert_eq!((plan.index, plan.previous_refresh_token), (None, None));
+
+        // No e-mail either: it cannot be told whose entry it is, not even by the same name …
+        let mut same_name = login("a@x.com", "rt-new");
+        same_name.preferred_name = Some("old".into());
+        let plan = plan_oauth_import(&stored(None), same_name);
+        assert_eq!((plan.index, plan.account.name.as_str()), (None, "old-2"));
+        assert_eq!(plan.previous_refresh_token, None);
+        // … unless it holds the very same refresh token.
+        let plan = plan_oauth_import(&stored(None), login("a@x.com", "rt-old"));
+        assert_eq!(plan.index, Some(0));
+    }
+
+    #[test]
+    fn plan_oauth_import_never_takes_over_an_api_key_or_known_other_account_by_name() {
+        let key = AccountConfig {
+            name: "work".into(),
+            account_type: "apikey".into(),
+            api_key: Some("sk-key".into()),
+            ..Default::default()
+        };
+        let mut input = oauth_input(Some("uuid-1"), Some("a@x.com"), "at", Some("rt"));
+        input.preferred_name = Some("work".into());
+        let plan = plan_oauth_import(&[key], input.clone());
+        assert_eq!((plan.index, plan.account.name.as_str()), (None, "work-2"));
+
+        // An entry that only recorded an e-mail is known to be somebody else's too …
+        let other = AccountConfig { email: Some("b@x.com".into()), ..named("work", None, Some("at-b"), Some("rt-b")) };
+        let plan = plan_oauth_import(&[other], input.clone());
+        assert_eq!((plan.index, plan.account.name.as_str()), (None, "work-2"));
+        assert_eq!(plan.previous_refresh_token, None);
+        // … while one that never recorded any identity is still filled in by name, unproven.
+        let blank = named("work", None, Some("at-old"), Some("rt-old"));
+        let plan = plan_oauth_import(&[blank], input);
+        assert_eq!((plan.index, plan.account.name.as_str()), (Some(0), "work"));
+        assert_eq!(plan.previous_refresh_token, None);
+    }
+
+    #[test]
+    fn plan_oauth_import_finds_a_cursor_entry_saved_under_the_token_subject() {
+        // Builds up to 2.0.45 saved the JWT `sub` when `GetMe` failed; the user id is another value.
+        let existing = vec![named("cursor-1", Some("auth0|user_1"), Some("at-old"), Some("rt-old"))];
+        let input = |sub: &str| {
+            let at = crate::providers::test_support::fake_jwt(&json!({ "sub": sub }));
+            OAuthImportInput { provider: PoolKind::Cursor, ..oauth_input(Some("4242"), None, &at, Some("rt-new")) }
+        };
+        let plan = plan_oauth_import(&existing, input("auth0|user_1"));
+        assert_eq!(plan.index, Some(0));
+        assert_eq!(plan.account.account_uuid.as_deref(), Some("4242"));
+        assert_eq!(plan_oauth_import(&existing, input("auth0|user_2")).index, None);
     }
 
     #[test]

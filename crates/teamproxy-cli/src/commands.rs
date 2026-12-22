@@ -41,8 +41,7 @@ use teamproxy_core::config::{
 };
 pub use teamproxy_core::lifecycle::MULTICALL_BIN_NAMES;
 use teamproxy_core::lifecycle::{
-    reauth_identity_matches, service_install_conflict, service_owns_config, LoginIdentity, RestartPlan,
-    SyncOutcome,
+    ensure_reauth_identity, service_install_conflict, service_owns_config, RestartPlan, SyncOutcome,
 };
 use teamproxy_core::providers::agy::{
     build_agy_run_env, login_agy_oauth, parse_agy_credentials, parse_agy_stored_login,
@@ -2630,7 +2629,8 @@ async fn enrich_oauth_input(
 struct SavedAccount {
     name: String,
     applied: &'static str,
-    /// The refresh token the saved account had before (it may now be orphaned).
+    /// The refresh token the same account had before (it may now be orphaned); `None` when the
+    /// replaced entry is not proven to be the account that logged in.
     previous_refresh_token: Option<String>,
     /// Config as written (revoke endpoint overrides etc.).
     config: TeamProxyConfig,
@@ -2986,9 +2986,7 @@ async fn cmd_reauth(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
         as_json,
     )
     .await?;
-    if !reauth_identity_matches(&target, LoginIdentity::from(&input)) {
-        return Err(anyhow!("로그인한 계정이 \"{name}\"과 일치하지 않아 중단했습니다."));
-    }
+    ensure_reauth_identity(&target, &input)?;
     input.source = "reauth".to_string();
     let new_refresh = input.refresh_token.clone();
     let saved = save_oauth_account(pool, config_path, input, Some(&target.name)).await?;

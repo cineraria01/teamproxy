@@ -1363,9 +1363,12 @@ impl AccountManager {
         let mut st = self.lock_state();
         let now = now_ms();
         let failed_id = match failed_uuid {
+            // The current account first: members of one ChatGPT workspace share its UUID.
             Some(u) => st
                 .accounts
-                .iter()
+                .get(st.current_index)
+                .into_iter()
+                .chain(&st.accounts)
                 .find(|a| a.account_uuid.as_deref() == Some(u))
                 .map(|a| a.id),
             None => st.accounts.get(st.current_index).map(|a| a.id),
@@ -6041,6 +6044,49 @@ mod tests {
         assert_eq!(pick(&am), "late", "one request measures it");
         measure_weekly(&am, "late", 7);
         assert_eq!(pick(&am), "soon", "not five minutes later");
+    }
+
+    /// Two members of one ChatGPT workspace, who share its account UUID.
+    fn workspace_members() -> TeamProxyConfig {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Codex);
+        cfg.accounts = ["alice", "bob"]
+            .map(|n| AccountConfig {
+                id: format!("acc-{n}"),
+                provider: Some("codex".to_string()),
+                account_uuid: Some("ws-1".to_string()),
+                ..make_agy_account(n, None, None)
+            })
+            .to_vec();
+        cfg
+    }
+
+    #[test]
+    fn disk_sync_and_quota_snapshot_keep_workspace_members_apart() {
+        let mut cfg = workspace_members();
+        let am = AccountManager::from_config(&cfg);
+        am.state.lock().unwrap().accounts[1].quota.unified7d = Some(0.7);
+        let snap = am.export_quota_snapshot(None);
+
+        cfg.accounts[1].access_token = Some("tok-bob-2".to_string());
+        assert_eq!(am.sync_accounts_from_disk(&cfg), 0);
+        {
+            let st = am.state.lock().unwrap();
+            let held: Vec<_> = st.accounts.iter().map(|a| (a.name.as_str(), a.credential.as_str())).collect();
+            assert_eq!(held, [("alice", "tok-alice"), ("bob", "tok-bob-2")]);
+        }
+        let restored = AccountManager::from_config(&cfg);
+        restored.import_quota_snapshot(&snap);
+        let st = restored.state.lock().unwrap();
+        assert_eq!([st.accounts[0].quota.unified7d, st.accounts[1].quota.unified7d], [None, Some(0.7)]);
+    }
+
+    /// The member that failed is the one serving, not the first with that UUID.
+    #[test]
+    fn rotation_by_a_shared_uuid_leaves_the_current_member() {
+        let am = AccountManager::from_config(&workspace_members());
+        am.state.lock().unwrap().current_index = 1;
+        let res = am.rotate_active_account(None, Some("ws-1"));
+        assert_eq!((&res["previousAccount"], &res["currentAccount"]), (&json!("bob"), &json!("alice")), "{res}");
     }
 
     /// `late` (6 days) is the current pick and was just evaluated; `other`'s week has just ended.

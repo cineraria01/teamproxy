@@ -56,6 +56,7 @@ fn non_empty_str(value: Option<&Value>) -> Option<&str> {
 /// falls through to the next candidate instead of shadowing it.
 struct CodexClaims {
     account_id: Option<String>,
+    user_id: Option<String>,
     email: Option<String>,
     plan_type: Option<String>,
     expires_at: Option<i64>,
@@ -80,12 +81,19 @@ fn codex_claims(id_token: Option<&str>, access_token: &str) -> CodexClaims {
         .and_then(Value::as_object);
     CodexClaims {
         account_id: auth_field("chatgpt_account_id"),
+        user_id: auth_field("chatgpt_user_id").or_else(|| auth_field("user_id")),
         email: non_empty_str(id_claims.get("email"))
             .or_else(|| profile_claims.and_then(|m| non_empty_str(m.get("email"))))
             .map(str::to_string),
         plan_type: auth_field("chatgpt_plan_type"),
         expires_at: jwt_exp_ms(&access_claims),
     }
+}
+
+/// The ChatGPT user a Codex token pair belongs to. The account id names the workspace, which
+/// every member of a Team/Business plan shares.
+pub fn codex_token_user_id(id_token: Option<&str>, access_token: &str) -> Option<String> {
+    codex_claims(id_token, access_token).user_id
 }
 
 /// OAuth error codes meaning the refresh token itself is dead (re-login needed), whether the
