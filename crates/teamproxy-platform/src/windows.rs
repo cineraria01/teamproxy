@@ -1292,6 +1292,27 @@ pub fn autostart_status() -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+pub(crate) fn open_for_read_nofollow(path: &Path) -> std::io::Result<Option<fs::File>> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    // Opens a link itself instead of its target, so the handle tells what the path really is.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if meta.file_type().is_symlink() {
+        return Ok(None);
+    }
+    // Not a link but another reparse point (a cloud or deduplicated file): only a normal open
+    // reads its content.
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return fs::File::open(path).map(Some);
+    }
+    Ok(Some(file))
+}
+
 pub(crate) struct SignalWatcher;
 
 impl SignalWatcher {

@@ -1269,6 +1269,19 @@ pub fn autostart_status() -> bool {
     gui_autostart_plist_path().is_file()
 }
 
+pub(crate) fn open_for_read_nofollow(path: &Path) -> std::io::Result<Option<fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 pub(crate) struct SignalWatcher {
     sigterm: Option<tokio::signal::unix::Signal>,
     sighup: Option<tokio::signal::unix::Signal>,

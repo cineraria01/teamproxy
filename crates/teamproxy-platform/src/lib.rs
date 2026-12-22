@@ -3092,6 +3092,14 @@ fn self_update_lock_path(dir: &Path) -> PathBuf {
     self_update_lock_dir_for(dir).join(format!("self-update-{:016x}.lock", self_update_lock_key(dir)))
 }
 
+/// Open `path` for reading without following a symlink at its end and without waiting on it (a
+/// named pipe or device opens at once), so a path swapped after it was checked is never read
+/// through. `Ok(None)` = the path is a symlink. The caller judges type and size by the opened
+/// handle.
+pub fn open_for_read_nofollow(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    imp::open_for_read_nofollow(path)
+}
+
 /// Try to take the exclusive OS lock on the private lock file `path` (created owner-only when
 /// missing; its parent must exist) without blocking. `Ok(None)` while another open handle —
 /// in this process or any other — holds it. Dropping the returned [`PrivateFileLock`] explicitly

@@ -84,6 +84,12 @@ pub fn sanitize_image_filename(path: &Path, mime_type: &str) -> String {
     }
 }
 
+fn symlink_err() -> GeminiError {
+    GeminiError::InvalidRequest(
+        "심볼릭 링크는 이미지로 첨부할 수 없습니다(일반 파일만 허용).".into(),
+    )
+}
+
 fn read_validated_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, GeminiError> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -104,9 +110,7 @@ fn read_validated_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, G
         }
     };
     if meta.file_type().is_symlink() {
-        return Err(GeminiError::InvalidRequest(
-            "심볼릭 링크는 이미지로 첨부할 수 없습니다(일반 파일만 허용).".into(),
-        ));
+        return Err(symlink_err());
     }
     if !meta.file_type().is_file() {
         return Err(GeminiError::InvalidRequest(
@@ -124,8 +128,15 @@ fn read_validated_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, G
         ));
     }
 
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
+    read_opened_image(path, max_bytes)
+}
+
+/// Open `path` and judge it again by what was really opened: it may have been swapped since the
+/// check above.
+fn read_opened_image(path: &Path, max_bytes: u64) -> Result<Vec<u8>, GeminiError> {
+    let file = match teamproxy_platform::open_for_read_nofollow(path) {
+        Ok(Some(f)) => f,
+        Ok(None) => return Err(symlink_err()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(GeminiError::InvalidRequest(
                 "이미지 파일을 찾을 수 없습니다.".into(),
@@ -344,6 +355,32 @@ mod tests {
             assert_eq!(err.kind(), "invalid_request");
             assert!(err.to_string().contains("심볼릭 링크"), "{err}");
         }
+    }
+
+    #[test]
+    fn a_path_swapped_after_the_check_is_refused_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("private.png");
+        std::fs::write(&target, b"private-bytes").unwrap();
+        let link = teamproxy_platform::create_multicall_link(&target, dir.path(), "swapped.png").unwrap();
+        if link.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+            let err = read_opened_image(&link, MAX_IMAGE_BYTES).unwrap_err();
+            assert!(err.to_string().contains("심볼릭 링크"), "{err}");
+        }
+
+        // A named pipe nobody writes to (Unix): opening it must not wait for a writer.
+        let pipe = dir.path().join("pipe.png");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        if made.is_ok_and(|s| s.success()) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(read_opened_image(&pipe, MAX_IMAGE_BYTES)));
+            let err = rx
+                .recv_timeout(teamproxy_testkit::HANG_GUARD)
+                .expect("opening a named pipe never waits")
+                .unwrap_err();
+            assert!(err.to_string().contains("일반 파일이 아닌 경로"), "{err}");
+        }
+        assert_eq!(read_opened_image(&target, MAX_IMAGE_BYTES).unwrap(), b"private-bytes");
     }
 
     #[test]
