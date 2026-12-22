@@ -48,6 +48,16 @@ pub const CODEX_WEEKLY_WINDOW_MINUTES: i64 = 7 * 24 * 60;
 pub const CODEX_MODEL_UNSUPPORTED_TTL_MS: i64 = 30 * 60 * 1000;
 pub const ANTHROPIC_MODEL_NOT_FOUND_TTL_MS: i64 = 6 * 60 * 60 * 1000;
 pub const REFRESH_SWEEP_RETRY_MS: i64 = 5 * 60 * 1000;
+/// Default `reevalIntervalMs`, and how often an account that spent its measuring attempts
+/// (`max_warmup_tries`) without getting a reading is given one more.
+const DEFAULT_REEVAL_INTERVAL_MS: i64 = 5 * 60 * 1000;
+
+/// Whether a Claude login has a 5-hour window right now: it has a live reading of one. An idle
+/// window (0%, no reset) counts; one whose reset has passed does not. The one rule behind
+/// `sessionWindowStated` in the status JSON and every `fiveHourWindow` derived from it.
+pub fn session_window_live(utilization: Option<f64>, reset: Option<i64>, now: i64) -> bool {
+    utilization.is_some_and(f64::is_finite) && !reset.is_some_and(|r| now >= r)
+}
 
 // Keep an over-threshold reading when the new one only dips back into the
 // band, so every reader of the stored number (selection, is_usable_view, status)
@@ -313,6 +323,8 @@ pub struct QuotaState {
     pub unified5h_reset: Option<i64>,
     pub unified7d_reset: Option<i64>,
     pub unified_status: Option<String>,
+    /// What the last answer's headers said about a 5h window (Claude logins only). The status
+    /// JSON reports [`session_window_live`] under this name instead.
     pub session_window_stated: Option<bool>,
     pub updated_at: Option<i64>,
     pub codex_usage_at: Option<i64>,
@@ -434,6 +446,8 @@ pub struct LiveAccount {
     pub inflight: usize,
     pub max_concurrent: usize,
     pub warmup_tries: usize,
+    /// When the last measuring attempt was sent through this account.
+    pub warmup_last_at: i64,
     pub partial_probes: usize,
     pub mw_probes: usize,
     pub mw_probe_at: i64,
@@ -590,6 +604,7 @@ struct Waiter {
     affinity_key: Option<String>,
     model: Option<String>,
     preferred_uuid: Option<String>,
+    measures_quota: bool,
     tx: oneshot::Sender<Option<AcquiredAccount>>,
 }
 
@@ -824,7 +839,7 @@ impl AccountManager {
         let switch_threshold = config.effective_switch_threshold();
         let reeval_interval_ms = config.reeval_interval_ms.unwrap_or(match provider {
             PoolKind::Grok | PoolKind::Cursor => 0,
-            _ => 5 * 60 * 1000,
+            _ => DEFAULT_REEVAL_INTERVAL_MS,
         });
         let max_concurrent_default = config
             .max_concurrent_per_account
@@ -1312,7 +1327,7 @@ impl AccountManager {
         model: Option<&str>,
     ) -> Option<AcquiredAccount> {
         let mut st = self.lock_state();
-        let id = st.get_active_account_id(exclude, model, now_ms())?;
+        let id = st.get_active_account_id(exclude, model, true, now_ms())?;
         st.account_by_id(id).map(AcquiredAccount::from)
     }
 
@@ -1326,11 +1341,27 @@ impl AccountManager {
         model: Option<&str>,
         preferred_uuid: Option<&str>,
     ) -> Option<AcquiredAccount> {
+        self.acquire_account_for(exclude, timeout_ms, affinity_key, model, preferred_uuid, true)
+            .await
+    }
+
+    /// [`Self::acquire_account`] for a request whose answer may carry no quota headers
+    /// (`measures_quota: false`): it goes to a measured account in the usual order and never
+    /// spends an unmeasured account's measuring attempts.
+    pub async fn acquire_account_for(
+        &self,
+        exclude: Option<&HashSet<u64>>,
+        timeout_ms: u64,
+        affinity_key: Option<&str>,
+        model: Option<&str>,
+        preferred_uuid: Option<&str>,
+        measures_quota: bool,
+    ) -> Option<AcquiredAccount> {
         let rx = {
             let mut st = self.lock_state();
             let now = now_ms();
             if let Some(acct) =
-                st.try_acquire(exclude, affinity_key, model, preferred_uuid, now)
+                st.try_acquire(exclude, affinity_key, model, preferred_uuid, measures_quota, now)
             {
                 return Some(acct);
             }
@@ -1364,6 +1395,7 @@ impl AccountManager {
                 affinity_key: affinity_key.map(str::to_string),
                 model: model.map(str::to_string),
                 preferred_uuid: preferred_uuid.map(str::to_string),
+                measures_quota,
                 tx,
             });
             rx
@@ -1463,6 +1495,7 @@ impl AccountManager {
         };
         let provider = st.accounts[pos].provider;
         let is_oauth = st.accounts[pos].account_type == "oauth";
+        let was_measured = st.is_measured(&st.accounts[pos]);
 
         let hdr = |name: &str| {
             headers
@@ -1676,6 +1709,7 @@ impl AccountManager {
         if record_request {
             st.accounts[pos].usage.record_request(now);
         }
+        st.reevaluate_if_newly_measured(pos, was_measured);
     }
 
     /// Fold authoritative Codex `/wham/usage` payload into quota state.
@@ -1685,6 +1719,7 @@ impl AccountManager {
         let Some(pos) = st.index_of_id(account_id) else {
             return false;
         };
+        let was_measured = st.is_measured(&st.accounts[pos]);
         let q = &mut st.accounts[pos].quota;
         q.codex_usage_at = Some(now);
         q.codex_reset_credits = parse_codex_reset_credits_available(payload);
@@ -1753,6 +1788,7 @@ impl AccountManager {
                 }
             }
         }
+        st.reevaluate_if_newly_measured(pos, was_measured);
         if applied {
             // The authoritative reading may have pushed the current account over its limit, or
             // freed another one: move the current pick off an unusable account now (the
@@ -3726,7 +3762,13 @@ impl AccountManager {
                 obj.insert("priority".to_string(), json!(a.priority));
                 obj.insert("order".to_string(), json!(order_map.get(&a.id).copied()));
                 obj.insert("rank".to_string(), json!(rank));
-                obj.insert("quota".to_string(), json!(a.quota));
+                let mut quota = json!(a.quota);
+                if a.provider == PoolKind::Anthropic && a.account_type == "oauth" {
+                    let q = &a.quota;
+                    quota["sessionWindowStated"] =
+                        json!(session_window_live(q.unified5h, q.unified5h_reset, now));
+                }
+                obj.insert("quota".to_string(), quota);
                 obj.insert("usage".to_string(), json!(a.usage));
                 obj.insert("inflight".to_string(), json!(a.inflight));
                 obj.insert("maxConcurrent".to_string(), json!(a.max_concurrent));
@@ -4008,6 +4050,7 @@ fn build_live_account(
             .filter(|&n| n >= 1)
             .unwrap_or(max_concurrent_default),
         warmup_tries: 0,
+        warmup_last_at: 0,
         partial_probes: 0,
         mw_probes: 0,
         mw_probe_at: 0,
@@ -4173,10 +4216,23 @@ impl ManagerState {
             return true;
         }
         let q = &a.quota;
-        q.unified5h.is_some()
+        // An idle Claude window (0%, no reset) is shown but does not say when the account
+        // resets: alone it is not a measurement, or a lapsed week would never be measured again.
+        let idle_5h = a.provider == PoolKind::Anthropic
+            && q.unified5h == Some(0.0)
+            && q.unified5h_reset.is_none();
+        (q.unified5h.is_some() && !idle_5h)
             || q.unified7d.is_some()
             || q.tokens_limit.is_some()
             || q.requests_limit.is_some()
+    }
+
+    /// An unmeasured account just got its first reading: its place in the order is known only
+    /// now, so the next request re-evaluates instead of waiting out `reeval_interval_ms`.
+    fn reevaluate_if_newly_measured(&mut self, pos: usize, was_measured: bool) {
+        if !was_measured && self.is_measured(&self.accounts[pos]) {
+            self.last_eval_at = 0;
+        }
     }
 
     fn is_quota_stale(&self, a: &LiveAccount, now: i64) -> bool {
@@ -4714,6 +4770,8 @@ impl ManagerState {
         }
     }
 
+    /// An unmeasured account that should get a measuring request: it has attempts left, or its
+    /// last one is [`DEFAULT_REEVAL_INTERVAL_MS`] old (so running out is never for good).
     fn is_warmup_target(&mut self, id: u64, model: Option<&str>, now: i64) -> bool {
         if !self.is_available_by_id(id, model, now) {
             return false;
@@ -4721,7 +4779,9 @@ impl ManagerState {
         let Some(a) = self.account_by_id(id) else {
             return false;
         };
-        !self.is_measured(a) && a.warmup_tries < self.max_warmup_tries
+        !self.is_measured(a)
+            && (a.warmup_tries < self.max_warmup_tries
+                || now - a.warmup_last_at >= DEFAULT_REEVAL_INTERVAL_MS)
     }
 
     fn next_warmup(&mut self, model: Option<&str>, now: i64) -> Option<u64> {
@@ -4732,6 +4792,7 @@ impl ManagerState {
             if self.is_warmup_target(id, model, now) {
                 self.warmup_cursor = idx + 1;
                 self.accounts[idx].warmup_tries += 1;
+                self.accounts[idx].warmup_last_at = now;
                 return Some(id);
             }
         }
@@ -4851,8 +4912,27 @@ impl ManagerState {
         &mut self,
         exclude: Option<&HashSet<u64>>,
         model: Option<&str>,
+        measures_quota: bool,
         now: i64,
     ) -> Option<u64> {
+        // A request that cannot measure stays on the measured accounts while one can take it
+        // (a manual pick still decides for itself).
+        if !measures_quota && self.manual_now(now).is_none() {
+            let (measured, unmeasured): (Vec<u64>, Vec<u64>) = self
+                .accounts
+                .iter()
+                .map(|a| a.id)
+                .partition(|&id| self.account_by_id(id).is_some_and(|a| self.is_measured(a)));
+            let mut ex = exclude.cloned().unwrap_or_default();
+            if !unmeasured.is_empty()
+                && measured
+                    .into_iter()
+                    .any(|id| !ex.contains(&id) && self.is_available_by_id(id, model, now))
+            {
+                ex.extend(unmeasured);
+                return self.select_best(Some(&ex), model, now);
+            }
+        }
         if let Some(ex) = exclude.filter(|e| !e.is_empty()) {
             return self
                 .manual_for(ex, model, now)
@@ -4865,7 +4945,7 @@ impl ManagerState {
                 self.select_best(None, model, now)
             };
         }
-        if let Some(wid) = self.next_warmup(model, now) {
+        if let Some(wid) = measures_quota.then(|| self.next_warmup(model, now)).flatten() {
             if let Some(idx) = self.index_of_id(wid) {
                 self.current_index = idx;
             }
@@ -5153,6 +5233,7 @@ impl ManagerState {
         affinity_key: Option<&str>,
         model: Option<&str>,
         preferred_uuid: Option<&str>,
+        measures_quota: bool,
         now: i64,
     ) -> Option<AcquiredAccount> {
         if self.single_active_account {
@@ -5212,9 +5293,10 @@ impl ManagerState {
 
         // Soft connection/session affinity (deferred until cold-start warmup finishes)
         let ids_snapshot: Vec<u64> = self.accounts.iter().map(|a| a.id).collect();
-        let any_warmup = ids_snapshot
-            .iter()
-            .any(|&id| self.is_warmup_target(id, model, now));
+        let any_warmup = measures_quota
+            && ids_snapshot
+                .iter()
+                .any(|&id| self.is_warmup_target(id, model, now));
         if let Some(key) = affinity_key.filter(|_| !any_warmup) {
             if let Some(&home_id) = self.affinity.get(key) {
                 let home_ok = self.account_by_id(home_id).is_some_and(|a| self.is_measured(a))
@@ -5223,7 +5305,9 @@ impl ManagerState {
                     && !exclude.is_some_and(|e| e.contains(&home_id));
                 if home_ok {
                     // Move once to a strictly ahead primary or manual pick.
-                    if let Some(primary_id) = self.get_active_account_id(None, model, now) {
+                    if let Some(primary_id) =
+                        self.get_active_account_id(None, model, measures_quota, now)
+                    {
                         let is_manual = self.manual_account_id == Some(primary_id);
                         let strictly_ahead = primary_id != home_id
                             && (is_manual
@@ -5264,9 +5348,9 @@ impl ManagerState {
             }
         }
         let chosen_id = if eff.is_empty() {
-            self.get_active_account_id(None, model, now)
+            self.get_active_account_id(None, model, measures_quota, now)
         } else {
-            self.get_active_account_id(Some(&eff), model, now)
+            self.get_active_account_id(Some(&eff), model, measures_quota, now)
         }?;
         if !self.is_available_by_id(chosen_id, model, now)
             || !self.has_capacity_by_id(chosen_id)
@@ -5307,6 +5391,7 @@ impl ManagerState {
                 waiter.affinity_key.as_deref(),
                 waiter.model.as_deref(),
                 waiter.preferred_uuid.as_deref(),
+                waiter.measures_quota,
                 now,
             ) {
                 let id = acct.id;
@@ -5702,6 +5787,135 @@ mod tests {
                 blocked_set_at: None,
                 measured_at: None,
             },
+        }
+    }
+
+    /// Unranked Claude logins with these names.
+    fn claude_pool(names: &[&str]) -> AccountManager {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.accounts = names
+            .iter()
+            .map(|n| AccountConfig {
+                provider: Some("anthropic".to_string()),
+                ..make_agy_account(n, None, None)
+            })
+            .collect();
+        AccountManager::from_config(&cfg)
+    }
+
+    fn id_of(am: &AccountManager, name: &str) -> u64 {
+        am.list_all_accounts().iter().find(|a| a.name == name).unwrap().id
+    }
+
+    /// Fold an accepted answer whose weekly window ends in `days` days.
+    fn measure_weekly(am: &AccountManager, name: &str, days: i64) {
+        let mut h = HeaderMap::new();
+        h.insert("anthropic-ratelimit-unified-7d-utilization", "0.4".parse().unwrap());
+        let reset = now_ms() / 1000 + days * 86_400;
+        h.insert("anthropic-ratelimit-unified-7d-reset", reset.to_string().parse().unwrap());
+        am.update_quota(id_of(am, name), &h, Some(200));
+    }
+
+    fn pick(am: &AccountManager) -> String {
+        am.get_active_account(None, None).unwrap().name
+    }
+
+    #[test]
+    fn an_account_measured_again_after_its_weekly_reset_is_ranked_on_the_next_request() {
+        let am = claude_pool(&["late", "soon"]);
+        measure_weekly(&am, "late", 6);
+        measure_weekly(&am, "soon", 5);
+        assert_eq!(pick(&am), "soon");
+        {
+            // `late`'s weekly window rolls over right after a re-evaluation.
+            let mut st = am.state.lock().unwrap();
+            st.last_eval_at = now_ms();
+            st.accounts[0].quota.unified7d_reset = Some(now_ms() - 1);
+        }
+        assert_eq!(pick(&am), "late", "one request measures it");
+        measure_weekly(&am, "late", 7);
+        assert_eq!(pick(&am), "soon", "not five minutes later");
+    }
+
+    #[test]
+    fn spent_measuring_attempts_come_back_one_at_a_time_every_five_minutes() {
+        let am = claude_pool(&["late", "soon"]);
+        measure_weekly(&am, "late", 6);
+        for _ in 0..3 {
+            assert_eq!(pick(&am), "soon");
+            // A 429 without quota headers measures nothing.
+            am.update_quota(id_of(&am, "soon"), &HeaderMap::new(), Some(429));
+        }
+        let age_last_attempt = |ms: i64| am.state.lock().unwrap().accounts[1].warmup_last_at -= ms;
+        assert_eq!([pick(&am), pick(&am)], ["late", "late"], "attempts spent");
+        age_last_attempt(DEFAULT_REEVAL_INTERVAL_MS - 60_000);
+        assert_eq!(pick(&am), "late", "four minutes later");
+        age_last_attempt(60_000);
+        assert_eq!([pick(&am), pick(&am)], ["soon", "late"], "one more attempt, not three");
+        age_last_attempt(DEFAULT_REEVAL_INTERVAL_MS);
+        assert_eq!(pick(&am), "soon");
+        measure_weekly(&am, "soon", 5);
+        assert_eq!([pick(&am), pick(&am)], ["soon", "soon"], "measured: resets first");
+    }
+
+    #[tokio::test]
+    async fn unmetered_requests_use_measured_accounts_and_no_measuring_attempts() {
+        let am = claude_pool(&["unmeasured", "late", "soon"]);
+        // Even a top-ranked account is passed over until it is measured.
+        assert!(am.set_priority("unmeasured", Some(1)));
+        measure_weekly(&am, "late", 6);
+        measure_weekly(&am, "soon", 5);
+        let tries = |am: &AccountManager| am.state.lock().unwrap().accounts[0].warmup_tries;
+        for key in [None, Some("conn"), Some("conn")] {
+            let a = am.acquire_account_for(None, 0, key, None, None, false).await.unwrap();
+            assert_eq!(a.name, "soon");
+            am.release_account(a.id);
+        }
+        assert_eq!(tries(&am), 0);
+        let a = am.acquire_account(None, 0, Some("conn"), None, None).await.unwrap();
+        assert_eq!((a.name.as_str(), tries(&am)), ("unmeasured", 1));
+        am.release_account(a.id);
+        // A manual pick is the operator's: it serves these requests even when unmeasured.
+        am.use_account("unmeasured");
+        let a = am.acquire_account_for(None, 0, None, None, None, false).await.unwrap();
+        assert_eq!(a.name, "unmeasured");
+        am.release_account(a.id);
+        // With nothing measured at all the request is still served.
+        let am = claude_pool(&["a", "b"]);
+        assert!(am.acquire_account_for(None, 0, None, None, None, false).await.is_some());
+        assert_eq!(tries(&am), 0);
+    }
+
+    #[test]
+    fn session_window_is_reported_only_while_a_reading_is_live() {
+        let am = claude_pool(&["a"]);
+        let id = id_of(&am, "a");
+        let stated = |am: &AccountManager| am.get_status(true)["accounts"][0]["quota"]["sessionWindowStated"].clone();
+        assert_eq!(stated(&am), json!(false), "never measured");
+        let mut h = HeaderMap::new();
+        h.insert("anthropic-ratelimit-unified-5h-utilization", "0.0".parse().unwrap());
+        am.update_quota(id, &h, Some(200));
+        assert_eq!(stated(&am), json!(true), "an idle window has no reset");
+        {
+            // Shown, but it must not pass for a measurement: the weekly reset is still unknown.
+            let st = am.state.lock().unwrap();
+            assert!(!st.is_measured(&st.accounts[0]));
+        }
+        let reset = now_ms() / 1000 + 3_600;
+        h.insert("anthropic-ratelimit-unified-5h-reset", reset.to_string().parse().unwrap());
+        am.update_quota(id, &h, Some(200));
+        assert_eq!(stated(&am), json!(true));
+        am.state.lock().unwrap().accounts[0].quota.unified5h_reset = Some(now_ms() - 1);
+        assert_eq!(stated(&am), json!(false), "the window ended and nothing was served since");
+
+        // Only Claude logins answer the question; every other account keeps `null`.
+        for (pool, kind) in [(PoolKind::Codex, "oauth"), (PoolKind::Agy, "oauth"), (PoolKind::Anthropic, "apikey")] {
+            let mut cfg = TeamProxyConfig::create_default(pool);
+            let mut acct = make_agy_account("x", None, None);
+            acct.provider = Some(pool.as_provider_str().to_string());
+            acct.account_type = kind.to_string();
+            cfg.accounts = vec![acct];
+            assert_eq!(stated(&AccountManager::from_config(&cfg)), Value::Null, "{pool:?} {kind}");
         }
     }
 
@@ -6539,6 +6753,7 @@ mod tests {
                 affinity_key: None,
                 model: None,
                 preferred_uuid: None,
+                measures_quota: true,
                 tx,
             });
         }

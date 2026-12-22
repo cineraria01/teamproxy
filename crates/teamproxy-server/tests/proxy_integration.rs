@@ -5636,3 +5636,216 @@ async fn corrupted_shared_byok_json_is_exposed_as_shared_error() {
 
     proxy.shutdown(Duration::from_secs(2)).await;
 }
+
+// ── Which account a Claude request goes to, and whether it has a 5h window ───────────────
+
+const DAY_S: i64 = 86_400;
+
+/// Two unranked Claude logins, the later weekly reset first in config order.
+fn late_then_soon_config(upstream_port: u16, tmp: &tempfile::TempDir) -> TeamProxyConfig {
+    let mut cfg = two_account_anthropic_config(upstream_port);
+    isolate_shared_byok(&mut cfg, tmp);
+    for (acct, name) in cfg.accounts.iter_mut().zip(["late", "soon"]) {
+        acct.id = format!("id-{name}");
+        acct.name = name.to_string();
+        acct.account_uuid = Some(format!("uuid-{name}"));
+        acct.access_token = Some(format!("tok-{name}"));
+        acct.refresh_token = None;
+        acct.priority = None;
+    }
+    cfg
+}
+
+/// The weekly headers an inference answer carries: `soon` resets in 5 days, `late` in 6.
+fn weekly_headers(req: &CapturedReq) -> http::response::Builder {
+    let days = if req.auth.as_deref() == Some("Bearer tok-soon") { 5 } else { 6 };
+    Response::builder()
+        .status(200)
+        .header("content-type", "application/json")
+        .header("anthropic-ratelimit-unified-status", "allowed")
+        .header("anthropic-ratelimit-unified-7d-utilization", "0.40")
+        .header(
+            "anthropic-ratelimit-unified-7d-reset",
+            (now_ms() / 1000 + days * DAY_S).to_string(),
+        )
+}
+
+fn is_inference(req: &CapturedReq) -> bool {
+    req.path.split('?').next() == Some("/v1/messages")
+}
+
+/// Accounts the inference requests went to, in order.
+fn inference_accounts(captured: &Mutex<Vec<CapturedReq>>) -> Vec<String> {
+    captured
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| is_inference(r))
+        .map(|r| r.auth.as_deref().unwrap_or("").trim_start_matches("Bearer tok-").to_string())
+        .collect()
+}
+
+async fn post_messages(client: &reqwest::Client, base: &str, path: &str) -> StatusCode {
+    client
+        .post(format!("{base}{path}"))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"claude-opus-5-6","max_tokens":1,"messages":[]}"#)
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
+/// Requests whose answers never carry quota headers must not use up an account's measuring
+/// chances, and once both accounts are measured the very next request goes to the one that
+/// resets first — with the default 5-minute re-evaluation as well.
+#[tokio::test]
+async fn unmetered_requests_leave_measuring_to_inference_and_the_soonest_reset_wins() {
+    for reeval_interval_ms in [Some(1), None] {
+        let (port, captured, up) = spawn_fake_upstream(|req| {
+            let resp = if is_inference(req) {
+                weekly_headers(req)
+            } else {
+                Response::builder().status(200)
+            };
+            resp.body(Full::new(Bytes::from_static(b"{\"input_tokens\":1}"))).unwrap()
+        })
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = late_then_soon_config(port, &tmp);
+        cfg.reeval_interval_ms = reeval_interval_ms;
+        let client = control_client(&cfg);
+        let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+        let base = proxy.base_url();
+
+        for _ in 0..6 {
+            let st = post_messages(&client, &base, "/v1/messages/count_tokens?beta=true").await;
+            assert_eq!(st, StatusCode::OK);
+        }
+        for path in ["/v1/models", "/api/oauth/profile"] {
+            let got = client.get(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(got.status(), StatusCode::OK, "{path}");
+        }
+        for _ in 0..12 {
+            assert_eq!(post_messages(&client, &base, "/v1/messages?beta=true").await, StatusCode::OK);
+        }
+
+        let went = inference_accounts(&captured);
+        let mut measuring = went[..2].to_vec();
+        measuring.sort();
+        assert_eq!(measuring, ["late", "soon"], "reeval={reeval_interval_ms:?}: {went:?}");
+        assert!(
+            went[2..].iter().all(|a| a == "soon"),
+            "reeval={reeval_interval_ms:?}: after both were measured: {went:?}"
+        );
+        proxy.shutdown(Duration::from_secs(2)).await;
+        up.abort();
+    }
+}
+
+/// An account that answers every measuring request with a header-less 429 is asked three times,
+/// then left alone (its time-based retry is covered in the account manager's unit tests).
+#[tokio::test]
+async fn header_less_429s_spend_the_measuring_chances_and_stop() {
+    let (port, captured, up) = spawn_fake_upstream(|req| {
+        if req.auth.as_deref() == Some("Bearer tok-soon") {
+            Response::builder()
+                .status(429)
+                .header("retry-after", "0")
+                .body(Full::new(Bytes::from_static(
+                    b"{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"x\"}}",
+                )))
+                .unwrap()
+        } else {
+            weekly_headers(req).body(Full::new(Bytes::from_static(b"{}"))).unwrap()
+        }
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = late_then_soon_config(port, &tmp);
+    let client = control_client(&cfg);
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    wait_until_async("three measuring attempts on `soon`", || async {
+        assert_eq!(post_messages(&client, &proxy.base_url(), "/v1/messages").await, StatusCode::OK);
+        inference_accounts(&captured).iter().filter(|a| *a == "soon").count() >= 3
+    })
+    .await;
+    let before = inference_accounts(&captured).len();
+    for _ in 0..6 {
+        assert_eq!(post_messages(&client, &proxy.base_url(), "/v1/messages").await, StatusCode::OK);
+    }
+    let after = inference_accounts(&captured)[before..].to_vec();
+    assert_eq!(after, vec!["late"; 6]);
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.abort();
+}
+
+/// Every status surface answers "does this Claude account have a 5h window" the same way: a
+/// live reading (an idle 0% one without a reset included) is a window, a lapsed one is not.
+#[tokio::test]
+async fn status_surfaces_report_a_five_hour_window_only_while_its_reading_is_live() {
+    let (port, _captured, up) = spawn_fake_upstream(|req| {
+        let now_s = now_ms() / 1000;
+        let resp = weekly_headers(req);
+        let resp = match req.auth.as_deref() {
+            // The window this answer describes is already over.
+            Some("Bearer tok-late") => resp
+                .header("anthropic-ratelimit-unified-5h-utilization", "0.10")
+                .header("anthropic-ratelimit-unified-5h-reset", (now_s - 1).to_string()),
+            Some("Bearer tok-soon") => resp
+                .header("anthropic-ratelimit-unified-5h-utilization", "0.10")
+                .header("anthropic-ratelimit-unified-5h-reset", (now_s + 3_600).to_string()),
+            _ => resp.header("anthropic-ratelimit-unified-5h-utilization", "0.0"),
+        };
+        resp.body(Full::new(Bytes::from_static(b"{}"))).unwrap()
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = late_then_soon_config(port, &tmp);
+    let mut idle = cfg.accounts[0].clone();
+    idle.id = "id-idle".to_string();
+    idle.name = "idle".to_string();
+    idle.account_uuid = Some("uuid-idle".to_string());
+    idle.access_token = Some("tok-idle".to_string());
+    cfg.accounts.push(idle);
+    let accounts = cfg.accounts.clone();
+    let client = control_client(&cfg);
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let get = |path: &'static str| {
+        // The identity header is what `accounts --json` sends: it matches live rows by it.
+        let req = client
+            .get(format!("{}{path}", proxy.base_url()))
+            .header("x-teamcodex-status-identity", "1");
+        async move { req.send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    // (`sessionWindowStated`, app JSON `fiveHourWindow`, remote status `fiveHourWindow`)
+    let answers = |local: &Value, remote: &Value| -> Vec<(Value, Option<bool>, Value)> {
+        let app = teamproxy_core::app_json::account_views(&accounts, Some(local));
+        (0..3)
+            .map(|i| {
+                (
+                    local["accounts"][i]["quota"]["sessionWindowStated"].clone(),
+                    app[i].five_hour_window,
+                    remote["accounts"][i]["fiveHourWindow"].clone(),
+                )
+            })
+            .collect()
+    };
+    let has = |v: bool| (json!(v), Some(v), json!(v));
+
+    // Nothing measured yet: no window is known, so none is shown.
+    let (local, remote) = (get("/teamclaude/status").await, get("/teamproxy/status").await);
+    assert_eq!(answers(&local, &remote), [has(false), has(false), has(false)]);
+
+    for _ in 0..3 {
+        assert_eq!(post_messages(&client, &proxy.base_url(), "/v1/messages").await, StatusCode::OK);
+    }
+    let (local, remote) = (get("/teamclaude/status").await, get("/teamproxy/status").await);
+    assert_eq!(answers(&local, &remote), [has(false), has(true), has(true)], "{local}");
+    assert_eq!(remote["accounts"][0]["session"], Value::Null);
+    assert_eq!(remote["accounts"][1]["session"]["pct"], 10);
+    assert!(remote["accounts"][1]["session"]["resetsAt"].is_string(), "{remote}");
+    assert_eq!(remote["accounts"][2]["session"]["pct"], 0);
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.abort();
+}

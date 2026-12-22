@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use teamproxy_core::app_json::{describe_error_reason_ko, mask_email};
+use teamproxy_core::app_json::{claude_session_window, describe_error_reason_ko, mask_email};
 use teamproxy_core::cli_tools::{self, ExternalCliStatus, ALL_EXTERNAL_CLIS};
 use teamproxy_core::byok::{
     clear_shared_byok_basic_auth, disable_byok, enable_byok, ensure_shared_byok_config,
@@ -1696,15 +1696,8 @@ fn build_accounts_from_live(
         } else {
             let tc_quota = tc_acct.and_then(|v| v.get("quota"));
             let primary_label = primary_gauge_label(pool);
-            let five_hour_window = a.get("fiveHourWindow").and_then(|v| v.as_bool());
-            if five_hour_window == Some(false) {
-                gauges.push(GaugeVm {
-                    label: primary_label.to_string(),
-                    percent: None,
-                    reset_text: String::new(),
-                    note: Some("5시간 제한 없음 (Ultra)".to_string()),
-                });
-            } else if let Some(ses) = a.get("session").filter(|v| !v.is_null()) {
+            let no_window = a.get("fiveHourWindow").and_then(|v| v.as_bool()) == Some(false);
+            if let Some(ses) = a.get("session").filter(|v| !v.is_null() && !no_window) {
                 let pct = unit_ratio_to_pct(
                     tc_quota
                         .and_then(|q| q.get("unified5h"))
@@ -1720,7 +1713,8 @@ fn build_accounts_from_live(
                     reset_text,
                     note: None,
                 });
-            } else {
+            } else if pool != PoolKind::Anthropic {
+                // A Claude account without a live 5h reading has no 5h window: no row.
                 gauges.push(GaugeVm {
                     label: primary_label.to_string(),
                     percent: None,
@@ -2259,9 +2253,6 @@ fn build_accounts_from_offline_config(
                     },
                 });
             } else {
-                let sws = q
-                    .and_then(|v| v.get("sessionWindowStated"))
-                    .and_then(|v| v.as_bool());
                 let agy_gemini = (pool == PoolKind::Agy)
                     .then(|| q.and_then(|v| v.get("agyGroups")).and_then(|g| g.get("gemini")))
                     .flatten();
@@ -2270,14 +2261,7 @@ fn build_accounts_from_offline_config(
                 let cursor_usage = (pool == PoolKind::Cursor)
                     .then(|| q.and_then(|v| v.get("cursorUsage")).filter(|v| v.is_object()))
                     .flatten();
-                if sws == Some(false) {
-                    gauges.push(GaugeVm {
-                        label: primary_gauge_label(pool).to_string(),
-                        percent: None,
-                        reset_text: String::new(),
-                        note: Some("5시간 제한 없음 (Ultra)".to_string()),
-                    });
-                } else {
+                if pool != PoolKind::Anthropic || q.is_some_and(|v| claude_session_window(v, now)) {
                     let u5 = q
                         .and_then(|v| v.get("unified5h"))
                         .and_then(|v| v.as_f64())
@@ -6608,13 +6592,14 @@ mod tests {
         assert_eq!(manual.as_deref(), Some("lt-1 [cine]"));
         assert_eq!(usable, 1);
         assert_eq!(cards.len(), 2);
+        let weekly = |c: &AccountCardVm| c.gauges.iter().find(|g| g.label == "주간(Wk)").unwrap().clone();
         // Usable accounts first (sorted by soonest reset time), unusable accounts below.
         assert_eq!(cards[0].name, "lt-1 [cine]");
         assert_eq!(cards[0].status_label, "수동");
-        assert!(cards[0].gauges[1].reset_text.contains("2일"));
+        assert!(weekly(&cards[0]).reset_text.contains("2일"));
         assert_eq!(cards[1].name, "lt-2 [kimron]");
         assert_eq!(cards[1].status_label, "한도");
-        assert!(cards[1].gauges[1].reset_text.contains("2시간"));
+        assert!(weekly(&cards[1]).reset_text.contains("2시간"));
     }
 
     #[test]
@@ -8640,6 +8625,72 @@ mod tests {
             assert_eq!(cards[0].gauges[0].label, primary_gauge_label(pool), "{pool:?}");
             assert_eq!(cards[0].gauges[0].percent, Some(40.0));
         }
+    }
+
+    fn gauge_labels(card: &AccountCardVm) -> Vec<&str> {
+        card.gauges.iter().map(|g| g.label.as_str()).collect()
+    }
+
+    #[test]
+    fn live_claude_cards_draw_a_five_hour_row_only_for_a_live_window() {
+        let now = now_ms();
+        let weekly = json!({"pct": 40, "resetsAt": null});
+        let tp = json!({"accounts": [
+            {"n": 1, "name": "gone", "usable": true, "state": "ready", "session": null, "fiveHourWindow": false, "weekly": weekly},
+            // An old server keeps saying `true` after the window is gone.
+            {"n": 2, "name": "old-server", "usable": true, "state": "ready", "session": null, "fiveHourWindow": true, "weekly": weekly},
+            {"n": 3, "name": "unmeasured", "usable": true, "state": "ready", "session": null, "fiveHourWindow": null, "weekly": null},
+            {"n": 4, "name": "live", "usable": true, "state": "ready", "fiveHourWindow": true, "weekly": weekly,
+             "session": {"pct": 10, "resetsAt": "2099-01-01T00:00:00Z"}},
+            {"n": 5, "name": "idle", "usable": true, "state": "ready", "fiveHourWindow": true, "weekly": weekly,
+             "session": {"pct": 0, "resetsAt": null}},
+        ]});
+        let cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        let (cards, ..) = build_accounts_from_live(PoolKind::Anthropic, &tp, None, &cfg, now);
+        let card = |n: &str| cards.iter().find(|c| c.name == n).unwrap();
+        for name in ["gone", "old-server", "unmeasured"] {
+            assert_eq!(gauge_labels(card(name)), ["주간(Wk)"], "{name}");
+        }
+        for (name, pct) in [("live", 10.0), ("idle", 0.0)] {
+            assert_eq!(gauge_labels(card(name)), ["5시간(Ses)", "주간(Wk)"], "{name}");
+            assert_eq!(card(name).gauges[0].percent, Some(pct), "{name}");
+        }
+        assert!(!card("live").gauges[0].reset_text.is_empty());
+        // Codex still says it is waiting for the first reading.
+        let cfg = TeamProxyConfig::create_default(PoolKind::Codex);
+        let (cards, ..) = build_accounts_from_live(PoolKind::Codex, &tp, None, &cfg, now);
+        let waiting = cards.iter().find(|c| c.name == "unmeasured").unwrap();
+        assert_eq!(gauge_labels(waiting), ["5시간(Ses)", "주간(Wk)"]);
+        assert_eq!(waiting.gauges[0].note.as_deref(), Some("측정 대기"));
+    }
+
+    #[test]
+    fn offline_claude_cards_draw_a_five_hour_row_only_for_a_live_window() {
+        let now = now_ms();
+        let cache = json!({"accounts": [
+            {"name": "ultra", "quota": {"unified7d": 0.4, "sessionWindowStated": false}},
+            {"name": "lapsed", "quota": {"unified5h": 0.1, "unified5hReset": now - 1, "unified7d": 0.4, "sessionWindowStated": true}},
+            {"name": "live", "quota": {"unified5h": 0.1, "unified5hReset": now + 3_600_000, "unified7d": 0.4, "sessionWindowStated": true}},
+        ]});
+        let (path, qpath) = temp_config_path_with_quota("offline-claude-5h", &cache);
+        let names = ["ultra", "lapsed", "live", "unknown"];
+        let build = |pool: PoolKind| {
+            let mut cfg = TeamProxyConfig::create_default(pool);
+            cfg.accounts = names.iter().map(|n| test_oauth_account(n, true)).collect();
+            build_accounts_from_offline_config(pool, &path, &cfg, now).0
+        };
+        let claude = build(PoolKind::Anthropic);
+        let codex = build(PoolKind::Codex);
+        let _ = std::fs::remove_file(&qpath);
+        let card = |n: &str| claude.iter().find(|c| c.name == n).unwrap();
+        for name in ["ultra", "lapsed", "unknown"] {
+            assert_eq!(gauge_labels(card(name)), ["주간(Wk)"], "{name}");
+        }
+        assert_eq!(gauge_labels(card("live")), ["5시간(Ses)", "주간(Wk)"]);
+        assert_eq!(card("live").gauges[0].percent, Some(10.0));
+        let unknown = codex.iter().find(|c| c.name == "unknown").unwrap();
+        assert_eq!(gauge_labels(unknown), ["5시간(Ses)", "주간(Wk)"]);
+        assert_eq!(unknown.gauges[0].note.as_deref(), Some("서버 중지됨"));
     }
 
     #[test]

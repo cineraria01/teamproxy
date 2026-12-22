@@ -1,7 +1,8 @@
 //! Machine-readable JSON output helpers (`docs/install/APP-INSTALL.md`):
 //! `--json` account views, email masking, and line-JSON login events.
 
-use crate::config::AccountConfig;
+use crate::account_manager::session_window_live;
+use crate::config::{now_ms, AccountConfig};
 use crate::subscription::normalize_subscription_cancellation;
 use chrono::{TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,18 @@ pub struct WindowView {
 pub struct ClaudeGptView {
     pub five_hour: WindowView,
     pub seven_day: WindowView,
+}
+
+/// Whether a Claude account entry's `quota` JSON describes a 5h window that exists now: the
+/// server's `sessionWindowStated` answer, checked against the reading itself because servers up
+/// to 2.0.44 (and the `.quota.json` cache) keep `true` after the window is gone.
+pub fn claude_session_window(quota: &Value, now: i64) -> bool {
+    quota.get("sessionWindowStated").and_then(|v| v.as_bool()) != Some(false)
+        && session_window_live(
+            quota.get("unified5h").and_then(|v| v.as_f64()),
+            quota.get("unified5hReset").and_then(|v| v.as_i64()),
+            now,
+        )
 }
 
 /// Machine-readable account entry for `<pool> accounts --json` and `<pool> status --json`.
@@ -109,6 +122,7 @@ pub fn account_views(config_accounts: &[AccountConfig], live_status: Option<&Val
         .map(|idx| &live_items[idx])
     };
 
+    let now = now_ms();
     config_accounts
         .iter()
         .enumerate()
@@ -186,9 +200,10 @@ pub fn account_views(config_accounts: &[AccountConfig], live_status: Option<&Val
                     .and_then(|v| v.as_u64())
                     .map(|v| v as usize),
                 five_hour,
+                // Only Claude logins are stated; everyone else stays `null`.
                 five_hour_window: q
-                    .and_then(|qv| qv.get("sessionWindowStated"))
-                    .and_then(|v| v.as_bool()),
+                    .filter(|qv| qv.get("sessionWindowStated").is_some_and(|v| v.is_boolean()))
+                    .map(|qv| claude_session_window(qv, now)),
                 seven_day,
                 quota_updated_at: iso_from_ms(q.and_then(|qv| qv.get("updatedAt")).and_then(|v| v.as_i64())),
                 quota_stale: live

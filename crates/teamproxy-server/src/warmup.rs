@@ -1355,8 +1355,19 @@ impl WarmupController {
                 {
                     headers.insert("anthropic-ratelimit-unified-status", status);
                 }
-                // Only an explicit `five_hour: null` states "no 5-hour window" (Ultra); an idle
-                // window without a reset says nothing about it. A poll is not a served request.
+                // An idle window (0%, no reset) is still a window: record it, unless a reading of a
+                // window that is still running is held (that one stands until it ends).
+                self.am.sweep_expired();
+                if parsed.idle_five_hour
+                    && self.am.account_quota(acct.id).is_some_and(|q| q.unified5h.is_none())
+                {
+                    headers.insert(
+                        "anthropic-ratelimit-unified-5h-utilization",
+                        http::HeaderValue::from_static("0"),
+                    );
+                }
+                // Only an explicit `five_hour: null` states "no 5-hour window" (Ultra). A poll is
+                // not a served request.
                 self.am
                     .update_quota_observed(acct.id, &headers, parsed.no_five_hour.then_some(200));
                 let mut inner = self.inner.lock().unwrap();
@@ -1928,6 +1939,8 @@ mod tests {
         let views = w.am.get_status(true);
         let stated = |i: usize| views["accounts"][i]["quota"]["sessionWindowStated"].clone();
         assert_ne!(stated(0), json!(false), "an idle 5h window was read as Ultra");
+        assert_eq!(stated(0), json!(true));
+        assert_eq!(views["accounts"][0]["quota"]["unified5h"], json!(0.0));
         assert_eq!(stated(1), json!(false));
     }
 

@@ -46,6 +46,12 @@ pub fn model_quota_label(model: Option<&str>) -> Option<&'static str> {
     re.is_match(m).then_some("7d_oi")
 }
 
+/// The inference path (`count_tokens`, `batches` and the other `/v1/*` lookups are not): only its
+/// answers carry the account's quota headers.
+pub fn is_anthropic_inference_path(url: &str) -> bool {
+    url.split('?').next().unwrap_or("") == "/v1/messages"
+}
+
 /// Detect Anthropic entitlement 404: `not_found_error` whose message is exactly `model: <id>`.
 /// The upstream never knows a bracket suffix (`[1m]`), so the model is compared without it.
 pub fn is_anthropic_model_not_found(body: &str, model: Option<&str>) -> bool {
@@ -101,6 +107,8 @@ pub struct AnthropicUsageHeaders {
     pub headers: http::HeaderMap,
     /// `five_hour: null` stated explicitly (the account has no 5-hour window, e.g. Ultra).
     pub no_five_hour: bool,
+    /// The 5-hour window exists but is idle (0%, no reset yet), so `headers` says nothing of it.
+    pub idle_five_hour: bool,
 }
 
 /// Translate an `/api/oauth/usage` report into `anthropic-ratelimit-unified-*` headers.
@@ -192,9 +200,14 @@ pub fn parse_anthropic_usage_headers(val: &Value, now_ms: i64) -> Result<Anthrop
         .as_object()
         .and_then(|o| o.get("five_hour"))
         .is_some_and(Value::is_null);
+    let idle_five_hour = five.is_some_and(|w| {
+        w.get("utilization").and_then(Value::as_f64) == Some(0.0)
+            && w.get("resets_at").is_none_or(Value::is_null)
+    });
     Ok(AnthropicUsageHeaders {
         headers,
         no_five_hour,
+        idle_five_hour,
     })
 }
 
@@ -692,6 +705,16 @@ mod tests {
     use crate::providers::test_support::{spawn_mock, MockResponse};
     use teamproxy_testkit::{closed_port, never_finishes, raw_http, within};
 
+    #[test]
+    fn only_v1_messages_itself_is_the_inference_path() {
+        for url in ["/v1/messages", "/v1/messages?beta=true"] {
+            assert!(is_anthropic_inference_path(url), "{url}");
+        }
+        for url in ["/v1/messages/count_tokens?beta=true", "/v1/messages/batches", "/v1/models", "/api/oauth/profile", ""] {
+            assert!(!is_anthropic_inference_path(url), "{url}");
+        }
+    }
+
     const NOW: i64 = 1_800_000_000_000;
 
     fn iso(ms: i64) -> String {
@@ -818,6 +841,7 @@ mod tests {
         });
         let parsed = parse_anthropic_usage_headers(&idle, NOW).unwrap();
         assert!(!parsed.no_five_hour);
+        assert!(parsed.idle_five_hour);
         assert!(parsed.headers.get("anthropic-ratelimit-unified-5h-utilization").is_none());
 
         let ultra = json!({

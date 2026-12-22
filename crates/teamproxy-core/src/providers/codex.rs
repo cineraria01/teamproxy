@@ -341,6 +341,14 @@ pub fn codex_usage_limit_body(
     json!({ "error": err })
 }
 
+/// The responses inference path in any spelling the proxy accepts (`/responses`, `/v1/responses`,
+/// `/codex/responses`, `/codex/v1/responses`): only its answers carry the `x-codex-*` quota headers.
+pub fn is_codex_inference_path(url: &str) -> bool {
+    let path = url.split('?').next().unwrap_or("");
+    let path = path.strip_prefix("/codex").unwrap_or(path);
+    path.strip_prefix("/v1").unwrap_or(path) == "/responses"
+}
+
 pub fn is_codex_overload_code(code: Option<&str>) -> bool {
     matches!(code, Some("server_is_overloaded" | "slow_down"))
 }
@@ -632,6 +640,16 @@ pub fn codex_statusline_args(
 mod tests {
     use super::*;
     use crate::providers::test_support::{fake_jwt, spawn_mock, MockResponse};
+
+    #[test]
+    fn responses_is_the_inference_path_in_every_accepted_spelling() {
+        for url in ["/responses", "/v1/responses?a=1", "/codex/responses", "/codex/v1/responses"] {
+            assert!(is_codex_inference_path(url), "{url}");
+        }
+        for url in ["/v1/models", "/codex/responses/compact", "/wham/usage", "/v10/responses", ""] {
+            assert!(!is_codex_inference_path(url), "{url}");
+        }
+    }
 
     #[test]
     fn actor_header_is_the_name_codex_reads() {

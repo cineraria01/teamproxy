@@ -77,10 +77,12 @@ use teamproxy_core::providers::gateway::{
     resolve_account_base_url,
     DEFAULT_OPENROUTER_REFERER, DEFAULT_OPENROUTER_TITLE,
 };
-use teamproxy_core::providers::anthropic::{is_anthropic_model_not_found, model_quota_label};
+use teamproxy_core::providers::anthropic::{
+    is_anthropic_inference_path, is_anthropic_model_not_found, model_quota_label,
+};
 use teamproxy_core::providers::codex::{
-    codex_usage_limit_body, is_codex_overload_code, normalize_codex_request_body,
-    CODEX_ACTOR_AUTHORIZATION_HEADER,
+    codex_usage_limit_body, is_codex_inference_path, is_codex_overload_code,
+    normalize_codex_request_body, CODEX_ACTOR_AUTHORIZATION_HEADER,
 };
 
 /// Marker header the `teamcodex` wrapper sets on its own Codex invocations: local only, never
@@ -3287,6 +3289,13 @@ async fn forward_request(
     } else {
         orig_body
     };
+    // Only an inference answer carries the account's quota headers; the other pools are not
+    // measured through their responses.
+    let measures_quota = match pool {
+        PoolKind::Anthropic => method == Method::POST && is_anthropic_inference_path(&target),
+        PoolKind::Codex => method == Method::POST && is_codex_inference_path(&target),
+        _ => true,
+    };
     let replay_safe = matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
     let queue_timeout_ms = cfg.overflow_queue_timeout_ms.unwrap_or(15_000);
     let rate_limit_failovers = cfg.rate_limit_failovers.unwrap_or(1);
@@ -3393,12 +3402,13 @@ async fn forward_request(
         };
         let mut acquired = shared
             .account_manager
-            .acquire_account(
+            .acquire_account_for(
                 ex_opt,
                 queue_timeout_ms,
                 affinity_key.as_deref(),
                 primary_model,
                 None,
+                measures_quota,
             )
             .await;
         if acquired.is_none() && agy_meta_prefer_gemini {

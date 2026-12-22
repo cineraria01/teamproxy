@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use teamproxy_core::account_manager::threshold_consistent_pct;
+use teamproxy_core::app_json::claude_session_window;
 use teamproxy_core::config::{
     load_config, now_ms, read_server_state, PoolKind, TeamProxyConfig, DEFAULT_SWITCH_THRESHOLD,
 };
@@ -202,6 +203,12 @@ pub fn normalize_status_for_render(data: &Value) -> Cow<'_, Value> {
         }
     }
     Cow::Owned(out)
+}
+
+/// Whether this row has a 5h window to show. Claude accounts have one only while the server
+/// reports a live reading; every other pool's cell is always there (`-` until measured).
+fn has_5h_window(acct: &Value, pool: PoolKind, now: i64) -> bool {
+    pool != PoolKind::Anthropic || acct.get("quota").is_some_and(|q| claude_session_window(q, now))
 }
 
 /// `$used/$limit` (or `$used`) for a Gateway account's credit, empty when unknown.
@@ -408,15 +415,8 @@ pub fn render_pool_table(data: &Value, pool: PoolKind, width: usize, color: bool
         .and_then(|m| m.get("name"))
         .and_then(|v| v.as_str());
 
-    // Ultra accounts state `sessionWindowStated: false` — drop 5h column when EVERY Claude account states it.
-    let drop_5h = pool == PoolKind::Anthropic
-        && !accounts.is_empty()
-        && accounts.iter().all(|a| {
-            a.get("quota")
-                .and_then(|q| q.get("sessionWindowStated"))
-                .and_then(|v| v.as_bool())
-                == Some(false)
-        });
+    // No 5h column when no Claude account has a 5h window now.
+    let show_5h = accounts.iter().any(|a| has_5h_window(a, pool, now));
 
     for (n, acct) in sorted_accounts(accounts) {
         let q = acct.get("quota").unwrap_or(&Value::Null);
@@ -512,9 +512,8 @@ pub fn render_pool_table(data: &Value, pool: PoolKind, width: usize, color: bool
                 ));
             }
             _ => {
-                if !drop_5h {
-                    let sws = q.get("sessionWindowStated").and_then(|v| v.as_bool());
-                    if sws == Some(false) {
+                if show_5h {
+                    if !has_5h_window(acct, pool, now) {
                         // Same visible width as a bar: coloured bars have no brackets.
                         let cell_w = if color { bar_w } else { bar_w + 2 };
                         line.push_str(&format!(" 5h {}", center("none", cell_w)));
@@ -596,6 +595,7 @@ pub fn fit_pool(
         .get("manualAccount")
         .and_then(|m| m.get("name"))
         .and_then(|v| v.as_str());
+    let show_5h = accounts.iter().any(|a| has_5h_window(a, pool, now));
     let cells: Vec<String> = sorted_accounts(accounts)
         .into_iter()
         .map(|(n, acct)| {
@@ -624,11 +624,16 @@ pub fn fit_pool(
                 PoolKind::Grok => format!("RL{}", pct_fmt(q.get("unified5h").and_then(|v| v.as_f64()))),
                 PoolKind::Cursor => format!("Use{}", pct_fmt(q.get("unified5h").and_then(|v| v.as_f64()))),
                 PoolKind::Gateway => format!("Cr{}", pct_fmt(q.get("unified7d").and_then(|v| v.as_f64()))),
-                _ => format!(
-                    "5h{} 7d{}",
-                    pct_fmt(q.get("unified5h").and_then(|v| v.as_f64())),
-                    pct_fmt(q.get("unified7d").and_then(|v| v.as_f64()))
-                ),
+                _ => {
+                    let five = if !show_5h {
+                        String::new()
+                    } else if has_5h_window(acct, pool, now) {
+                        format!("5h{} ", pct_fmt(q.get("unified5h").and_then(|v| v.as_f64())))
+                    } else {
+                        "5hnone ".to_string()
+                    };
+                    format!("{five}7d{}", pct_fmt(q.get("unified7d").and_then(|v| v.as_f64())))
+                }
             };
             let manual_tag = if manual_name == Some(name_raw) {
                 " manual"
@@ -1072,6 +1077,72 @@ mod tests {
             assert!(ultra.contains("none"), "{ultra:?}");
             assert_eq!(visible_len(ultra), visible_len(normal), "color={color}: {ultra:?} vs {normal:?}");
         }
+    }
+
+    /// Claude rows with these `(name, quota)` pairs, rendered as (table, compact cells).
+    fn claude_renders(quotas: &[(&str, Value)], now: i64) -> (String, String) {
+        let accounts: Vec<Value> = quotas
+            .iter()
+            .enumerate()
+            .map(|(i, (name, quota))| {
+                json!({ "name": name, "planType": "max", "enabled": true, "status": "active",
+                        "usable": true, "inflight": 0, "order": i + 1, "quota": quota })
+            })
+            .collect();
+        let status = json!({ "switchThreshold": 0.99, "accounts": accounts });
+        let table = render_pool_table(&status, PoolKind::Anthropic, 120, false, now).join("\n");
+        let compact = fit_pool(&status, PoolKind::Anthropic, 2, 200, false, None, now).join("\n");
+        (table, compact)
+    }
+
+    #[test]
+    fn claude_accounts_without_a_live_five_hour_window_show_no_5h_anywhere() {
+        let now = 1_700_000_000_000i64;
+        for quota in [
+            // This server's answer, an old server's leftover flag, never measured, and a lapsed reading.
+            json!({ "unified5h": null, "unified7d": 0.4, "sessionWindowStated": false }),
+            json!({ "unified5h": null, "unified7d": 0.4, "sessionWindowStated": true }),
+            json!({ "unified5h": null, "unified7d": null, "sessionWindowStated": null }),
+            json!({ "unified5h": 0.1, "unified5hReset": now - 1, "unified7d": 0.4, "sessionWindowStated": true }),
+        ] {
+            let (table, compact) = claude_renders(&[("a", quota.clone()), ("b", quota.clone())], now);
+            assert!(!table.contains("5h"), "{quota}: {table}");
+            assert!(!compact.contains("5h"), "{quota}: {compact}");
+            assert!(table.contains("7d") && compact.contains("7d"), "{table} / {compact}");
+        }
+    }
+
+    #[test]
+    fn one_live_five_hour_window_keeps_the_column_and_the_other_account_reads_none() {
+        let now = 1_700_000_000_000i64;
+        let none = json!({ "unified5h": null, "unified7d": 0.4, "sessionWindowStated": true });
+        let live = json!({ "unified5h": 0.25, "unified5hReset": now + 3_600_000, "unified7d": 0.5,
+                           "sessionWindowStated": true });
+        let idle = json!({ "unified5h": 0.0, "unified5hReset": null, "unified7d": 0.5,
+                           "sessionWindowStated": true });
+        let (table, compact) = claude_renders(&[("gone", none.clone()), ("live", live)], now);
+        let row = |t: &str, n: &str| t.lines().find(|l| l.contains(n)).unwrap().to_string();
+        assert!(row(&table, "gone").contains("none"), "{table}");
+        assert!(row(&table, "live").contains("25%") && row(&table, "live").contains("1h0m"), "{table}");
+        assert!(compact.contains("5hnone 7d40") && compact.contains("5h25 7d50"), "{compact}");
+        let (table, compact) = claude_renders(&[("gone", none), ("idle", idle)], now);
+        assert!(row(&table, "idle").contains(" 5h ") && row(&table, "idle").contains("0%"), "{table}");
+        assert!(compact.contains("5h0 7d50"), "{compact}");
+    }
+
+    #[test]
+    fn codex_rows_keep_their_5h_cell_when_it_is_unmeasured() {
+        let status = json!({ "accounts": [
+            { "name": "c1", "enabled": true, "status": "active", "usable": true, "order": 1,
+              "quota": { "unified5h": null, "unified7d": 0.3, "sessionWindowStated": null } },
+            { "name": "c2", "enabled": true, "status": "active", "usable": true, "order": 2,
+              "quota": { "unified5h": null, "unified7d": 0.3, "sessionWindowStated": null } }
+        ] });
+        let now = 1_700_000_000_000i64;
+        let table = render_pool_table(&status, PoolKind::Codex, 120, false, now).join("\n");
+        assert_eq!(table.matches(" 5h ").count(), 2, "{table}");
+        let compact = fit_pool(&status, PoolKind::Codex, 2, 200, false, None, now).join("\n");
+        assert_eq!(compact.matches("5h- 7d30").count(), 2, "{compact}");
     }
 
     #[test]
