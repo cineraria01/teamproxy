@@ -176,6 +176,11 @@ fn lookup_status<T>(lookup: &Result<T>) -> Option<u16> {
 fn identity_unconfirmed(pool: PoolKind, status: Option<u16>) -> anyhow::Error {
     let title = pool.display_title();
     match status {
+        // A long-lived `claude setup-token` token works for requests but never has the
+        // `user:profile` scope, so logging in again would not help it.
+        Some(403) if pool == PoolKind::Anthropic => anyhow!(
+            "이 토큰에는 계정 정보를 볼 권한이 없어(HTTP 403) 어느 계정인지 확인할 수 없습니다. 저장하지 않았습니다. `claude setup-token`으로 만든 장기 토큰이 이렇습니다 — 장기 토큰 계정은 설정 파일의 accounts에 직접 넣어야 합니다."
+        ),
         Some(code @ (401 | 403)) => anyhow!(
             "{title} 로그인 토큰이 거부되어(HTTP {code}) 어느 계정인지 확인하지 못했습니다. 저장하지 않았습니다. `{} login`으로 다시 로그인하세요.",
             pool.cli_name()
@@ -311,8 +316,13 @@ mod tests {
                 };
                 let err = enrich_oauth_input(pool, &cfg, &mut i, None).await.unwrap_err().to_string();
                 assert!(err.contains("저장하지 않았습니다"), "{pool:?} {status}: {err}");
-                assert_eq!(err.contains("다시 로그인"), relogin, "{pool:?} {status}: {err}");
-                assert_eq!(err.contains("잠시 뒤"), !relogin, "{pool:?} {status}: {err}");
+                // A long-lived `claude setup-token` token is refused the profile for good: a new
+                // login is not what it lacks.
+                let long_lived = pool == PoolKind::Anthropic && status == 403;
+                assert_eq!(err.contains("setup-token"), long_lived, "{pool:?} {status}: {err}");
+                let relogin = relogin && !long_lived;
+                assert_eq!(err.contains("로그인하세요"), relogin, "{pool:?} {status}: {err}");
+                assert_eq!(err.contains("잠시 뒤"), !relogin && !long_lived, "{pool:?} {status}: {err}");
                 assert!(!err.contains("a@x.com") && !err.contains(&i.access_token), "{err}");
             }
         }
