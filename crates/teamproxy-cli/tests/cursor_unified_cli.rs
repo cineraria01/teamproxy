@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use teamproxy_core::cli_tools::{UnifiedCliOnly, ALL_EXTERNAL_CLIS};
-use teamproxy_core::config::{save_config_atomic, PoolKind, TeamProxyConfig};
+use teamproxy_core::config::{pool_config_path, save_config_atomic, PoolKind, TeamProxyConfig};
 use teamproxy_testkit::closed_port;
 
 fn tool(name: &str) -> Command {
@@ -151,8 +151,14 @@ fn status_text_and_doctor_tell_a_unified_build_from_a_missing_cli() {
     assert!(text.contains("[통합판만 있음]") && text.contains(&message) && !text.contains("[미설치]"), "{text}");
 
     let cfg_dir = home.join("cfg");
-    std::fs::create_dir_all(&cfg_dir).unwrap();
-    let doctor = |json: bool| {
+    // On closed ports: a pool without a config is looked for on its default port, where this
+    // machine's real server may run.
+    for pool in PoolKind::ALL {
+        let mut cfg = TeamProxyConfig::create_default(pool);
+        cfg.proxy.port = closed_port();
+        save_config_atomic(&pool_config_path(&cfg_dir, pool), &cfg).unwrap();
+    }
+    let doctor =|json: bool| {
         let mut args = vec!["doctor", "--config-dir", cfg_dir.to_str().unwrap()];
         args.extend(json.then_some("--json"));
         teamproxy(&home, &args).output().unwrap()

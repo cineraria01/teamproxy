@@ -2375,7 +2375,7 @@ mod tests {
         let link = |target: &str| {
             assert!(Command::new("ln").args(["-s", target]).arg(&cfg).status().unwrap().success());
         };
-        let (_, ops) = fake_ops(Fake { default_config: cfg.clone(), ..Fake::default() });
+        let (fake, ops) = fake_ops(Fake { default_config: cfg.clone(), ..Fake::default() });
 
         link("dotfiles/claude.json");
         let report = purge_pool_with(&ops, PoolKind::Anthropic, &cfg).await.unwrap();
@@ -2389,6 +2389,10 @@ mod tests {
         write_config(&home, closed_port(), false);
         assert_eq!(purge_pool_with(&ops, PoolKind::Anthropic, &cfg).await.unwrap(), PurgeReport::default());
         link("dotfiles/none.json");
+        // Such a link names no port; the recorded server does, so the pool's default port — where
+        // this machine's real server may run — is not looked at.
+        fake.add_server(31, None);
+        record_state(&cfg, 31, closed_port());
         assert_eq!(purge_pool_with(&ops, PoolKind::Anthropic, &cfg).await.unwrap(), PurgeReport::default());
         assert!(cfg.symlink_metadata().is_err());
     }

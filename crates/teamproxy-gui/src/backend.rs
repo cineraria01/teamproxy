@@ -2764,6 +2764,11 @@ fn unreadable_config_message(cfg_path: &Path, e: &anyhow::Error) -> String {
     redact_log_line(&format!("설정 파일을 읽지 못했습니다({}): {e}", cfg_path.display()))
 }
 
+/// Whether the `.server.json` beside `cfg_path` names a port and a process that is alive.
+fn recorded_server_alive(cfg_path: &Path) -> bool {
+    read_server_state(cfg_path).is_some_and(|st| st.pid > 0 && st.port > 0 && is_process_alive(st.pid))
+}
+
 /// Whether a teamproxy server answers on this local port. Asked without any key, so it cannot say
 /// whose server it is.
 async fn teamproxy_answers(client: Option<&reqwest::Client>, port: u16) -> bool {
@@ -2906,7 +2911,10 @@ async fn probe_single_pool_at(
 ) -> (PoolOverview, Option<PoolDetailSnapshot>) {
     let cfg_path = cfg_path.to_path_buf();
     let (cfg, config_error) = config_for_display(&cfg_path, pool);
-    let local_c = shared_local_client();
+    // A config that cannot be read names no port, and whoever holds the pool's default one may
+    // serve another config: only the live server recorded beside this config is asked.
+    let local_c = shared_local_client()
+        .filter(|_| config_error.is_none() || recorded_server_alive(&cfg_path));
     // Once per tick and pool: the identity proof (if needed) gates the key for every request below.
     let LocalControl { port, endpoint } = resolve_local_control(local_c, &cfg_path, &cfg).await;
     let remote_c = shared_remote_client();
@@ -7065,11 +7073,28 @@ mod tests {
         says_why(&detail.config_error);
         assert_eq!(overview.usage.source, UsageSource::ConfigUnreadable);
 
-        // It is gone: not running, and still an error rather than an empty pool.
-        write_test_state(&cfg_path, 4_000_000, teamproxy_testkit::closed_port(), Some(1));
-        let (overview, detail) = probe().await;
-        assert!(!overview.running && !detail.unwrap().running);
-        says_why(&overview.config_error);
+        // It is gone — its record names a dead process, or there is none: not running, and still an
+        // error rather than an empty pool. Neither the recorded port, held by somebody else by now,
+        // nor the pool's default one (this machine's real server) counts as this config's server.
+        write_test_state(&cfg_path, 4_000_000, server.port, Some(1));
+        let asked = server.requests().len();
+        for recorded in [true, false] {
+            if !recorded {
+                std::fs::remove_file(teamproxy_core::config::get_server_state_path(&cfg_path)).unwrap();
+            }
+            assert!(!recorded_server_alive(&cfg_path));
+            let (overview, detail) = probe().await;
+            assert!(!overview.running && !detail.unwrap().running, "recorded: {recorded}");
+            says_why(&overview.config_error);
+        }
+        assert_eq!(server.requests().len(), asked);
+
+        // Once the config can be read again, its own port is enough: no record is needed.
+        let readable = identity_test_config(server.port, Some(LOCAL_KEY));
+        teamproxy_core::config::save_config_atomic(&cfg_path, &readable).unwrap();
+        assert_eq!(probe().await.0.config_error, None);
+        assert!(server.requests().len() > asked, "the configured port is asked");
+        std::fs::write(&cfg_path, "{").unwrap();
 
         says_why(&build_instant_offline_detail_with(PoolKind::Anthropic, &cfg_path, None).config_error);
     }
@@ -9457,7 +9482,10 @@ mod tests {
     #[test]
     fn gui_registers_only_executables_that_will_still_be_there() {
         let (dir, in_temp, _, _) = install_layout("lasting-exe");
-        let lasting = std::env::current_exe().unwrap(); // target/debug/deps/…: a development build
+        // A development build, wherever this test binary itself was built.
+        let lasting = dir.join("target").join("debug").join("teamproxy-gui");
+        std::fs::create_dir_all(lasting.parent().unwrap()).unwrap();
+        std::fs::write(&lasting, b"development build").unwrap();
         assert_eq!(autostart_exe(Some(&lasting)), Ok(lasting.clone()));
         assert!(autostart_exe(Some(&in_temp)).unwrap_err().contains("임시 폴더"));
         let replaced = lasting.with_file_name("teamproxy-gui (deleted)");

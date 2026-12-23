@@ -528,8 +528,11 @@ fn doctor_runs_read_only_without_a_server_and_reports_json() {
     }];
     let claude_cfg = cfg_dir.join("teamclaude.json");
     save_config_atomic(&claude_cfg, &cfg).unwrap();
-    // Codex: broken JSON.
+    // Codex: broken JSON. Grok: no config. Both are looked for on their default ports, whoever
+    // holds those: no assertion below depends on it.
     std::fs::write(cfg_dir.join("teamcodex.json"), "{ broken").unwrap();
+    close_missing_pools(&cfg_dir);
+    std::fs::remove_file(cfg_dir.join("teamgrok.json")).unwrap();
     let before_tree = snapshot_tree(tmp.path());
 
     let child = Command::new(bin_path())
@@ -735,6 +738,8 @@ fn gateway_multicall_add_presets_and_env_command() {
     let dir = tempfile::tempdir().unwrap();
     let cfg_path = dir.path().join("teamgateway.json");
     let shared_byok_path = dir.path().join("teamproxy-byok.json");
+    let cfg = config_on_closed_port(PoolKind::Gateway);
+    save_config_atomic(&cfg_path, &cfg).unwrap();
 
     // 1. Add OpenRouter preset
     let out1 = std::process::Command::new(bin)
@@ -817,11 +822,13 @@ fn gateway_multicall_add_presets_and_env_command() {
         .unwrap();
     assert!(out_env.status.success());
     let env_txt = String::from_utf8_lossy(&out_env.stdout);
-    assert!(env_txt.contains("export OPENAI_BASE_URL='http://127.0.0.1:3461/v1'"), "{env_txt}");
-    assert!(env_txt.contains("export ANTHROPIC_BASE_URL='http://127.0.0.1:3461'"), "{env_txt}");
+    let url = format!("http://127.0.0.1:{}", cfg.proxy.port);
+    assert!(env_txt.contains(&format!("export OPENAI_BASE_URL='{url}/v1'")), "{env_txt}");
+    assert!(env_txt.contains(&format!("export ANTHROPIC_BASE_URL='{url}'")), "{env_txt}");
 
     // 5. A default model carrying shell syntax is printed as one inert single-quoted word.
     let hostile_cfg = dir.path().join("teamgateway-hostile.json");
+    save_config_atomic(&hostile_cfg, &cfg).unwrap();
     let out_add = std::process::Command::new(bin)
         .args([
             "gateway", "add", "--preset", "openrouter", "--name", "evil", "--api-key", "sk-or-v1-x",
@@ -851,6 +858,7 @@ fn gateway_multicall_add_presets_and_env_command() {
 fn gateway_add_reads_the_key_from_standard_input() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg_path = tmp.path().join("teamgateway.json");
+    save_config_atomic(&cfg_path, &config_on_closed_port(PoolKind::Gateway)).unwrap();
     let add = |name: &str, extra: &[&str], piped: &str| {
         let mut args = vec!["gateway", "add", "--name", name, "--json", "--config", cfg_path.to_str().unwrap()];
         args.extend(extra);
@@ -1192,7 +1200,7 @@ fn uninstall_purge_of_a_linked_config_says_the_real_file_stays() {
         let (cfg_dir, bin_dir) = (home.join("cfg"), home.join("bin"));
         let real = home.join("dotfiles").join("claude.json");
         std::fs::create_dir_all(&cfg_dir).unwrap();
-        save_config_atomic(&real, &lifecycle_config(PoolKind::Anthropic)).unwrap();
+        save_config_atomic(&real, &config_on_closed_port(PoolKind::Anthropic)).unwrap();
         let cfg_path = cfg_dir.join("teamclaude.json");
         assert!(Command::new("ln").arg("-s").args([&real, &cfg_path]).status().unwrap().success());
 
@@ -1429,6 +1437,17 @@ fn config_on_closed_port(pool: PoolKind) -> TeamProxyConfig {
     cfg
 }
 
+/// Gives every pool without a config in `cfg_dir` one on a closed port: a pool without a config is
+/// looked for on its default port, where this machine's real server may run.
+fn close_missing_pools(cfg_dir: &std::path::Path) {
+    for pool in PoolKind::ALL {
+        let path = teamproxy_core::config::pool_config_path(cfg_dir, pool);
+        if !path.exists() {
+            save_config_atomic(&path, &config_on_closed_port(pool)).unwrap();
+        }
+    }
+}
+
 /// The CLI's start wait is the config's `lifecycleWaitMs`, not the product default — which is
 /// what lets [`lifecycle_config`] put every daemon test here under [`HANG_GUARD`]. The child can
 /// never be ready (its `.server.json` path is a directory, so it serves but never records
@@ -1496,6 +1515,10 @@ impl ServerGuard {
 
 impl Drop for ServerGuard {
     fn drop(&mut self) {
+        // Neither a config nor a recorded server (purged): `stop` would look at the default port.
+        if !self.cfg_path.exists() && teamproxy_core::config::read_server_state(&self.cfg_path).is_none() {
+            return;
+        }
         let cfg = self.cfg_path.to_string_lossy().to_string();
         let stop = spawn_cli(&self.home, &self.cfg_path, &[self.pool, "stop", "--json", "--config", &cfg]);
         let _ = wait_child_or_kill(stop);
@@ -2368,6 +2391,7 @@ fn doctor_suggests_cli_install_for_missing_external_clis() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg_dir = tmp.path().join("cfg");
     std::fs::create_dir_all(&cfg_dir).unwrap();
+    close_missing_pools(&cfg_dir);
     let dir = cfg_dir.to_str().unwrap();
 
     let out = run_isolated(&mut isolated_cli_command(tmp.path(), &["doctor", "--json", "--config-dir", dir]));
@@ -2581,15 +2605,15 @@ fn self_update_check_reads_a_loopback_release_and_a_dev_build_never_downloads() 
 fn cli_rename_by_index_and_name_and_validation_errors() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg_path = tmp.path().join("teamgateway.json");
-    let raw = r#"{
+    let raw = json!({
         "provider": "gateway",
-        "proxy": { "port": 3461, "apiKey": "tc-test-key-0123456789abcdef" },
+        "proxy": { "port": closed_port(), "apiKey": "tc-test-key-0123456789abcdef" },
         "accounts": [
             { "name": "opengateway-1", "type": "apikey", "apiKey": "sk-gw-1" },
             { "name": "alpha-2", "type": "apikey", "apiKey": "sk-gw-2" }
         ]
-    }"#;
-    std::fs::write(&cfg_path, raw).unwrap();
+    });
+    std::fs::write(&cfg_path, raw.to_string()).unwrap();
 
     // 1. Rename by 1-based index
     let out = run_in(tmp.path(), &cfg_path, &["gateway", "rename", "1", "gw-main", "--json"]);
@@ -3330,7 +3354,7 @@ fn unverified_port_holder_receives_no_proxy_key_from_run_use_reload_or_api() {
 /// `reload` ends with what the pass really did, the same way in all four ways to call it (local or
 /// remote pool, text or `--json`): a pass that measured nothing or broke off is a failure and says
 /// why, a partial one is a success that says how many it missed, and a pool with nothing to
-/// measure is no failure.
+/// measure is a failure too.
 #[test]
 fn reload_exit_code_and_text_follow_what_was_measured() {
     // (server answer, exit code, texts the answer must show)
@@ -4392,6 +4416,8 @@ fn doctor_config_dir_reports_server_path_and_flags_unused_legacy_copy() {
     let mut claude = TeamProxyConfig::create_default(PoolKind::Anthropic);
     claude.proxy.port = closed_port();
     save_config_atomic(&x.join("teamclaude.json"), &claude).unwrap();
+    close_missing_pools(&x);
+    close_missing_pools(&default_dir);
 
     let doctor = |dir: &std::path::Path, env: Option<&std::path::Path>| {
         let mut cmd = byok_location_cmd(home, &["doctor", "--json", "--config-dir", dir.to_str().unwrap()]);
@@ -4449,6 +4475,7 @@ fn doctor_config_dir_reports_server_path_and_flags_unused_legacy_copy() {
     let mut codex = TeamProxyConfig::create_default(PoolKind::Codex);
     codex.proxy.port = closed_port();
     codex.shared_byok_config = Some(p_file.to_string_lossy().into_owned());
+    let agreeing_codex = std::fs::read(x.join("teamcodex.json")).unwrap();
     save_config_atomic(&x.join("teamcodex.json"), &codex).unwrap();
     let before_split = snapshot_tree(home);
     let checks = doctor(&x, None);
@@ -4462,12 +4489,12 @@ fn doctor_config_dir_reports_server_path_and_flags_unused_legacy_copy() {
     );
     // doctor stays read-only throughout.
     assert_eq!(snapshot_tree(home), before_split);
-    std::fs::remove_file(x.join("teamcodex.json")).unwrap();
+    std::fs::write(x.join("teamcodex.json"), agreeing_codex).unwrap();
     assert_eq!(snapshot_tree(home), before);
 }
 
 /// The `byok` checks of `doctor --json --config-dir <dir>` run like [`byok_location_cmd`], with
-/// `TEAMPROXY_BYOK_CONFIG=<env>` when given.
+/// `TEAMPROXY_BYOK_CONFIG=<env>` when given. The caller calls [`close_missing_pools`] first.
 fn doctor_byok_checks(home: &std::path::Path, dir: &std::path::Path, env: Option<&std::path::Path>) -> Vec<Value> {
     let mut cmd = byok_location_cmd(home, &["doctor", "--json", "--config-dir", dir.to_str().unwrap()]);
     if let Some(e) = env {
@@ -4494,6 +4521,7 @@ fn doctor_with_shell_byok_env_never_calls_the_service_file_unused() {
     let mut claude = TeamProxyConfig::create_default(PoolKind::Anthropic);
     claude.proxy.port = closed_port();
     save_config_atomic(&default_dir.join("teamclaude.json"), &claude).unwrap();
+    close_missing_pools(&default_dir);
     std::fs::create_dir_all(home.join("empty-path")).unwrap();
     let before = snapshot_tree(home);
 
@@ -4530,6 +4558,7 @@ fn doctor_checks_every_pool_file_when_pools_disagree() {
     codex.proxy.port = closed_port();
     codex.shared_byok_config = Some(p_file.to_string_lossy().into_owned());
     save_config_atomic(&x.join("teamcodex.json"), &codex).unwrap();
+    close_missing_pools(&x);
 
     // Codex's file P is missing: reported with its own path.
     let checks = doctor_byok_checks(home, &x, None);
@@ -4643,6 +4672,7 @@ fn relative_shared_byok_config_is_never_created_in_the_shell_dir() {
     assert!(j["message"].as_str().unwrap_or_default().contains("상대 경로"), "{j}");
     assert!(!stray.exists() && !default_file.exists());
 
+    close_missing_pools(&x);
     let checks = doctor_byok_checks(home, &x, None);
     assert!(
         checks.iter().any(|c| c["level"] == "warn"

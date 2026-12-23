@@ -2121,7 +2121,8 @@ mod tests {
             // SAFETY: tcgetattr fills `now`, all of whose fields are plain integers.
             unsafe {
                 assert_eq!(libc::tcgetattr(terminal.as_raw_fd(), now.as_mut_ptr()), 0);
-                now.assume_init().c_lflag
+                // PENDIN is the kernel's own state: macOS sets it whenever ICANON comes back.
+                now.assume_init().c_lflag & !libc::PENDIN
             }
         };
         let before = mode();
