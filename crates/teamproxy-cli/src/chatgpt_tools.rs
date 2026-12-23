@@ -12,6 +12,7 @@ use crate::commands::{
     flag_value_before_sep, has_flag_before_double_dash, json_error_line, local_proxy_key, positional_args,
 };
 use crate::statusline::probe_running_server;
+use teamproxy_core::chatgpt_tools::access::Deny;
 use teamproxy_core::chatgpt_tools::config::{self, resolve_state_dir, ToolsConfig};
 use teamproxy_core::chatgpt_tools::owner::{self, Owner, PAIRING_WINDOW_MS};
 use teamproxy_core::chatgpt_tools::tunnel_poller::TunnelStatus;
@@ -330,6 +331,10 @@ async fn status(place: &Place) -> Output {
             _ => "없음(모두 거절)",
         }
     ));
+    let last = audit::recent(dir, 1).ok().and_then(|mut e| e.pop()).filter(|e| !e.allowed);
+    if let Some(e) = &last {
+        lines.push(format!("  마지막 호출({}): 거절 — {}", e.at, refusal_ko(e)));
+    }
     lines.push(folder_lines(&cfg));
     if old_bytes > 0 {
         lines.push(format!(
@@ -351,6 +356,7 @@ async fn status(place: &Place) -> Output {
             "pairingUntilMs": pairing,
             "oldDataBytes": old_bytes,
             "tunnel": tunnel,
+            "lastRefusal": last.as_ref().map(|e| json!({ "at": e.at, "reason": e.reason, "message": refusal_ko(e) })),
             "ready": next.is_none() && connected && owner_name == "connected",
             "next": next,
         }),
@@ -375,12 +381,20 @@ fn log_line(e: &audit::Entry) -> String {
         .flatten()
         .collect::<Vec<_>>()
         .join(" · ");
-    let result = match &e.reason {
-        _ if e.allowed => "허용".to_string(),
-        Some(reason) => format!("거절({reason})"),
-        None => "거절".to_string(),
-    };
-    format!("{}  {:<9}  {result}  {what}", e.at, e.tool).trim_end().to_string()
+    let mut line = format!("{}  {:<9}  {}", e.at, e.tool, if e.allowed { "허용" } else { "거절" });
+    if !what.is_empty() {
+        line.push_str(&format!("  {what}"));
+    }
+    if !e.allowed {
+        line.push_str(&format!("  — {}", refusal_ko(e)));
+    }
+    line
+}
+
+/// Why a logged call was refused, in words (its code when a newer version wrote it).
+fn refusal_ko(e: &audit::Entry) -> String {
+    let code = e.reason.as_deref().unwrap_or("알 수 없음");
+    Deny::from_code(code).map_or_else(|| code.to_string(), |d| d.message().to_string())
 }
 
 fn size_ko(bytes: u64) -> String {
@@ -523,6 +537,32 @@ mod tests {
         config::set_enabled(&place.dir, true).unwrap();
         let text = std::fs::read_to_string(place.dir.join("config.json")).unwrap();
         assert!(text.contains("\"transport\": \"ego\""), "{text}");
+    }
+
+    /// A call without an account identifier tells the user so, in the log and in the status, until
+    /// a later call is allowed.
+    #[tokio::test]
+    async fn a_call_without_an_identifier_is_explained_to_the_user() {
+        use teamproxy_core::chatgpt_tools::mcp::ToolsMcpServer;
+        let tmp = tempfile::tempdir().unwrap();
+        let place = place(tmp.path());
+        config::set_enabled(&place.dir, true).unwrap();
+        owner::open_pairing(&place.dir).unwrap();
+        let server = ToolsMcpServer::new(place.dir.clone());
+        let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "projects" } });
+        let soon = std::time::Instant::now() + teamproxy_testkit::HANG_GUARD;
+
+        server.handle(&msg, &[], soon).await.unwrap();
+        let why = "ChatGPT가 계정 식별자를 보내지 않아 거절했습니다.";
+        let log = go(&place, Command::Log(5)).await.unwrap();
+        assert!(log.text.ends_with(&format!("projects   거절  — {why}")), "{}", log.text);
+        assert_eq!(log.json["entries"][0]["reason"], "no_identity");
+        let seen = go(&place, Command::Status).await.unwrap();
+        assert!(seen.text.contains(why), "{}", seen.text);
+        assert_eq!(seen.json["lastRefusal"]["message"], why);
+
+        server.handle(&msg, &["owner".to_string()], soon).await.unwrap();
+        assert_eq!(go(&place, Command::Status).await.unwrap().json["lastRefusal"], Value::Null);
     }
 
     #[tokio::test]

@@ -109,3 +109,41 @@ impl ChatgptTools {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use teamproxy_core::config::PoolKind;
+    use teamproxy_testkit::{wait_until, within};
+
+    /// The settings stay the same (an address the poller refuses to start with); every new status
+    /// is a new attempt.
+    #[tokio::test]
+    async fn a_tunnel_that_could_not_start_is_tried_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        config::set_tunnel_id(&dir, "tunnel_x").unwrap();
+        config::set_api_key(&dir, "sk-x").unwrap();
+        config::update(&dir, |cfg| {
+            cfg.control_plane_base_url = Some("http://tunnel.invalid".into());
+            cfg.tools_enabled = true;
+            Ok(())
+        })
+        .unwrap();
+        let mut pool = TeamProxyConfig::create_default(PoolKind::Codex);
+        pool.extra.insert("dotDir".into(), Value::String(dir.to_string_lossy().into_owned()));
+        let tools = ChatgptTools::new(&pool, None);
+        let (stop, stopped) = watch::channel(false);
+        let supervisor = tools.spawn_supervisor(stopped);
+
+        wait_until("the first failure", || tools.status().last_error.is_some()).await;
+        let first = tools.status.lock().unwrap().clone();
+        wait_until("another attempt", || {
+            !Arc::ptr_eq(&first, &tools.status.lock().unwrap()) && tools.status().last_error.is_some()
+        })
+        .await;
+
+        stop.send(true).unwrap();
+        within("the supervisor's end", supervisor).await.unwrap();
+    }
+}

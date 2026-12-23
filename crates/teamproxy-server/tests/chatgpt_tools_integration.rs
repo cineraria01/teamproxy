@@ -134,7 +134,14 @@ impl FakeTunnel {
                 assert_eq!(req.headers()["authorization"], format!("Bearer {TUNNEL_KEY}"));
                 let path = req.uri().path().to_string();
                 if path == format!("/v1/tunnels/{TUNNEL_ID}/response") {
-                    let _ = tx.send(serde_json::from_slice(req.body()).unwrap());
+                    let answer: Value = serde_json::from_slice(req.body()).unwrap();
+                    // Refused as OpenAI's own fake server does: a notification is acknowledged,
+                    // everything else is answered with a result or error.
+                    let wanted = if answer["resp_json"].is_null() { "notify_ack" } else { "jsonrpc_response" };
+                    if answer["resp_type"] != wanted {
+                        return (StatusCode::BAD_REQUEST, Value::Null);
+                    }
+                    let _ = tx.send(answer);
                     return (StatusCode::OK, Value::Null);
                 }
                 assert_eq!(path, format!("/v1/tunnels/{TUNNEL_ID}/poll"));
@@ -274,6 +281,17 @@ async fn chatgpt_reads_only_what_the_rules_allow_through_the_tunnel() {
     let key = cfg.proxy.api_key.clone().unwrap_or_default();
     let proxy = start_proxy_server(cfg, Some(w.root.join("teamcodex.json")), false).await.unwrap();
 
+    // A connection begins with `initialize` and the notification behind it.
+    for (id, rpc) in [
+        ("hello", json!({ "jsonrpc": "2.0", "id": "h", "method": "initialize", "params": { "protocolVersion": "2025-06-18" } })),
+        ("ready", json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })),
+    ] {
+        chat.commands.send(json!({ "request_id": id, "command_type": "jsonrpc", "jsonrpc": rpc })).unwrap();
+        let answer = within("the start of the connection", chat.answers.recv()).await.unwrap();
+        assert_eq!(answer["request_id"], id);
+        assert_eq!(answer["resp_json"]["result"]["protocolVersion"].as_str(), (id == "hello").then_some("2025-06-18"));
+    }
+
     // Who may call: nobody before pairing, then only the first identified caller.
     let projects = json!({});
     assert_refused(&chat.call(OWNER, "projects", projects.clone()).await, Deny::NoOwner, "before pairing");
@@ -302,6 +320,7 @@ async fn chatgpt_reads_only_what_the_rules_allow_through_the_tunnel() {
     assert_eq!(joined, std::fs::read_to_string(w.repo.join("big.txt")).unwrap());
     let leak = chat.allowed("read_file", read("leak.txt")).await;
     assert_eq!(leak["text"], "key = \"[가림:비밀값]\"\nend\n");
+    assert_eq!((&leak["hidden"], &main["hidden"]), (&json!(true), &json!(false)));
 
     // Everything outside the rules.
     for (path, why) in [
@@ -340,7 +359,8 @@ async fn chatgpt_reads_only_what_the_rules_allow_through_the_tunnel() {
     // Searching: text that looks like an option is only text, and nothing refused is found.
     let search = |query: &str| json!({ "project": "app", "query": query });
     let found = chat.allowed("search", search("--upload-pack=touch pwned")).await;
-    assert_eq!(found["matches"], json!([{ "path": "src/main.rs", "line": 3, "text": "    // --upload-pack=touch pwned", "cut": false }]));
+    assert_eq!(found["matches"], json!([{ "path": "src/main.rs", "line": 3, "text": "    // --upload-pack=touch pwned", "cut": false, "hidden": false }]));
+    assert_eq!(chat.allowed("search", search("key = ")).await["matches"][0]["hidden"], true);
     assert_eq!(found["truncated"], false);
     assert!(!w.repo.join("pwned").exists() && !w.repo.join("fsmonitor-ran").exists());
     for hidden in ["PEM_BODY_TEXT", "PROD_ENV_TEXT", "IGNORED_TEXT", "UNTRACKED_TEXT", "SUBMODULE_TEXT", "ghp_a1B2", OUTSIDE_TEXT] {

@@ -144,6 +144,11 @@ pub fn reset(dir: &Path) -> Result<()> {
     })
 }
 
+/// Whether `caller` is the owner right now. Never makes it one.
+pub(super) fn is_owner(dir: &Path, caller: &Caller) -> bool {
+    matches!((load(dir), caller), (Owner::Pinned(owner), Caller::Subject(s)) if owner == *s)
+}
+
 /// May `caller` use the tools? `Ok(true)` when this very call made it the owner.
 pub(super) fn authorize(dir: &Path, caller: &Caller) -> Result<bool, Deny> {
     let subject = match caller {

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use super::access::{open_allowed, open_tracked, relative_parts, Deny};
 use super::config::{AllowedFolder, ToolsConfig};
 use super::git::{tracked_files, TrackedFile};
-use super::redact::redact_tokens;
+use super::redact::{redact_tokens, MARKER};
 
 /// Bigger files are refused (and passed over by a search).
 pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -71,7 +71,7 @@ pub fn catalog() -> Value {
             "name": Tool::ReadFile.name(),
             "title": "파일 읽기",
             "description": format!(
-                "Read a text file of a project, by lines. Only files tracked by git are available; secret files are refused and token-shaped text is hidden. When `next_offset` is not null there is more: call again with it as `offset`. A line over {MAX_LINE_CHARS} characters is cut (`cut_lines`)."
+                "Read a text file of a project, by lines. Only files tracked by git are available; secret files are refused. `hidden` is true when text that looks like a secret was replaced somewhere in the file (its lines may be empty here). When `next_offset` is not null there is more: call again with it as `offset`. A line over {MAX_LINE_CHARS} characters is cut (`cut_lines`)."
             ),
             "inputSchema": {
                 "type": "object",
@@ -169,7 +169,10 @@ pub(super) async fn run(
             let (root, tracked) = project_files(cfg, &args.project, deadline).await?;
             blocking(move || {
                 let text = read_text(open_allowed(&root, &tracked, &args.path)?)?;
-                Ok(page(&args.project, &args.path, &redact_tokens(&text), offset, limit))
+                let shown = redact_tokens(&text);
+                let mut answer = page(&args.project, &args.path, &shown, offset, limit);
+                answer["hidden"] = json!(shown != text);
+                Ok(answer)
             })
             .await
         }
@@ -378,7 +381,13 @@ impl Search<'_> {
                 0
             };
             let (shown, cut) = cut_chars(&line[from..], MATCH_TEXT_CHARS);
-            matches.push(json!({ "path": path, "line": i + 1, "text": shown, "cut": cut || from > 0 }));
+            matches.push(json!({
+                "path": path,
+                "line": i + 1,
+                "text": shown,
+                "cut": cut || from > 0,
+                "hidden": line.contains(MARKER),
+            }));
         }
         true
     }

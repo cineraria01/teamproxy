@@ -12,6 +12,9 @@ use super::git::{TrackedFile, TrackedKind};
 const SECRET_NAMES: &[&str] = &[
     ".env*",
     "*.env",
+    ".dev.vars*",
+    "secrets.*",
+    ".secrets*",
     "*.pem",
     "*.key",
     "*.p8",
@@ -76,6 +79,38 @@ pub enum Deny {
 }
 
 impl Deny {
+    const ALL: [Self; 24] = [
+        Self::Off,
+        Self::ConfigUnreadable,
+        Self::NoIdentity,
+        Self::IdentityConflict,
+        Self::NoOwner,
+        Self::NotOwner,
+        Self::OwnerUnreadable,
+        Self::UnknownTool,
+        Self::BadArguments,
+        Self::UnknownProject,
+        Self::FolderUnavailable,
+        Self::AbsolutePath,
+        Self::ParentPath,
+        Self::BadPath,
+        Self::GitInternal,
+        Self::SecretFile,
+        Self::NotTracked,
+        Self::Submodule,
+        Self::Link,
+        Self::Unreadable,
+        Self::TooLarge,
+        Self::Binary,
+        Self::Timeout,
+        Self::LogFailed,
+    ];
+
+    /// The reason behind a [`Deny::code`] read back from the access log.
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|d| d.code() == code)
+    }
+
     /// The reason as the access log keeps it.
     pub fn code(self) -> &'static str {
         match self {
@@ -111,7 +146,7 @@ impl Deny {
         match self {
             Self::Off => "컴퓨터 보기 도구가 꺼져 있습니다. 사용자가 컴퓨터에서 `teamproxy chatgpt-tools on`으로 켜야 합니다.",
             Self::ConfigUnreadable => "컴퓨터의 도구 설정을 읽지 못해 거절했습니다. 사용자가 `teamproxy chatgpt-tools status`로 확인해야 합니다.",
-            Self::NoIdentity => "ChatGPT 계정 식별자가 없는 호출이라 거절했습니다.",
+            Self::NoIdentity => "ChatGPT가 계정 식별자를 보내지 않아 거절했습니다.",
             Self::IdentityConflict => "ChatGPT 계정 식별자가 서로 달라 거절했습니다.",
             Self::NoOwner => "연결된 ChatGPT 계정이 없습니다. 사용자가 컴퓨터에서 `teamproxy chatgpt-tools pair`를 실행한 뒤 5분 안에 다시 불러야 합니다.",
             Self::NotOwner => "연결된 ChatGPT 계정이 아니라 거절했습니다.",
@@ -258,6 +293,7 @@ mod tests {
         for path in [
             ".env", ".env.local", "a/.ENV", "prod.env", "certs/server.pem", "x.key", "x.P12", "id_rsa",
             "deploy/id_ed25519.pub", "credentials.json", "Credentials", ".aws/config", "a/.ssh/known_hosts",
+            "secrets.json", "config/secrets.yaml", ".secrets", ".dev.vars", ".dev.vars.production",
             "auth.json", "teamclaude.json", "team.json", "terraform.tfstate.backup", "service-account-prod.json",
         ] {
             assert!(is_secret_path(path), "{path}");

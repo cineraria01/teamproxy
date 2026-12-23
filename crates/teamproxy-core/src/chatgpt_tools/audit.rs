@@ -71,8 +71,8 @@ pub(super) fn record(dir: &Path, entry: &Entry) -> Result<()> {
         let path = log_path(dir);
         let mut file = teamproxy_platform::open_private_log_file(&path)?;
         if file.metadata()?.len() + line.len() as u64 > MAX_LOG_BYTES {
-            let text = fs::read_to_string(&path)?;
-            let newer = &text.as_bytes()[text.len() / 2..];
+            let old = fs::read(&path)?;
+            let newer = &old[old.len() / 2..];
             let start = newer.iter().position(|b| *b == b'\n').map_or(newer.len(), |i| i + 1);
             let mut kept = newer[start..].to_vec();
             kept.extend_from_slice(line.as_bytes());
@@ -84,17 +84,16 @@ pub(super) fn record(dir: &Path, entry: &Entry) -> Result<()> {
     })
 }
 
-/// The newest `count` entries, oldest first.
+/// The newest `count` entries, oldest first. A damaged line is passed over.
 pub fn recent(dir: &Path, count: usize) -> Result<Vec<Entry>> {
-    let text = match fs::read_to_string(log_path(dir)) {
+    let bytes = match fs::read(log_path(dir)) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
-    let mut newest: Vec<Entry> = text
-        .lines()
-        .rev()
-        .filter_map(|l| serde_json::from_str(l).ok())
+    let mut newest: Vec<Entry> = bytes
+        .rsplit(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
         .take(count)
         .collect();
     newest.reverse();
@@ -122,6 +121,23 @@ mod tests {
         let last = recent(&dir, 2).unwrap();
         assert_eq!((last[0].tool.as_str(), last[0].allowed), ("read_file", true));
         assert_eq!((last[1].tool.as_str(), last[1].reason.as_deref()), ("search", Some("not_owner")));
+    }
+
+    /// A line cut in the middle of a character (full disk, power loss) costs that line only.
+    #[test]
+    fn a_damaged_line_neither_stops_the_log_nor_hides_the_others() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        let line = format!("{}\n", serde_json::to_string(&Entry::new("projects", None, None, None)).unwrap());
+        let mut bytes = line.repeat(MAX_LOG_BYTES as usize / line.len()).into_bytes();
+        bytes.extend_from_slice(b"{\"at\":\"\xed\x95\n");
+        bytes.extend_from_slice(line.repeat(2).as_bytes());
+        teamproxy_platform::create_private_dir_all(&dir).unwrap();
+        fs::write(log_path(&dir), bytes).unwrap();
+        assert_eq!(recent(&dir, 3).unwrap().len(), 3);
+        record(&dir, &Entry::new("search", None, None, None)).unwrap();
+        assert!(fs::metadata(log_path(&dir)).unwrap().len() < MAX_LOG_BYTES * 6 / 10);
+        assert_eq!(recent(&dir, 1).unwrap()[0].tool, "search");
     }
 
     #[test]

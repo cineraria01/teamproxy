@@ -204,10 +204,10 @@ impl ToolsMcpServer {
         deadline: Instant,
         project: &mut Option<String>,
     ) -> Result<Value, Deny> {
-        let dir = self.dir.clone();
+        let (dir, who) = (self.dir.clone(), caller.clone());
         let cfg = on_disk(move || {
             let cfg = enabled_config(&dir)?;
-            owner::authorize(&dir, &caller)?;
+            owner::authorize(&dir, &who)?;
             Ok(cfg)
         })
         .await?;
@@ -219,12 +219,58 @@ impl ToolsMcpServer {
             .filter(|name| cfg.folders.iter().any(|f| f.name == *name))
             .map(str::to_string);
         let data = tools::run(tool, &cfg, args, deadline).await?;
-        // Switched off, or the allowed folders changed, while it ran: the answer stays here.
         let dir = self.dir.clone();
-        let now = on_disk(move || enabled_config(&dir)).await?;
-        if now.folders != cfg.folders {
-            return Err(Deny::UnknownProject);
-        }
+        on_disk(move || still_allowed(&dir, &cfg, &caller)).await?;
         Ok(data)
+    }
+}
+
+/// Looked at once more when the answer is ready: switched off, the allowed folders changed or
+/// the account taken away while the tool ran, and the answer stays here.
+fn still_allowed(dir: &Path, before: &ToolsConfig, caller: &Caller) -> Result<(), Deny> {
+    if enabled_config(dir)?.folders != before.folders {
+        return Err(Deny::UnknownProject);
+    }
+    if !owner::is_owner(dir, caller) {
+        return Err(Deny::NotOwner);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_is_held_back_when_its_permission_ended_meanwhile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        let caller = Caller::Subject("ab".repeat(32));
+        let before = config::set_enabled(&dir, true).unwrap();
+        owner::open_pairing(&dir).unwrap();
+        assert_eq!(owner::authorize(&dir, &caller), Ok(true));
+        assert_eq!(still_allowed(&dir, &before, &caller), Ok(()));
+
+        config::set_enabled(&dir, false).unwrap();
+        assert_eq!(still_allowed(&dir, &before, &caller), Err(Deny::Off));
+        let folder = config::AllowedFolder { name: "x".into(), path: tmp.path().into() };
+        config::update(&dir, |c| {
+            c.tools_enabled = true;
+            c.folders.push(folder);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(still_allowed(&dir, &before, &caller), Err(Deny::UnknownProject));
+
+        // Even while a new pairing is open: a call from before never becomes the owner.
+        config::update(&dir, |c| {
+            c.folders.clear();
+            Ok(())
+        })
+        .unwrap();
+        owner::reset(&dir).unwrap();
+        owner::open_pairing(&dir).unwrap();
+        assert_eq!(still_allowed(&dir, &before, &caller), Err(Deny::NotOwner));
+        assert_eq!(owner::load(&dir), owner::Owner::None);
     }
 }

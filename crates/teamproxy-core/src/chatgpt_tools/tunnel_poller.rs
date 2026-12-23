@@ -351,14 +351,18 @@ impl Link {
         let mut reply = json!({ "request_id": command.request_id, "channel": command.channel });
         match (command.command_type.as_str(), &command.jsonrpc) {
             ("jsonrpc", Some(rpc)) => {
-                reply["resp_type"] = json!("jsonrpc_response");
                 match self.work(rpc, command.subjects, ready_by).await {
                     Some(answer) => {
+                        reply["resp_type"] = json!("jsonrpc_response");
                         reply["resp_code"] = json!(200);
                         reply["resp_headers"] = json!({ "Content-Type": ["application/json"] });
                         reply["resp_json"] = answer;
                     }
-                    None => reply["resp_code"] = json!(202),
+                    // A notification has no result: it is only acknowledged.
+                    None => {
+                        reply["resp_type"] = json!("notify_ack");
+                        reply["resp_code"] = json!(202);
+                    }
                 }
             }
             ("session_termination", _) => {
@@ -529,8 +533,13 @@ mod tests {
                                 None => std::future::pending().await,
                             }
                         } else {
+                            // As OpenAI's own fake server: an answer carries a result or error,
+                            // an acknowledgment carries neither.
+                            let wanted = if body["resp_json"].is_null() { "notify_ack" } else { "jsonrpc_response" };
+                            let right = body["resp_type"] == wanted;
                             let _ = tx.send(body);
-                            (lock(&uploads).pop_front().unwrap_or(200), String::new())
+                            let next = lock(&uploads).pop_front().unwrap_or(200);
+                            (if right { next } else { 400 }, String::new())
                         };
                         let head = format!("HTTP/1.1 {code} X\r\nContent-Length: {}\r\n\r\n", reply.len());
                         sock.write_all((head + &reply).as_bytes()).await.unwrap();
@@ -593,6 +602,26 @@ mod tests {
         let last = within("the slow command", tunnel.uploaded.recv()).await.unwrap();
         assert_eq!(last["request_id"], "slow");
         assert_eq!(last["resp_code"], 200);
+    }
+
+    /// `docs/protocol.md`: a notification has no result, so it is acknowledged, not answered.
+    #[tokio::test]
+    async fn a_notification_is_acknowledged_without_a_result() {
+        let mut note = command("note");
+        note["jsonrpc"] = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        let mut tunnel = fake_tunnel(vec![json!([note])], vec![]).await;
+        let handler: McpHandler = Arc::new(|_, _, _| Box::pin(async { None }));
+        let (_poller, status) = start(tunnel.port, handler);
+        let got = within("the acknowledgment", tunnel.uploaded.recv()).await.unwrap();
+        assert_eq!(got["request_id"], "note");
+        assert_eq!(got["resp_type"], "notify_ack");
+        assert!(got.get("resp_json").is_none(), "{got}");
+        teamproxy_testkit::wait_until("the outcome", || {
+            let st = lock(&status);
+            st.answered + st.failed_uploads == 1
+        })
+        .await;
+        assert_eq!(lock(&status).failed_uploads, 0);
     }
 
     #[tokio::test]

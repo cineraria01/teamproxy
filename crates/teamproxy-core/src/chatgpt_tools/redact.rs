@@ -18,8 +18,12 @@ fn shapes() -> &'static [Shape] {
     static SHAPES: OnceLock<Vec<Shape>> = OnceLock::new();
     SHAPES.get_or_init(|| {
         [
-            // A private key block without its end is hidden to the end of the text.
-            (r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\z)", false),
+            // A private key block, up to its end line.
+            (r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----", false),
+            // One without its end line, hidden to the end of the text: only when what follows the
+            // heading (past line breaks, quotes, comment signs) is a key's body or its headers,
+            // not when source code merely names the heading.
+            (r#"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\s|\\[nrt]|["'`,+\\#>|*/])*(?:[A-Za-z0-9+/=]{16}|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset)\s*:)[\s\S]*\z"#, false),
             (r"(?:\b|_)eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", false),
             (r"(?:\b|_)sk-[A-Za-z0-9_-]{20,}", true),
             (r"(?:\b|_)[srp]k_(?:live|test)_[A-Za-z0-9]{16,}", false),
@@ -95,7 +99,23 @@ mod tests {
     fn a_hidden_key_block_keeps_the_line_count_even_without_its_end() {
         let whole = "a\n-----BEGIN PRIVATE KEY-----\nMII\nabc\n-----END PRIVATE KEY-----\nb";
         assert_eq!(redact_tokens(whole), format!("a\n{MARKER}\n\n\n\nb"));
-        let cut = "a\n-----BEGIN OPENSSH PRIVATE KEY-----\nMII";
-        assert_eq!(redact_tokens(cut), format!("a\n{MARKER}\n"));
+        let body = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB";
+        for cut in [
+            format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{body}\nabc"),
+            format!("-----BEGIN PRIVATE KEY-----\\n\" +\n  \"{body}\nabc"),
+            format!("-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n{body}"),
+            format!("-----BEGIN PRIVATE KEY-----\n# {body}\n#"),
+        ] {
+            assert_eq!(redact_tokens(&format!("a\n{cut}")), format!("a\n{MARKER}\n\n"), "{cut}");
+        }
+    }
+
+    /// Source code that only names the heading stays readable after it.
+    #[test]
+    fn a_key_heading_without_a_key_hides_nothing() {
+        let code = "const A: &str = \"-----BEGIN PRIVATE KEY-----\";\nfn after() {}\nlet a_rather_long_identifier_here = 1;\n";
+        assert_eq!(redact_tokens(code), code);
+        let check = "if text.contains(\"-----BEGIN RSA PRIVATE KEY-----\") {\n    refuse();\n}\n";
+        assert_eq!(redact_tokens(check), check);
     }
 }

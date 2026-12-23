@@ -99,7 +99,17 @@ pub async fn tracked_files(root: &Path, limit: Duration) -> Result<Vec<TrackedFi
         }
     };
     let raw = tokio::time::timeout(limit, listing).await.map_err(|_| Deny::Timeout)??;
-    Ok(raw.split(|b| *b == 0).filter_map(parse_entry).collect())
+    let mut files: Vec<TrackedFile> = raw.split(|b| *b == 0).filter_map(parse_entry).collect();
+    // A path in a merge conflict is listed once per side, one after the other. It stays one file,
+    // and only a regular one when every side is.
+    files.dedup_by(|next, kept| {
+        let same = next.path == kept.path;
+        if same && next.kind != TrackedKind::Regular {
+            kept.kind = next.kind;
+        }
+        same
+    });
+    Ok(files)
 }
 
 /// `<mode> <object> <stage>\t<path>`; an entry whose path is not UTF-8 cannot be asked for.
@@ -149,6 +159,24 @@ mod tests {
         assert_eq!(paths(&main.join("sub dir")).await, Err(Deny::FolderUnavailable));
         assert_eq!(paths(&main.join("sub dir/..")).await, Err(Deny::FolderUnavailable));
         assert_eq!(paths(&base).await, Err(Deny::FolderUnavailable));
+
+        // In a merge conflict git keeps up to three entries of a path: still one file here.
+        let conflicted = base.join("conflicted");
+        std::fs::create_dir_all(&conflicted).unwrap();
+        let text = |t: &str| std::fs::write(conflicted.join("a.txt"), t).unwrap();
+        git(&conflicted, &["init", "-q", "-b", "one"]);
+        text("base\n");
+        git(&conflicted, &["add", "."]);
+        git(&conflicted, &["commit", "-qm", "base"]);
+        git(&conflicted, &["checkout", "-qb", "two"]);
+        text("two\n");
+        git(&conflicted, &["commit", "-qam", "two"]);
+        git(&conflicted, &["checkout", "-q", "one"]);
+        text("one\n");
+        git(&conflicted, &["commit", "-qam", "one"]);
+        let merge = std::process::Command::new("git").args(["merge", "-q", "two"]).current_dir(&conflicted).output();
+        assert!(!merge.unwrap().status.success(), "a conflict");
+        assert_eq!(paths(&conflicted).await.unwrap(), ["a.txt"]);
 
         // The repository's config cannot point the listing somewhere else.
         git(&main, &["config", "core.worktree", "/"]);
