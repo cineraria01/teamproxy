@@ -91,6 +91,8 @@ impl ChatgptTools {
                     _ = tick.tick() => {}
                 }
                 let wanted = me.wanted();
+                // One that ended by itself (it could not start) is tried again.
+                running.take_if(|p| p.task.is_finished());
                 if running.as_ref().map(|p| &p.cfg) == wanted.as_ref() {
                     continue;
                 }
