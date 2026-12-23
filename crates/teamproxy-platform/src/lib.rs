@@ -2321,7 +2321,8 @@ pub fn read_hidden_line(prompt: &str) -> std::io::Result<String> {
 
 /// The line typed as raw terminal `keys` (no line editing by the OS): Enter ends it, Backspace
 /// takes back one character, Ctrl-U all of them, Ctrl-C and an end of input before any key are
-/// errors; other control keys are ignored.
+/// errors; other control keys, and the escape sequences that arrow and function keys or a bracketed
+/// paste send (`ESC [ … final`, `ESC O x`), are ignored.
 fn edit_hidden_line(keys: impl Iterator<Item = std::io::Result<u8>>) -> std::io::Result<String> {
     use std::io::{Error, ErrorKind};
     const CTRL_C: u8 = 0x03;
@@ -2329,10 +2330,26 @@ fn edit_hidden_line(keys: impl Iterator<Item = std::io::Result<u8>>) -> std::io:
     const CTRL_U: u8 = 0x15;
     const BACKSPACE: u8 = 0x08;
     const DELETE: u8 = 0x7f;
+    const ESCAPE: u8 = 0x1b;
     let mut line: Vec<u8> = Vec::new();
     let mut entered = false;
+    // The escape sequence under way: ESC, then the `[` or `O` that followed it.
+    let mut sequence: Option<u8> = None;
     for key in keys {
-        match key? {
+        let key = key?;
+        match (sequence.take(), key) {
+            (_, ESCAPE) | (Some(ESCAPE), b'[' | b'O') => {
+                sequence = Some(key);
+                continue;
+            }
+            (Some(b'['), 0x20..=0x3f) => {
+                sequence = Some(b'[');
+                continue;
+            }
+            (Some(b'['), 0x40..=0x7e) | (Some(b'O'), 0x20..=0x7e) => continue,
+            _ => {}
+        }
+        match key {
             b'\r' | b'\n' => {
                 entered = true;
                 break;
@@ -3754,6 +3771,13 @@ mod tests {
         assert_eq!(typed("abc\u{3}\n").unwrap_err().kind(), std::io::ErrorKind::Interrupted);
         assert_eq!(typed("\u{4}").unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
         assert_eq!(typed("").unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        // Arrow, function and Delete keys and the marks around a paste are no part of the secret.
+        assert_eq!(typed("sk\u{1b}[D-\u{1b}[1;5Ca\u{1b}OPb\u{1b}[3~c\n").unwrap(), "sk-abc");
+        assert_eq!(typed("\u{1b}[200~sk-[abc]~\u{1b}[201~\n").unwrap(), "sk-[abc]~");
+        // Escape by itself, and a sequence cut short, swallow neither the next key nor Ctrl-C.
+        assert_eq!(typed("\u{1b}sk-abc\u{1b}\n").unwrap(), "sk-abc");
+        assert_eq!(typed("sk-abc\u{1b}[\n").unwrap(), "sk-abc");
+        assert_eq!(typed("a\u{1b}[1\u{3}").unwrap_err().kind(), std::io::ErrorKind::Interrupted);
         // Longer than the 1024 characters a macOS terminal line may hold.
         let long = "k".repeat(5000);
         assert_eq!(typed(&format!("{long}\n")).unwrap(), long);
