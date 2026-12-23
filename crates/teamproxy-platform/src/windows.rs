@@ -1407,15 +1407,21 @@ pub(crate) fn open_beneath_nofollow(root: &Path, rel: &[&str]) -> std::io::Resul
     Ok((plain(&real) == plain(&path)).then_some(file))
 }
 
-pub(crate) struct SignalWatcher;
+pub(crate) struct SignalWatcher {
+    ctrl_c: Option<tokio::signal::windows::CtrlC>,
+}
 
 impl SignalWatcher {
     pub(crate) fn new() -> Self {
-        Self
+        Self { ctrl_c: tokio::signal::windows::ctrl_c().ok() }
     }
 
     pub(crate) async fn next(&mut self) -> crate::ProcessSignal {
-        let _ = tokio::signal::ctrl_c().await;
+        if let Some(ref mut s) = self.ctrl_c {
+            s.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
         crate::ProcessSignal::Shutdown
     }
 }

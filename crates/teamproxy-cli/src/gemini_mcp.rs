@@ -374,9 +374,13 @@ fn render_accounts_usage_result(
     }
 }
 
-/// Resolves on the first signal to end this process (Ctrl-C, SIGTERM, a closed terminal).
-async fn stop_signal() {
-    teamproxy_platform::SignalWatcher::new().next().await;
+/// Resolves on the first signal to end this process (Ctrl-C, SIGTERM, a closed terminal), caught
+/// from this call on: call it before starting anything a signal must stop.
+fn stop_signal() -> impl std::future::Future<Output = ()> {
+    let mut watcher = teamproxy_platform::SignalWatcher::new();
+    async move {
+        watcher.next().await;
+    }
 }
 
 const STOPPED: &str = "신호를 받아 중단했습니다 — 진행 중이던 EGO 실행도 멈췄습니다";
@@ -384,9 +388,10 @@ const STOPPED: &str = "신호를 받아 중단했습니다 — 진행 중이던 
 /// `work`, or `None` once this process is told to stop: dropping it ends its `ego-browser` run,
 /// which a plain exit would leave behind, still moving the page.
 async fn until_stopped<T>(work: impl std::future::Future<Output = T>) -> Option<T> {
+    let stop = stop_signal();
     tokio::select! {
         out = work => Some(out),
-        _ = stop_signal() => None,
+        _ = stop => None,
     }
 }
 
@@ -1150,8 +1155,9 @@ async fn cmd_serve() -> i32 {
     let exe = this_exe().ok().or_else(|| std::env::current_exe().ok()).unwrap_or_default();
     let gate = Gate::new(registration::config_path(), exe);
     let service = Arc::new(GeminiService::new(Arc::new(LiveWeb), gate, Limits::default()));
+    let stop = stop_signal();
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
-    serve_until(stdin, tokio::io::stdout(), service, stop_signal()).await;
+    serve_until(stdin, tokio::io::stdout(), service, stop).await;
     0
 }
 
@@ -1164,6 +1170,28 @@ mod tests {
 
     const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    /// A signal is caught before the work it must stop first runs: one sent before `stop_signal` is
+    /// first polled is not lost, and one the work sends in its very first step ends the wait.
+    #[tokio::test]
+    async fn a_signal_is_caught_before_the_work_starts() {
+        let pid = std::process::id().to_string();
+        let interrupt = || {
+            let sent = std::process::Command::new("kill").args(["-INT", &pid]).status();
+            sent.is_ok_and(|s| s.success())
+        };
+        let stop = stop_signal();
+        if !interrupt() {
+            return; // No signals on this OS.
+        }
+        teamproxy_testkit::within("a signal sent before the first poll", stop).await;
+
+        let work = async {
+            assert!(interrupt());
+            std::future::pending::<()>().await
+        };
+        assert_eq!(teamproxy_testkit::within("a signal sent by the work", until_stopped(work)).await, None);
+    }
 
     fn sample_ref() -> AccountRef {
         AccountRef {

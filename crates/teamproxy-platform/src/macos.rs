@@ -1387,6 +1387,7 @@ pub(crate) fn open_beneath_nofollow(root: &Path, rel: &[&str]) -> std::io::Resul
 }
 
 pub(crate) struct SignalWatcher {
+    sigint: Option<tokio::signal::unix::Signal>,
     sigterm: Option<tokio::signal::unix::Signal>,
     sighup: Option<tokio::signal::unix::Signal>,
 }
@@ -1395,6 +1396,7 @@ impl SignalWatcher {
     pub(crate) fn new() -> Self {
         use tokio::signal::unix::{signal, SignalKind};
         Self {
+            sigint: signal(SignalKind::interrupt()).ok(),
             sigterm: signal(SignalKind::terminate()).ok(),
             sighup: signal(SignalKind::hangup()).ok(),
         }
@@ -1402,7 +1404,13 @@ impl SignalWatcher {
 
     pub(crate) async fn next(&mut self) -> crate::ProcessSignal {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => crate::ProcessSignal::Shutdown,
+            _ = async {
+                if let Some(ref mut s) = self.sigint {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => crate::ProcessSignal::Shutdown,
             _ = async {
                 if let Some(ref mut s) = self.sigterm {
                     s.recv().await;
@@ -2092,6 +2100,19 @@ mod tests {
             &app_dir.join("Contents").join("Resources").join(format!("{version_tag}-marker.txt")),
             version_tag.as_bytes(),
         );
+    }
+
+    /// Caught from [`SignalWatcher::new`] on: were one of them first caught in `next`, the signal
+    /// raised before it would end this test binary.
+    #[tokio::test]
+    async fn a_signal_between_the_watcher_and_its_first_poll_is_caught() {
+        use crate::ProcessSignal::{Reload, Shutdown};
+        for (signal, want) in [(libc::SIGINT, Shutdown), (libc::SIGTERM, Shutdown), (libc::SIGHUP, Reload)] {
+            let mut watcher = SignalWatcher::new();
+            // SAFETY: raise(3) takes an integer.
+            assert_eq!(unsafe { libc::raise(signal) }, 0);
+            assert_eq!(teamproxy_testkit::within("the raised signal", watcher.next()).await, want);
+        }
     }
 
     /// Not a test of its own: it asks for a hidden key until it is stopped, for

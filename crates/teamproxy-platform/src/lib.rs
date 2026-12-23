@@ -2538,6 +2538,8 @@ pub enum ProcessSignal {
 pub struct SignalWatcher(imp::SignalWatcher);
 
 impl SignalWatcher {
+    /// Every signal is caught from this call on, before [`SignalWatcher::next`] is first polled:
+    /// one that comes in between is not lost and does not end the process.
     pub fn new() -> Self {
         Self(imp::SignalWatcher::new())
     }
