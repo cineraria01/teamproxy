@@ -2023,7 +2023,11 @@ mod tests {
                 pid_file.display()
             ),
         );
-        assert_eq!(probe_cli_version(&wrapper, NEVER_HAPPENS), None);
+        // On a busy machine the deadline may fire before the wrapper has started its child: again.
+        wait_until_blocking("a probe that outlives the wrapper's start", || {
+            assert_eq!(probe_cli_version(&wrapper, NEVER_HAPPENS), None);
+            pid_file.exists()
+        });
         let pid: u32 = std::fs::read_to_string(&pid_file)
             .expect("wrapper wrote grandchild pid")
             .trim()

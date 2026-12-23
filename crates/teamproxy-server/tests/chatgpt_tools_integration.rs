@@ -76,12 +76,15 @@ impl Loopback {
     }
 }
 
-/// A Codex upstream that counts its hits.
+/// A Codex upstream that counts the model requests it gets — not the usage poll the server sends on
+/// its own after one, whenever that arrives.
 async fn fake_codex(hits: Arc<AtomicUsize>) -> Loopback {
-    Loopback::serve(move |_req| {
+    Loopback::serve(move |req| {
         let hits = hits.clone();
         async move {
-            hits.fetch_add(1, Ordering::SeqCst);
+            if req.uri().path().ends_with("/responses") {
+                hits.fetch_add(1, Ordering::SeqCst);
+            }
             (StatusCode::OK, json!({ "id": "r1", "object": "response", "status": "completed", "output_text": "FROM_CODEX_UPSTREAM" }))
         }
     })
