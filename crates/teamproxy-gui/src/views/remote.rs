@@ -233,7 +233,10 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                     .color(p.text_muted),
                 rule::horizontal(1).style(theme::divider_style(mode)),
                 text("원격 풀 주소 (URL)").size(12).color(p.text_muted),
-                text_input("예: https://my-mac.tail1234.ts.net:8443", &state.remote_client_url_input)
+                text_input(
+                    &format!("예: https://my-mac.tail1234.ts.net:{}", state.selected_pool.default_remote_port()),
+                    &state.remote_client_url_input,
+                )
                     .padding(10)
                     .style(theme::input_style(mode))
                     .on_input(Message::RemoteClientUrlChanged)

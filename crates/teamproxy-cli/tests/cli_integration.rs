@@ -1661,6 +1661,74 @@ fn env_prints_the_port_of_the_running_server() {
     assert_eq!(env_line(), line_for(state.port), "the running server's own port");
 }
 
+/// A `tailscale` that only writes down, one line per call, what it was asked. `None` on Windows.
+fn fake_tailscale(dir: &std::path::Path) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let ts = fake_cli(dir, "tailscale", "unused")?;
+    std::fs::write(&ts, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${0%/*}/calls\"\n").unwrap();
+    Some((ts, dir.join("calls")))
+}
+
+/// `remote on` serves the port the server is really on (`server --port N`), not the configured
+/// one nobody listens on; without a server it stays the configured port. `off` only names the
+/// HTTPS port.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_on_serves_the_port_of_the_running_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((ts, calls)) = fake_tailscale(&tmp.path().join("fake-bin")) else { return };
+    let cfg_path = tmp.path().join("teamclaude.json");
+    let mut cfg = lifecycle_config(PoolKind::Anthropic);
+    cfg.proxy.port = closed_port();
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let cfg_s = cfg_path.to_str().unwrap();
+    let _guard = ServerGuard::new(tmp.path(), &cfg_path);
+    let remote = |args: &'static [&'static str]| {
+        let (ts, calls, cfg_path) = (ts.clone(), calls.clone(), cfg_path.clone());
+        async move {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let code = teamproxy_cli::commands::run_remote(PoolKind::Anthropic, &cfg_path, &args, &ts).await;
+            assert_eq!(code.unwrap(), 0, "{args:?}");
+            std::fs::read_to_string(&calls).unwrap().lines().last().unwrap().to_string()
+        }
+    };
+    const ON: &[&str] = &["on", "--allow-login", "me@example.com", "--json"];
+    let serve = |port: u16| format!("serve --bg --https=8456 http://127.0.0.1:{port}");
+
+    assert_eq!(remote(ON).await, serve(cfg.proxy.port), "no server: the configured port");
+    let up = run_lifecycle(tmp.path(), &cfg_path, &["server", "--daemon", "--port", "0", "--config", cfg_s]);
+    assert!(up.status.success(), "stderr: {}", String::from_utf8_lossy(&up.stderr));
+    let state = teamproxy_core::config::read_server_state(&cfg_path).expect("daemon wrote .server.json");
+    assert_ne!(state.port, cfg.proxy.port);
+    assert_eq!(remote(ON).await, serve(state.port), "the running server's own port");
+    assert_eq!(remote(&["off", "--json"]).await, "serve --https=8456 off");
+}
+
+/// The BYOK address the CLI hands out for other apps is the running server's, too.
+#[test]
+fn byok_addresses_name_the_port_of_the_running_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("teamclaude.json");
+    let mut cfg = lifecycle_config(PoolKind::Anthropic);
+    cfg.proxy.port = closed_port();
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let cfg_s = cfg_path.to_str().unwrap();
+    let _guard = ServerGuard::new(tmp.path(), &cfg_path);
+    let base_url = |sub: &str| {
+        let out = run_lifecycle(tmp.path(), &cfg_path, &["claude", "byok", sub, "--json", "--config", cfg_s]);
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["baseUrl"].as_str().unwrap().to_string()
+    };
+    let url = |port: u16| format!("http://127.0.0.1:{port}/byok/v1");
+
+    assert_eq!(base_url("status"), url(cfg.proxy.port), "no server: the configured port");
+    let up = run_lifecycle(tmp.path(), &cfg_path, &["server", "--daemon", "--port", "0", "--config", cfg_s]);
+    assert!(up.status.success(), "stderr: {}", String::from_utf8_lossy(&up.stderr));
+    let state = teamproxy_core::config::read_server_state(&cfg_path).expect("daemon wrote .server.json");
+    for sub in ["status", "on"] {
+        assert_eq!(base_url(sub), url(state.port), "byok {sub}");
+    }
+}
+
 /// A Claude config that can run a local server with no accounts and never reaches a real
 /// upstream, optionally in remote-client (relay) mode pointing at `remote`.
 fn local_server_config(dir: &std::path::Path, remote: Option<&str>, port: u16) -> std::path::PathBuf {
@@ -2840,6 +2908,129 @@ exit 7
     }
 }
 
+/// A shell that points Claude Code at another provider (Bedrock, Vertex, …) would have the session
+/// pass the pool by: `run` and `resume` start it without those switches in both modes, say so once
+/// by name (never the value), and say nothing when there was nothing to remove.
+#[test]
+fn claude_never_starts_with_a_switch_to_another_provider() {
+    const SWITCHES: [&str; 6] = [
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_MANTLE",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+        "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    ];
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let bin_dir = home.join("fake-bin");
+    let Some(fake) = fake_handover_cli(&bin_dir) else { return };
+    // Logged in only through a switch: the pool token must still reach the session.
+    let seen: String = SWITCHES.iter().map(|name| format!(" \"${{{name}-unset}}\"")).collect();
+    let any: String = SWITCHES.iter().map(|name| format!("${name}")).collect();
+    std::fs::write(
+        &fake,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = auth ]; then
+  if [ -n "{any}" ]; then echo '{{"loggedIn":true}}'; else echo '{{"loggedIn":false}}'; fi
+  exit 0
+fi
+printf '%s\n' "${{CLAUDE_CODE_USE_POWERSHELL_TOOL-unset}}" "${{CLAUDE_CODE_OAUTH_TOKEN-unset}}"{seen} > "${{0%/*}}/env"
+exit 7
+"#
+        ),
+    )
+    .unwrap();
+
+    let remote_url = format!("http://127.0.0.1:{}", closed_port());
+    let (_cfg_tmp, remote_cfg) = remote_client_env(&remote_url);
+    let local_cfg = home.join("teamclaude.json");
+    let mut cfg = lifecycle_config(PoolKind::Anthropic);
+    cfg.proxy.port = closed_port();
+    cfg.active_warmup = Some(false);
+    cfg.accounts.push(AccountConfig {
+        name: "lt-1".to_string(),
+        account_type: "oauth".to_string(),
+        access_token: Some("pool-token-1".to_string()),
+        enabled: Some(true),
+        ..Default::default()
+    });
+    save_config_atomic(&local_cfg, &cfg).unwrap();
+    let _guard = ServerGuard::new(home, &local_cfg);
+    let local_s = local_cfg.to_str().unwrap();
+    let up = run_lifecycle(home, &local_cfg, &["server", "--daemon", "--port", "0", "--config", local_s]);
+    assert!(up.status.success(), "stderr: {}", String::from_utf8_lossy(&up.stderr));
+
+    let launch = |cfg_path: &std::path::Path, args: &[&str], set: &[(&str, &str)]| {
+        let mut cmd = isolated_cli_command(home, args);
+        for name in SWITCHES {
+            cmd.env_remove(name);
+        }
+        let out = run_isolated(
+            cmd.env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+                .env("CLAUDE_CODE_USE_POWERSHELL_TOOL", "1")
+                .envs(set.iter().copied())
+                .env("TEAMCLAUDE_CONFIG", cfg_path)
+                .env("TEAMCLAUDE_CLAUDE_BIN", &fake)
+                .stdin(Stdio::null()),
+        );
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(out.status.code(), Some(7), "stderr: {err}");
+        let env = std::fs::read_to_string(bin_dir.join("env")).unwrap();
+        (env.lines().map(str::to_string).collect::<Vec<_>>(), err)
+    };
+    for (cfg_path, token) in [(&remote_cfg, "unset"), (&local_cfg, "pool-token-1")] {
+        for args in [&["claude", "run"][..], &["claude", "resume", "session-1"][..]] {
+            let all: Vec<(&str, &str)> = SWITCHES.iter().map(|name| (*name, "shell-value-9")).collect();
+            let (env, err) = launch(cfg_path, args, &all);
+            assert_eq!(env[..2], ["1", token], "only the switches go: {env:?}");
+            assert!(env[2..].iter().all(|v| v == "unset"), "{args:?}: {env:?}");
+            let notes: Vec<&str> = err.lines().filter(|l| l.contains("CLAUDE_CODE_USE_")).collect();
+            assert_eq!(notes.len(), 1, "one line: {err}");
+            assert!(SWITCHES.iter().all(|name| notes[0].contains(name)), "{err}");
+            assert!(!err.contains("shell-value-9"), "never the value: {err}");
+
+            let (_, err) = launch(cfg_path, args, &[("CLAUDE_CODE_USE_VERTEX", "1")]);
+            assert!(err.contains("CLAUDE_CODE_USE_VERTEX") && !err.contains("BEDROCK"), "{err}");
+            // Unset, or empty (what Claude Code reads as unset): nothing removed, nothing said.
+            for set in [&[][..], &[("CLAUDE_CODE_USE_BEDROCK", "")][..]] {
+                let (_, err) = launch(cfg_path, args, set);
+                assert!(!err.contains("CLAUDE_CODE_USE_"), "{set:?}: {err}");
+            }
+        }
+    }
+}
+
+/// The switches are Claude Code's: another pool's CLI keeps the shell's environment as it is.
+#[test]
+fn other_pools_keep_the_claude_provider_switches_of_the_shell() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let bin_dir = home.join("fake-bin");
+    let Some(fake) = fake_cli(&bin_dir, "codex", "unused") else { return };
+    std::fs::write(&fake, "#!/bin/sh\nprintf '%s' \"${CLAUDE_CODE_USE_BEDROCK-unset}\" > \"${0%/*}/env\"\nexit 7\n").unwrap();
+    let cfg_path = home.join("teamcodex.json");
+    let mut cfg = lifecycle_config(PoolKind::Codex);
+    cfg.proxy.port = closed_port();
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let _guard = ServerGuard::for_pool(home, &cfg_path, "codex");
+    let cfg_s = cfg_path.to_str().unwrap();
+    let up = run_lifecycle(home, &cfg_path, &["codex", "server", "--daemon", "--port", "0", "--config", cfg_s]);
+    assert!(up.status.success(), "stderr: {}", String::from_utf8_lossy(&up.stderr));
+    let out = run_isolated(
+        isolated_cli_command(home, &["codex", "run"])
+            .env("CLAUDE_CODE_USE_BEDROCK", "1")
+            .env("TEAMCLAUDE_CONFIG", &cfg_path)
+            .env("TEAMCODEX_CODEX_BIN", &fake)
+            .stdin(Stdio::null()),
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(7), "stderr: {err}");
+    assert_eq!(std::fs::read_to_string(bin_dir.join("env")).unwrap(), "1");
+    assert!(!err.contains("CLAUDE_CODE_USE_"), "{err}");
+}
+
 /// A missing pool CLI still stops with the install hint (nothing to hand over to).
 #[test]
 fn run_without_the_pool_cli_prints_the_install_hint() {
@@ -3072,7 +3263,7 @@ fn unverified_port_holder_receives_no_proxy_key_from_run_use_reload_or_api() {
         ),
         ("POST", "/teamproxy/use/auto") => (200, json!({ "released": true, "current": "alpha" })),
         ("POST", "/teamproxy/accounts/1/use") => (200, json!({ "ok": true })),
-        ("POST", "/teamproxy/reload") => (200, json!({ "measured": 0, "targets": 0 })),
+        ("POST", "/teamproxy/reload") => (200, json!({ "measured": 1, "targets": 1 })),
         _ => (404, json!({ "error": "not_found" })),
     });
 
@@ -3133,6 +3324,72 @@ fn unverified_port_holder_receives_no_proxy_key_from_run_use_reload_or_api() {
             req.path,
             req.headers
         );
+    }
+}
+
+/// `reload` ends with what the pass really did, the same way in all four ways to call it (local or
+/// remote pool, text or `--json`): a pass that measured nothing or broke off is a failure and says
+/// why, a partial one is a success that says how many it missed, and a pool with nothing to
+/// measure is no failure.
+#[test]
+fn reload_exit_code_and_text_follow_what_was_measured() {
+    // (server answer, exit code, texts the answer must show)
+    let cases = [
+        (
+            json!({ "targets": 2, "measured": 0, "total": 2,
+                    "unmeasured": [{ "name": "a", "reason": "HTTP 429" }, { "name": "b", "reason": "HTTP 401" }] }),
+            1,
+            &["못 잰 계정 2개", "a: HTTP 429", "b: HTTP 401"][..],
+        ),
+        (json!({ "targets": 0, "measured": 0, "unmeasured": [], "error": "task panicked" }), 1, &["task panicked"][..]),
+        (json!({ "ok": true }), 1, &["읽을 수 없습니다"][..]),
+        (
+            json!({ "targets": 3, "measured": 1, "total": 3,
+                    "unmeasured": [{ "name": "b", "reason": "HTTP 429" }, { "name": "c", "reason": "timeout" }] }),
+            0,
+            &["1/3", "못 잰 계정 2개", "b: HTTP 429"][..],
+        ),
+        (json!({ "targets": 2, "measured": 2, "unmeasured": [], "total": 2 }), 0, &["2/2"][..]),
+        (json!({ "targets": 0, "measured": 0, "unmeasured": [], "total": 0 }), 1, &["계정이 없습니다"][..]),
+    ];
+    for (answer, code, texts) in cases {
+        let reply = answer.clone();
+        let server = MockServer::start(move |method, path| match (method, path) {
+            ("GET", "/teamclaude/status") => (200, json!({ "pool": "claude", "accounts": [] })),
+            ("POST", "/teamproxy/reload") => (200, reply.clone()),
+            _ => (404, json!({ "error": "not_found" })),
+        });
+        let (remote_tmp, remote_cfg) = remote_client_env(&server.url());
+        let local_tmp = tempfile::tempdir().unwrap();
+        let local_cfg = local_server_config(local_tmp.path(), None, server.port);
+        for (whose, home, cfg_path) in
+            [("local", local_tmp.path(), &local_cfg), ("remote", remote_tmp.path(), &remote_cfg)]
+        {
+            let cfg_s = cfg_path.to_str().unwrap();
+            let out = run_in(home, cfg_path, &["claude", "reload", "--config", cfg_s]);
+            let (so, se) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert_eq!(out.status.code(), Some(code), "{whose} {answer}: stdout: {so} stderr: {se}");
+            let said = if code == 0 { &so } else { &se };
+            for text in texts {
+                assert!(said.contains(text), "{whose} {answer} must say {text}: stdout: {so} stderr: {se}");
+            }
+
+            let out = run_in(home, cfg_path, &["claude", "reload", "--json", "--config", cfg_s]);
+            assert_eq!(out.status.code(), Some(code), "{whose} --json {answer}");
+            let v: Value = serde_json::from_slice(&out.stdout).expect("one JSON object");
+            for key in ["targets", "measured", "unmeasured"] {
+                if answer.get(key).is_some() {
+                    assert_eq!(v[key], answer[key], "{whose} {key}: {v}");
+                }
+            }
+            if code == 0 {
+                assert_ne!(v["ok"], false, "{v}");
+            } else {
+                assert_eq!(v["ok"], false, "{v}");
+                assert_eq!(v["error"], "reload_failed", "{v}");
+                assert!(v["message"].as_str().unwrap().contains(texts[0]), "{v}");
+            }
+        }
     }
 }
 

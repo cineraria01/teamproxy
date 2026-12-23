@@ -30,7 +30,7 @@ use teamproxy_core::config::{
     DEFAULT_CONTINUITY_MAX_WAIT_MS, DEFAULT_STREAM_IDLE_TIMEOUT_MS,
     DEFAULT_SWITCH_THRESHOLD, DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_MS,
 };
-use teamproxy_core::config::DEFAULT_MAX_REQUEST_BYTES;
+use teamproxy_core::config::{redact_log_line, DEFAULT_MAX_REQUEST_BYTES};
 use teamproxy_core::tls::{build_http_client_with_timeouts, HttpTimeouts};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::TcpListener;
@@ -728,6 +728,43 @@ pub fn remote_call_timeout_for(path: &str) -> Duration {
     } else {
         REMOTE_CALL_TIMEOUT
     }
+}
+
+/// What a `200` of `/teamproxy/reload` says — the one rule of the CLI and the app: the pass ran,
+/// but it may have measured only some of its accounts, or none (`measured` / `targets` /
+/// `unmeasured`), or have broken off (`error`). `Err` = nothing was measured though there was
+/// something to measure; a pool with no account to measure is no failure.
+pub fn describe_reload(body: &Value) -> std::result::Result<String, String> {
+    let failed = |why: &str| Err(redact_log_line(&format!("사용량 새로고침 실패: {why}")));
+    if let Some(error) = body.get("error").filter(|e| !e.is_null()) {
+        return failed(&error.as_str().map_or_else(|| error.to_string(), str::to_string));
+    }
+    let count = |key: &str| body.get(key).and_then(Value::as_u64);
+    let (Some(measured), Some(targets)) = (count("measured"), count("targets")) else {
+        return failed("서버의 응답을 읽을 수 없습니다.");
+    };
+    if targets == 0 {
+        return Ok("지금 사용량을 잴 수 있는 계정이 없습니다.".to_string());
+    }
+    let reasons: Vec<String> = body
+        .get("unmeasured")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|u| {
+            let text = |key: &str| u.get(key).and_then(Value::as_str).unwrap_or("?");
+            format!("{}: {}", text("name"), text("reason"))
+        })
+        .collect();
+    let missed = match targets.saturating_sub(measured) {
+        0 => String::new(),
+        n if reasons.is_empty() => format!(" · 못 잰 계정 {n}개"),
+        n => format!(" · 못 잰 계정 {n}개 — {}", reasons.join(", ")),
+    };
+    if measured == 0 {
+        return failed(&format!("{targets}개 계정을 하나도 재지 못했습니다{missed}"));
+    }
+    Ok(redact_log_line(&format!("사용량·쿼터를 새로고침했습니다 ({measured}/{targets} 계정){missed}")))
 }
 
 /// One call to the remote pool surface with the per-path default deadline

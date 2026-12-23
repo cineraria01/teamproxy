@@ -134,7 +134,7 @@ teamclaude byok on / off / rotate        # 개별 풀 BYOK 켜기 · 끄기(키 
 
 # 원격 Tailscale 공유 및 클라이언트 연결
 teamclaude remote on / off / status / token --rotate
-teamclaude remote use <https://host.ts.net:8443> --token-file <경로>
+teamclaude remote use <https://host.ts.net:8456> --token-file <경로>
 
 # 상태바 & Codex MCP 서버 (붙이는 법과 승인 옵션: docs/install/HUD.md)
 teamclaude statusline

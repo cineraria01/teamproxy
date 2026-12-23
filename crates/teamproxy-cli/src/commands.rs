@@ -90,7 +90,7 @@ use teamproxy_server::lifecycle::{
     SharedOps, StopReport,
 };
 use teamproxy_server::remote::{
-    apply_account_action_to_config, new_remote_token, normalize_client_url, parse_priority,
+    apply_account_action_to_config, describe_reload, new_remote_token, normalize_client_url, parse_priority,
     remote_call, start_remote_relay_tracked, start_remote_relay_with_timeouts, tailscale_limit, tied_with,
     valid_remote_token, RelayTimeouts,
 };
@@ -461,7 +461,7 @@ pub async fn dispatch(argv: &[String]) -> i32 {
         "subscription" => cmd_subscription(inv.pool, &config_path, sub_args).await,
         "env" => cmd_env(inv.pool, &config_path, sub_args).await,
         "byok" => cmd_byok(inv.pool, &config_path, sub_args).await,
-        "remote" => cmd_remote(inv.pool, &config_path, sub_args).await,
+        "remote" => run_remote(inv.pool, &config_path, sub_args, &default_tailscale_bin()).await,
         other => {
             let msg = format!("알 수 없는 명령입니다: {other}");
             if as_json {
@@ -1960,9 +1960,9 @@ fn resolve_claude_oauth_fallback(cfg: &TeamProxyConfig, claude_bin: &Path) -> Op
     {
         return None;
     }
-    // The answer must be the one the launched CLI will give: without the shell's own key.
+    // The answer must be the one the launched CLI will give: without the shell's own key or provider.
     let mut status = Command::new(claude_bin);
-    scrub_claude_shell_credentials(status.args(["auth", "status"])).env_remove("CLAUDE_CODE_OAUTH_TOKEN");
+    scrub_claude_shell_env(status.args(["auth", "status"])).env_remove("CLAUDE_CODE_OAUTH_TOKEN");
     if let Ok(out) = status.output() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         if stdout.contains("\"loggedIn\":true") || stdout.contains("\"loggedIn\": true") {
@@ -2004,13 +2004,10 @@ async fn cmd_run(
         }
         if pool == PoolKind::Anthropic {
             preapprove_claude_api_key(&client.token);
-            let mut cmd = Command::new(resolve_claude_bin()?);
-            scrub_claude_shell_credentials(cmd.args(&user_args))
-                .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+            let mut cmd = claude_session_command(&resolve_claude_bin()?, &user_args);
+            cmd.env_remove("CLAUDE_CODE_OAUTH_TOKEN")
                 .env("ANTHROPIC_BASE_URL", &client.url)
-                .env("ANTHROPIC_API_KEY", &client.token)
-                .env("ENABLE_TOOL_SEARCH", "true")
-                .env("TEAMCLAUDE_SESSION_SUPERVISED", "1");
+                .env("ANTHROPIC_API_KEY", &client.token);
             return launch_pool_cli(pool, cmd, PoolCliLaunch::HandOver).await;
         }
 
@@ -2093,10 +2090,53 @@ fn scrub_teamproxy_env(cmd: &mut Command) -> &mut Command {
     cmd.env_remove("TEAMCLAUDE_PROVIDER").env_remove("TEAMCLAUDE_CONFIG")
 }
 
-/// The shell's own Anthropic credentials, which Claude Code would use instead of the pool: the
-/// one list for everything that starts `claude` (`run` in both modes and its login check).
-fn scrub_claude_shell_credentials(cmd: &mut Command) -> &mut Command {
+/// The variables that make Claude Code send its requests to another provider, whatever
+/// `ANTHROPIC_BASE_URL` says — every provider switch of its environment variable reference
+/// (<https://code.claude.com/docs/en/env-vars>). The providers' own settings (base URL, region,
+/// credentials) do nothing without their switch and stay.
+const CLAUDE_PROVIDER_SWITCHES: [&str; 6] = [
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+];
+
+/// The [`CLAUDE_PROVIDER_SWITCHES`] this process inherited (Claude Code reads an empty one as unset).
+fn inherited_claude_provider_switches() -> Vec<&'static str> {
+    CLAUDE_PROVIDER_SWITCHES
+        .into_iter()
+        .filter(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+        .collect()
+}
+
+/// What the shell set that would have Claude Code pass the pool by — its own Anthropic
+/// credentials and the provider switches: the one list for everything that starts `claude`
+/// (`run` in both modes and its login check).
+fn scrub_claude_shell_env(cmd: &mut Command) -> &mut Command {
+    for name in inherited_claude_provider_switches() {
+        cmd.env_remove(name);
+    }
     cmd.env_remove("ANTHROPIC_API_KEY").env_remove("ANTHROPIC_AUTH_TOKEN")
+}
+
+/// The `claude` a `run` / `resume` session starts, in both modes; the caller adds where the pool
+/// is. Says on stderr which provider switches of the shell it left out (names only).
+fn claude_session_command(bin: &Path, user_args: &[String]) -> Command {
+    let removed = inherited_claude_provider_switches();
+    if !removed.is_empty() {
+        eprint_redacted(&format!(
+            "[{}] Claude Code를 다른 제공자로 보내는 환경 변수를 이번 실행에서 뺐습니다: {}",
+            PoolKind::Anthropic.display_title(),
+            removed.join(", ")
+        ));
+    }
+    let mut cmd = Command::new(bin);
+    scrub_claude_shell_env(cmd.args(user_args))
+        .env("ENABLE_TOOL_SEARCH", "true")
+        .env("TEAMCLAUDE_SESSION_SUPERVISED", "1");
+    cmd
 }
 
 /// The inherited variables (`names`) a credential-only child (the `codex login` run) must not
@@ -2180,11 +2220,8 @@ async fn pool_cli_command(
     let cmd = match pool {
         PoolKind::Anthropic => {
             let bin = resolve_claude_bin()?;
-            let mut cmd = Command::new(&bin);
-            scrub_claude_shell_credentials(cmd.args(user_args))
-                .env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}"))
-                .env("ENABLE_TOOL_SEARCH", "true")
-                .env("TEAMCLAUDE_SESSION_SUPERVISED", "1");
+            let mut cmd = claude_session_command(&bin, user_args);
+            cmd.env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}"));
             if verified_pid.is_some() {
                 let cfg_owned = cfg.clone();
                 let bin_owned = bin.clone();
@@ -3851,12 +3888,7 @@ async fn cmd_reload(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
     let cfg = load_or_create_config(config_path, pool)?;
     if let Some(ref client) = cfg.client {
         let data = remote_call(client, Method::POST, "/teamproxy/reload", None).await?;
-        if as_json {
-            println!("{data}");
-        } else {
-            println!("[{}] 원격 풀 쿼터 재측정 완료: {data}", pool.display_title());
-        }
-        return Ok(0);
+        return finish_reload(pool, as_json, "원격 풀 ", &data, data.clone());
     }
     let Some((port, pid, _)) = probe_running_server(config_path, &cfg).await else {
         if as_json {
@@ -3891,25 +3923,32 @@ async fn cmd_reload(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
             None => Err(anyhow!("재측정 실패 (HTTP {})", st.as_u16())),
         };
     }
+    let out = json!({
+        "ok": true,
+        "measured": val.get("measured").cloned().unwrap_or(json!(0)),
+        "targets": val.get("targets").cloned().unwrap_or(json!(0)),
+        "total": val.get("total").cloned().unwrap_or(json!(0)),
+        "unmeasured": val.get("unmeasured").cloned().unwrap_or_else(|| json!([])),
+    });
+    finish_reload(pool, as_json, "", &val, out)
+}
+
+/// Report the `200` answer `data` of a reload by the shared rule ([`describe_reload`]): text, or
+/// `out` with `--json` — to which a failure adds the fields of every other JSON error line. The
+/// exit code is the same either way: `0` only when something was measured, so a pool with no
+/// account to measure is no failure in the app's words but `1` for a script.
+fn finish_reload(pool: PoolKind, as_json: bool, whose: &str, data: &Value, mut out: Value) -> Result<i32> {
+    let nothing = data.get("measured").and_then(Value::as_u64) == Some(0);
+    let outcome = describe_reload(data).and_then(|said| if nothing { Err(said) } else { Ok(said) });
     if as_json {
-        println!(
-            "{}",
-            json!({
-                "ok": true,
-                "measured": val.get("measured").cloned().unwrap_or(json!(0)),
-                "targets": val.get("targets").cloned().unwrap_or(json!(0)),
-                "total": val.get("total").cloned().unwrap_or(json!(0)),
-                "unmeasured": val.get("unmeasured").cloned().unwrap_or_else(|| json!([])),
-            })
-        );
-    } else {
-        println!(
-            "[{}] 쿼터 재측정 완료: {}/{} 계정 측정.",
-            pool.display_title(),
-            val.get("measured").and_then(|v| v.as_u64()).unwrap_or(0),
-            val.get("targets").and_then(|v| v.as_u64()).unwrap_or(0)
-        );
+        if let Err(ref why) = outcome {
+            merge_json(&mut out, json!({ "done": true, "ok": false, "error": "reload_failed", "message": why }));
+        }
+        println!("{out}");
+        return Ok(i32::from(outcome.is_err()));
     }
+    let said = outcome.map_err(|why| anyhow!("{whose}{why}"))?;
+    println!("[{}] {whose}{said}", pool.display_title());
     Ok(0)
 }
 
@@ -4120,7 +4159,7 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
     let existing_cfg =
         load_config(config_path)?.unwrap_or_else(|| TeamProxyConfig::create_default(pool));
     if let Some(ref client) = existing_cfg.client {
-        let local_port = existing_cfg.effective_port();
+        let local_port = local_server_port(config_path, &existing_cfg).await;
         match sub {
             "on" | "enable" => {
                 let body = if allow_local {
@@ -4446,6 +4485,7 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
             })?;
             let res = enable_res.ok_or_else(|| anyhow!("BYOK 활성화 결과를 얻지 못했습니다."))?;
             let applied = notify_running_server_sync(pool, config_path, &updated).await.applied_label();
+            let base_url = format_byok_base_url(local_server_port(config_path, &updated).await, &res.prefix);
             if as_json {
                 println!(
                     "{}",
@@ -4455,7 +4495,7 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
                         "generated": res.generated,
                         "apiKey": res.api_key,
                         "prefix": res.prefix,
-                        "baseUrl": res.base_url,
+                        "baseUrl": base_url,
                         "allowLocalWithoutKey": res.allow_local_without_key,
                         "minUsableAccounts": res.min_usable_accounts,
                         "maxConcurrent": res.max_concurrent,
@@ -4472,7 +4512,7 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
                         "기존 고정 API 키 유지"
                     }
                 );
-                println!("  Base URL : {}", res.base_url);
+                println!("  Base URL : {base_url}");
                 println!("  API Key  : {}", res.api_key);
                 println!("  서드파티 앱에 위 Base URL과 API Key를 그대로 붙여 넣으세요.");
             }
@@ -4701,7 +4741,7 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
             let shared_path = cli_shared_byok_path(&cfg)?;
             let shared = ensure_shared_byok_config(&shared_path)?;
             let norm = normalize_byok_config_with_shared(cfg.byok.as_ref(), Some(&shared));
-            let base_url = format_byok_base_url(cfg.effective_port(), &norm.prefix);
+            let base_url = format_byok_base_url(local_server_port(config_path, &cfg).await, &norm.prefix);
             let stored_key = cfg.byok.as_ref().and_then(|b| b.api_key.clone());
             let has_shared_key = shared.has_valid_key();
             let shared_api_key_val = if shared.enabled && has_shared_key {
@@ -4820,7 +4860,8 @@ async fn tailscale_login_from(ts: &Path, args: &[&str], limit: impl Future<Outpu
     parse_tailscale_self_login(&val)
 }
 
-async fn cmd_remote(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<i32> {
+/// `remote …`; `ts` is the `tailscale` binary to run ([`default_tailscale_bin`]).
+pub async fn run_remote(pool: PoolKind, config_path: &Path, args: &[String], ts: &Path) -> Result<i32> {
     let as_json = has_flag_before_double_dash(args, "--json");
     let pos = positional_args(args, &["--config", "--token-file", "--port", "--allow-login"]);
     let sub = pos.first().map(String::as_str).unwrap_or("status");
@@ -4840,8 +4881,7 @@ async fn cmd_remote(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
             let remote_port = port_override
                 .or(current_remote.port)
                 .unwrap_or_else(|| pool.default_remote_port());
-            let local_port = current.effective_port();
-            let ts = default_tailscale_bin();
+            let local_port = local_server_port(config_path, &current).await;
 
             // The server only admits listed Tailscale logins, so an empty list would lock
             // everyone out: take `--allow-login`, else keep the saved list, else the login
@@ -4858,14 +4898,14 @@ async fn cmd_remote(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
             } else if !current_remote.allow_logins.is_empty() {
                 current_remote.allow_logins.clone()
             } else {
-                let login = detect_tailscale_login(&ts, tailscale_limit()).await.ok_or_else(|| {
+                let login = detect_tailscale_login(ts, tailscale_limit()).await.ok_or_else(|| {
                     anyhow!("허용할 Tailscale 로그인을 찾지 못했습니다. --allow-login <로그인>으로 지정하세요.")
                 })?;
                 vec![login]
             };
 
             run_tailscale(
-                &ts,
+                ts,
                 &[
                     "serve",
                     "--bg",
@@ -4918,8 +4958,7 @@ async fn cmd_remote(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
                 Ok(())
             })?;
             let applied = notify_running_server_sync(pool, config_path, &updated).await.applied_label();
-            let ts = default_tailscale_bin();
-            run_tailscale(&ts, &["serve", &format!("--https={remote_port}"), "off"], tailscale_limit()).await?;
+            run_tailscale(ts, &["serve", &format!("--https={remote_port}"), "off"], tailscale_limit()).await?;
             if as_json {
                 println!("{}", json!({ "ok": true, "enabled": false, "applied": applied }));
             } else {

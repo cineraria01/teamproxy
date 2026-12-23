@@ -77,7 +77,7 @@ use teamproxy_server::lifecycle::{
     RestartReport, StopReport,
 };
 use teamproxy_server::remote::{
-    new_remote_token, normalize_client_url, remote_call, run_tailscale, tailscale_limit, valid_remote_token,
+    describe_reload, new_remote_token, normalize_client_url, remote_call, run_tailscale, tailscale_limit, valid_remote_token,
     REMOTE_CALL_TIMEOUT, REMOTE_RELOAD_TIMEOUT,
 };
 use teamproxy_server::upgrade_watcher::{probe_binary_version, VersionProbe};
@@ -534,7 +534,7 @@ impl Default for RemoteViewState {
     fn default() -> Self {
         Self {
             enabled: false,
-            port: 8443,
+            port: PoolKind::Anthropic.default_remote_port(),
             has_token: false,
             token: String::new(),
             allow_logins: Vec::new(),
@@ -3994,41 +3994,6 @@ fn reload_transport_error(whose: &str, limit: Duration, e: &reqwest::Error) -> S
     format!("사용량 새로고침 실패: {whose} {cause}")
 }
 
-/// What a `200` of `/teamproxy/reload` says: the pass ran, but it may have measured only some of
-/// its accounts, or none (`measured` / `targets` / `unmeasured`), or have broken off (`error`).
-fn describe_reload(body: &Value) -> Result<String, String> {
-    const FAILED: &str = "사용량 새로고침 실패";
-    if let Some(error) = body.get("error").filter(|e| !e.is_null()) {
-        return Err(format!("{FAILED}: {}", error.as_str().map_or_else(|| error.to_string(), str::to_string)));
-    }
-    let count = |key: &str| body.get(key).and_then(Value::as_u64);
-    let (Some(measured), Some(targets)) = (count("measured"), count("targets")) else {
-        return Err(format!("{FAILED}: 서버의 응답을 읽을 수 없습니다."));
-    };
-    if targets == 0 {
-        return Ok("지금 사용량을 잴 수 있는 계정이 없습니다.".to_string());
-    }
-    let missed: Vec<String> = body
-        .get("unmeasured")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|u| {
-            let text = |key: &str| u.get(key).and_then(Value::as_str).unwrap_or("?");
-            format!("{}: {}", text("name"), text("reason"))
-        })
-        .collect();
-    let missed = if missed.is_empty() {
-        String::new()
-    } else {
-        redact_log_line(&format!(" · 못 잰 계정 — {}", missed.join(", ")))
-    };
-    if measured == 0 {
-        return Err(format!("{FAILED}: {targets}개 계정을 하나도 재지 못했습니다{missed}"));
-    }
-    Ok(format!("사용량·쿼터를 새로고침했습니다 ({measured}/{targets} 계정){missed}"))
-}
-
 // ── Shared BYOK Operations (All 6 Pools Unified) ─────────────────────────
 
 pub async fn shared_byok_rotate() -> Result<SharedByokViewState, String> {
@@ -4386,7 +4351,7 @@ async fn remote_set_enabled_with(
         .as_ref()
         .and_then(|r| r.port)
         .unwrap_or_else(|| pool.default_remote_port());
-    let local_port = current.effective_port();
+    let local_port = local_server_port(cfg_path, &current).await;
     let serve_args: Vec<String> = if enable {
         vec![
             "serve".to_string(),
@@ -5622,15 +5587,17 @@ pub async fn add_api_key_account(
     Ok(format!("API 키 계정 \"{name}\"을 추가했습니다 ({}).", saved_suffix(synced)))
 }
 
-pub fn default_import_hint(pool: PoolKind) -> &'static str {
+/// Where an import without a path reads from, as the import tab says it.
+pub fn default_import_hint(pool: PoolKind) -> String {
     match pool {
-        PoolKind::Anthropic => "~/.claude/.credentials.json",
+        PoolKind::Anthropic => return claude_credentials_file(),
         PoolKind::Codex => "~/.codex/auth.json",
         PoolKind::Agy => "시스템 키체인(Antigravity) 또는 JSON 파일",
         PoolKind::Grok => "~/.grok/auth.json",
         PoolKind::Cursor => "시스템 키체인(Cursor) 또는 auth.json",
         PoolKind::Gateway => "게이트웨이 풀은 프리셋 + API 키로 직접 추가합니다",
     }
+    .to_string()
 }
 
 // ── Gemini web MCP (Google screen card) ──────────────────────────────────
@@ -5655,6 +5622,8 @@ pub struct GeminiMcpStatusVm {
 /// (`ready > 0`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScanMcpSetup {
+    /// No ready account: registration was not even looked at (only an installed relay is refreshed).
+    NotRun,
     /// Already registered & active (`Registration::is_active()`): no write performed.
     AlreadyConfigured,
     /// Was missing; registered via `write_gemini_registration`.
@@ -5685,7 +5654,8 @@ pub enum ScanRelaySetup {
     RefreshFailed(String),
 }
 
-/// Combined idempotent MCP + relay setup outcome attached to a successful scan (`ready > 0`).
+/// Combined idempotent MCP + relay setup outcome attached to a successful scan (`ready > 0`), or
+/// the failed relay refresh of one without a ready account ([`ScanMcpSetup::NotRun`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GeminiScanSetupOutcome {
     pub mcp: ScanMcpSetup,
@@ -5894,26 +5864,29 @@ pub(crate) fn format_gemini_scan_summary(
     failed: usize,
     setup: Option<&GeminiScanSetupOutcome>,
 ) -> (String, bool) {
-    let Some(setup) = setup else {
+    let setup_ran = setup.is_some_and(|s| s.mcp != ScanMcpSetup::NotRun);
+    let mut parts = if setup_ran {
+        vec![format!("계정 {ready}개")]
+    } else {
         let total = ready + needs_login + failed;
-        let mut parts = vec![format!("프로필 {total}개 확인됨"), format!("정상 {ready}")];
-        if needs_login > 0 {
-            parts.push(format!("로그인 필요 {needs_login}"));
-        }
-        if failed > 0 {
-            parts.push(format!("오류 {failed}"));
-        }
-        return (parts.join(" · "), false);
+        vec![format!("프로필 {total}개 확인됨"), format!("정상 {ready}")]
     };
-
-    let mut parts = vec![format!("계정 {ready}개")];
     if needs_login > 0 {
         parts.push(format!("로그인 필요 {needs_login}"));
     }
     if failed > 0 {
         parts.push(format!("오류 {failed}"));
     }
+    let Some(setup) = setup else {
+        return (parts.join(" · "), false);
+    };
+
     match (&setup.mcp, &setup.relay) {
+        // The words of CLI `accounts scan`.
+        (ScanMcpSetup::NotRun, Some(ScanRelaySetup::RefreshFailed(err))) => {
+            parts.push(format!("중계 플러그인 모델 목록 갱신에 실패했습니다: {err}"));
+        }
+        (ScanMcpSetup::NotRun, _) => {}
         (ScanMcpSetup::Failed(err), _) => {
             parts.push(format!("MCP 등록 실패: {err}"));
         }
@@ -5933,7 +5906,7 @@ pub(crate) fn format_gemini_scan_summary(
                 ScanMcpSetup::DisabledInAntigravity => {
                     parts.push("MCP는 Antigravity에서 꺼 둠(직접 켜기 필요)".to_string())
                 }
-                ScanMcpSetup::Failed(_) => unreachable!(),
+                ScanMcpSetup::NotRun | ScanMcpSetup::Failed(_) => unreachable!(),
             }
             if let Some(relay_step) = relay {
                 match relay_step {
@@ -6203,19 +6176,40 @@ pub(crate) fn run_gemini_scan_setup_with(
 
 /// When a scan finds zero ready accounts (`scan.ready == 0`), never auto-register MCP or freshly
 /// install the relay plugin, but still refresh an already-installed relay plugin so stale
-/// `/gemini-web-<model>` shortcuts are pruned (matching CLI `accounts scan`).
+/// `/gemini-web-<model>` shortcuts are pruned (matching CLI `accounts scan`, which also tells when
+/// that failed).
 pub(crate) fn refresh_installed_relay_on_zero_ready(
     exe: Option<&Path>,
+    sensitive_paths: &[&Path],
     relay_refresh_fn: impl FnOnce(&Path) -> Result<Option<RelayStatus>>,
 ) -> GeminiScanSetupRun {
     let Some(exe_path) = exe else {
         return GeminiScanSetupRun::default();
     };
-    let relay = relay_refresh_fn(exe_path).ok().flatten();
+    match relay_refresh_fn(exe_path) {
+        Ok(relay) => GeminiScanSetupRun {
+            relay,
+            ..Default::default()
+        },
+        Err(e) => {
+            let mut sensitive = sensitive_paths.to_vec();
+            sensitive.push(exe_path);
+            zero_ready_relay_refresh_failed(scrub_gemini_error(
+                format!("{e:#}"),
+                &sensitive,
+                "중계 플러그인 경로",
+            ))
+        }
+    }
+}
+
+fn zero_ready_relay_refresh_failed(err: String) -> GeminiScanSetupRun {
     GeminiScanSetupRun {
-        registration: None,
-        relay,
-        setup: None,
+        setup: Some(GeminiScanSetupOutcome {
+            mcp: ScanMcpSetup::NotRun,
+            relay: Some(ScanRelaySetup::RefreshFailed(err)),
+        }),
+        ..Default::default()
     }
 }
 
@@ -6392,12 +6386,16 @@ pub async fn gemini_accounts_scan() -> GeminiAccountsScanOutcome {
             let registry = scan.registry.clone();
             let setup_run = tokio::task::spawn_blocking(move || {
                 let exe = find_persistent_teamproxy_cli_bin().ok();
-                refresh_installed_relay_on_zero_ready(exe.as_deref(), |exe_path| {
+                let plugin_dir = gemini_relay::default_plugin_dir();
+                let agy_bin = gemini_relay::find_agy_bin();
+                let sensitive: Vec<&Path> =
+                    std::iter::once(plugin_dir.as_path()).chain(agy_bin.as_deref()).collect();
+                refresh_installed_relay_on_zero_ready(exe.as_deref(), &sensitive, |exe_path| {
                     gemini_relay::refresh_if_installed(exe_path, &registry)
                 })
             })
             .await
-            .unwrap_or_default();
+            .unwrap_or_else(|e| zero_ready_relay_refresh_failed(e.to_string()));
             scan_outcome_from_result_with_setup(Ok(scan), setup_run)
         }
         Ok(scan) => {
@@ -8762,6 +8760,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    /// Sharing leads to the port the running server is really on (`server --port N`), not to the
+    /// configured one nobody listens on. This test process stands in for the verified server; its
+    /// recorded port is closed, so the config sync signals nothing.
+    #[tokio::test]
+    async fn remote_enable_serves_the_port_of_the_running_server() {
+        let path = remote_test_config("remote-on-port", vec!["me@example.com".to_string()]).await;
+        let configured = load_config(&path).unwrap().unwrap().proxy.port;
+        let running = teamproxy_testkit::closed_port();
+        for port in [configured, running] {
+            if port == running {
+                write_test_state(&path, std::process::id(), running, None);
+            }
+            let ts = FakeTailscale::new(Err("must not be called".to_string()));
+            let msg = remote_set_enabled_with(&ts, &path, PoolKind::Anthropic, true).await.expect("enabled");
+            let target = format!("http://127.0.0.1:{port}");
+            assert_eq!(ts.calls()[0].last(), Some(&target), "{:?}", ts.calls());
+            assert!(msg.contains(&format!("127.0.0.1:{port}")), "{msg}");
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The import tab names the file the import really reads: Claude Code's, wherever
+    /// `CLAUDE_CONFIG_DIR` puts it. The variable is set only for a second run of this test.
+    #[test]
+    fn import_hint_follows_claude_config_dir() {
+        const DIR: &str = "import-hint-claude-config-dir";
+        let shown = default_import_hint(PoolKind::Anthropic);
+        if std::env::var("CLAUDE_CONFIG_DIR").is_ok_and(|dir| dir == DIR) {
+            assert_eq!(Path::new(&shown), Path::new(DIR).join(".credentials.json"));
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["backend::tests::import_hint_follows_claude_config_dir", "--exact"])
+            .env("CLAUDE_CONFIG_DIR", DIR)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+
     /// PR #98 M4 ②: empty `allowLogins` + no detectable login → no `serve`, config untouched, a
     /// clear Korean error.
     #[tokio::test]
@@ -11034,7 +11072,7 @@ mod tests {
         assert_eq!(installed.model_commands.len(), 2);
 
         // Scan returns ready == 0 (empty model union): stale /gemini-web-<model> commands must be pruned.
-        let run = refresh_installed_relay_on_zero_ready(Some(&exe), |exe_path| {
+        let run = refresh_installed_relay_on_zero_ready(Some(&exe), &[], |exe_path| {
             gemini_relay::refresh_if_installed_with(&cfg_dir, exe_path, &runner, &[])
         });
         let refreshed = run.relay.expect("installed relay must be refreshed when ready == 0");
@@ -11049,11 +11087,42 @@ mod tests {
 
         // When relay is NOT installed, zero-ready refresh is a no-op (never installs).
         let not_installed_runner = FakeAgyRunner::new(false, false);
-        let run_uninstalled = refresh_installed_relay_on_zero_ready(Some(&exe), |exe_path| {
+        let run_uninstalled = refresh_installed_relay_on_zero_ready(Some(&exe), &[], |exe_path| {
             gemini_relay::refresh_if_installed_with(&cfg_dir, exe_path, &not_installed_runner, &[])
         });
         assert_eq!(run_uninstalled, GeminiScanSetupRun::default());
         assert_eq!(not_installed_runner.count_cmd("install"), 0);
+    }
+
+    /// A scan without a ready account that could not refresh the installed relay says so, as CLI
+    /// `accounts scan` does — without paths or secrets, and still registering nothing.
+    #[test]
+    fn gemini_scan_zero_ready_tells_that_the_relay_refresh_failed() {
+        let dir = unique_temp_dir("gemini-scan-zero-ready-fail");
+        let _guard = TempDirGuard(dir.clone());
+        let cfg_dir = dir.join("config");
+        let plugin_dir = gemini_relay::plugin_dir(&cfg_dir);
+        let exe = dir.join("bin").join("teamproxy");
+        let runner = FakeAgyRunner::new(false, false);
+        gemini_relay::install_with_models(&cfg_dir, &exe, &runner, &sample_scan_models()).unwrap();
+        runner.state.lock().unwrap().fail_install = Some(format!(
+            "failed at {} with sk-ant-api03-secretvalue1234567890",
+            plugin_dir.display()
+        ));
+
+        let run = refresh_installed_relay_on_zero_ready(Some(&exe), &[plugin_dir.as_path()], |exe_path| {
+            gemini_relay::refresh_if_installed_with(&cfg_dir, exe_path, &runner, &[])
+        });
+        assert!(run.registration.is_none(), "MCP registration is never touched");
+        let (line, is_err) = format_gemini_scan_summary(0, 2, 0, run.setup.as_ref());
+        assert!(is_err, "{line}");
+        assert!(
+            line.starts_with(
+                "프로필 2개 확인됨 · 정상 0 · 로그인 필요 2 · 중계 플러그인 모델 목록 갱신에 실패했습니다: "
+            ),
+            "{line}"
+        );
+        assert!(!line.contains(&dir.display().to_string()) && !line.contains("secretvalue"), "{line}");
     }
 
     #[test]
