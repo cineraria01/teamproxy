@@ -6,7 +6,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -70,6 +70,10 @@ pub(super) fn record(dir: &Path, entry: &Entry) -> Result<()> {
     with_state_lock(dir, || {
         let path = log_path(dir);
         let mut file = teamproxy_platform::open_private_log_file(&path)?;
+        // A line cut short (full disk, power loss) is ended first, or this entry is lost with it.
+        if !ends_with_line_break(&path)? {
+            line.insert(0, '\n');
+        }
         if file.metadata()?.len() + line.len() as u64 > MAX_LOG_BYTES {
             let old = fs::read(&path)?;
             let newer = &old[old.len() / 2..];
@@ -82,6 +86,18 @@ pub(super) fn record(dir: &Path, entry: &Entry) -> Result<()> {
         file.write_all(line.as_bytes())?;
         Ok(())
     })
+}
+
+/// Whether the file is empty or its last byte is a line break.
+fn ends_with_line_break(path: &Path) -> std::io::Result<bool> {
+    let mut file = fs::File::open(path)?;
+    if file.metadata()?.len() == 0 {
+        return Ok(true);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0u8];
+    file.read_exact(&mut last)?;
+    Ok(last == *b"\n")
 }
 
 /// The newest `count` entries, oldest first. A damaged line is passed over.
@@ -138,6 +154,32 @@ mod tests {
         record(&dir, &Entry::new("search", None, None, None)).unwrap();
         assert!(fs::metadata(log_path(&dir)).unwrap().len() < MAX_LOG_BYTES * 6 / 10);
         assert_eq!(recent(&dir, 1).unwrap()[0].tool, "search");
+    }
+
+    /// A line cut before its line break is not glued to the entries written after it.
+    #[test]
+    fn an_entry_after_a_cut_line_is_kept() {
+        let tools = |dir: &Path| recent(dir, 10).unwrap().into_iter().map(|e| e.tool).collect::<Vec<_>>();
+        let cut = |dir: &Path| {
+            let mut log = fs::OpenOptions::new().append(true).open(log_path(dir)).unwrap();
+            log.write_all(b"{\"at\":\"2026").unwrap();
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        record(&dir, &Entry::new("one", None, None, None)).unwrap();
+        cut(&dir);
+        record(&dir, &Entry::new("two", None, None, None)).unwrap();
+        record(&dir, &Entry::new("three", None, None, None)).unwrap();
+        assert_eq!(tools(&dir), ["one", "two", "three"]);
+        assert!(!fs::read_to_string(log_path(&dir)).unwrap().contains("\n\n"), "no empty lines");
+
+        // The same when the older half is dropped with that entry.
+        let line = format!("{}\n", serde_json::to_string(&Entry::new("old", None, None, None)).unwrap());
+        fs::write(log_path(&dir), line.repeat(MAX_LOG_BYTES as usize / line.len())).unwrap();
+        cut(&dir);
+        record(&dir, &Entry::new("four", None, None, None)).unwrap();
+        assert!(fs::metadata(log_path(&dir)).unwrap().len() < MAX_LOG_BYTES * 6 / 10);
+        assert_eq!(tools(&dir).last().map(String::as_str), Some("four"));
     }
 
     #[test]

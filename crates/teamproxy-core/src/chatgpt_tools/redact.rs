@@ -20,10 +20,6 @@ fn shapes() -> &'static [Shape] {
         [
             // A private key block, up to its end line.
             (r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----", false),
-            // One without its end line, hidden to the end of the text: only when what follows the
-            // heading (past line breaks, quotes, comment signs) is a key's body or its headers,
-            // not when source code merely names the heading.
-            (r#"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\s|\\[nrt]|["'`,+\\#>|*/])*(?:[A-Za-z0-9+/=]{16}|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset)\s*:)[\s\S]*\z"#, false),
             (r"(?:\b|_)eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", false),
             (r"(?:\b|_)sk-[A-Za-z0-9_-]{20,}", true),
             (r"(?:\b|_)[srp]k_(?:live|test)_[A-Za-z0-9]{16,}", false),
@@ -49,6 +45,40 @@ fn shapes() -> &'static [Shape] {
     })
 }
 
+/// How many lines below a key's heading its body is looked for.
+const NEAR_LINES: usize = 10;
+
+/// Where a private key without its end line starts: a heading with a key's body or its headers
+/// right after it (past line breaks, quotes, comment signs), or with a long base64 run within the
+/// next lines, whatever stands between. Source code that merely names the heading has neither.
+fn unfinished_key(text: &str) -> Option<usize> {
+    static PATTERNS: OnceLock<[Regex; 3]> = OnceLock::new();
+    let [heading, right_after, long_run] = PATTERNS.get_or_init(|| {
+        [
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
+            r#"\A(?:\s|\\[nrt]|["'`,+\\#>|*/])*(?:[A-Za-z0-9+/=]{16}|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset)\s*:)"#,
+            r"[A-Za-z0-9+/=]{40,}",
+        ]
+        .map(|pattern| Regex::new(pattern).expect("key pattern"))
+    });
+    // A rule (`=====`), a path or a hex digest can be as long, but does not mix all three.
+    let is_base64 = |run: &str| {
+        run.bytes().any(|b| b.is_ascii_uppercase())
+            && run.bytes().any(|b| b.is_ascii_lowercase())
+            && run.bytes().any(|b| b.is_ascii_digit())
+    };
+    let has_key = |rest: &str| {
+        let near: usize = rest.split_inclusive('\n').take(NEAR_LINES + 1).map(str::len).sum();
+        right_after.is_match(rest) || long_run.find_iter(&rest[..near]).any(|run| is_base64(run.as_str()))
+    };
+    heading.find_iter(text).find(|h| has_key(&text[h.end()..])).map(|h| h.start())
+}
+
+/// [`MARKER`] in place of `hidden`, followed by its line breaks.
+fn mark(hidden: &str) -> String {
+    format!("{MARKER}{}", "\n".repeat(hidden.bytes().filter(|b| *b == b'\n').count()))
+}
+
 /// `text` with every token-shaped piece replaced by [`MARKER`]. Line breaks inside a hidden piece
 /// are kept, so line numbers stay those of the file.
 pub fn redact_tokens(text: &str) -> Cow<'_, str> {
@@ -59,13 +89,15 @@ pub fn redact_tokens(text: &str) -> Cow<'_, str> {
             if shape.needs_digit && !found.bytes().any(|b| b.is_ascii_digit()) {
                 return found.to_string();
             }
-            let breaks = found.bytes().filter(|b| *b == b'\n').count();
-            format!("{MARKER}{}", "\n".repeat(breaks))
+            mark(found)
         }) {
             Cow::Owned(changed) => changed,
             Cow::Borrowed(_) => continue,
         };
         out = Cow::Owned(changed);
+    }
+    if let Some(start) = unfinished_key(&out) {
+        out = Cow::Owned(format!("{}{}", &out[..start], mark(&out[start..])));
     }
     out
 }
@@ -110,6 +142,28 @@ mod tests {
         }
     }
 
+    /// Whatever stands between the heading and the key's body, the body never shows.
+    #[test]
+    fn an_unfinished_key_is_hidden_whatever_stands_before_its_body() {
+        let body = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB";
+        for between in [
+            "\");\n  key.push(\"",
+            "\";\nlet body = \"",
+            "]\n[",
+            "}\n{",
+            " <- the heading\n",
+            "\n// the body follows\n",
+            "\n<!-- body --> ",
+            "\n%%\n@@ ~ $ & ^ ! ?\n",
+            "\n\u{ac00}\u{b098}\n",
+            "\nX-Note: made by hand\nX-Other: 1\n\n",
+        ] {
+            let text = format!("a\n-----BEGIN PRIVATE KEY-----{between}{body}\nabc");
+            let breaks = "\n".repeat(between.matches('\n').count() + 1);
+            assert_eq!(redact_tokens(&text), format!("a\n{MARKER}{breaks}"), "{between:?}");
+        }
+    }
+
     /// Source code that only names the heading stays readable after it.
     #[test]
     fn a_key_heading_without_a_key_hides_nothing() {
@@ -117,5 +171,16 @@ mod tests {
         assert_eq!(redact_tokens(code), code);
         let check = "if text.contains(\"-----BEGIN RSA PRIVATE KEY-----\") {\n    refuse();\n}\n";
         assert_eq!(redact_tokens(check), check);
+        // Long runs that are no key: a rule, a path, a digest.
+        let near = format!(
+            "const A: &str = \"-----BEGIN PRIVATE KEY-----\";\n{}\n// {}\nuse crates/teamproxy/core/src/chatgpt/tools/redact/tests;\nlet sha = \"{}\";\n",
+            "/".repeat(60),
+            "=".repeat(60),
+            "0123456789abcdef".repeat(4),
+        );
+        assert_eq!(redact_tokens(&near), near);
+        // A key-like run far below the heading belongs to something else.
+        let far = format!("{code}{}let icon = \"{}\";\n", "next();\n".repeat(20), "aB3d".repeat(20));
+        assert_eq!(redact_tokens(&far), far);
     }
 }
