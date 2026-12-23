@@ -624,7 +624,7 @@ impl AccountsRegistry {
     /// - for failed/non-ready profiles, preserves prior `masked_email`, `email_sha256`, `models`
     ///   (and `mode` when the scan could not verify a signed-in page), while updating metadata,
     ///   health status, reason and timestamp,
-    /// - carries over no usage once the profile is signed in as another account,
+    /// - carries over no usage or models once the profile is signed in as another account,
     /// - appends newly discovered profiles at the end with `enabled = true`,
     /// - drops stale profiles missing from a non-empty scan,
     /// - normalizes priorities to `1..=n`.
@@ -679,7 +679,7 @@ impl AccountsRegistry {
             account.profile_id = id;
             if let Some(old) = existing.get(&account.profile_id) {
                 account.enabled = old.enabled;
-                // Signed in as someone else now: the old account's limits are not theirs.
+                // Signed in as someone else now: the old account's limits and models are not theirs.
                 let other_account = !account.email_sha256.trim().is_empty()
                     && !old.email_sha256.trim().is_empty()
                     && account.email_sha256.trim() != old.email_sha256.trim();
@@ -692,7 +692,7 @@ impl AccountsRegistry {
                         account.email_sha256 = old.email_sha256.clone();
                         account.mode = old.mode;
                     }
-                    if account.models.is_empty() {
+                    if account.models.is_empty() && !other_account {
                         account.models = old.models.clone();
                     }
                 }
@@ -1588,32 +1588,38 @@ mod tests {
         assert_eq!(rb.status, AccountHealth::Error);
 
         // When a signed-in page WAS verified (non-empty email_sha256) and only model fetch failed,
-        // newly observed identity and mode are kept while old models are preserved.
-        let new_email = "upgraded.beta@example.com";
-        reg.merge_scan(vec![
-            ra,
-            GeminiWebAccount {
-                profile_id: "Profile B".into(),
-                profile_name: "베타".into(),
-                is_default_profile: false,
-                masked_email: mask_email(new_email),
-                email_sha256: hash_email(new_email),
-                mode: AccountMode::Agent,
-                enabled: true,
-                priority: 2,
-                status: AccountHealth::Error,
-                status_reason: "응답 형식 오류(모델 목록)".into(),
-                last_checked_ms: 3_000,
-                models: Vec::new(),
-                usage: None,
-            },
-        ]);
+        // the newly observed mode is kept while the same account's old models are preserved.
+        let verified = |masked_email: String, email_sha256: String| GeminiWebAccount {
+            profile_id: "Profile B".into(),
+            profile_name: "베타".into(),
+            is_default_profile: false,
+            masked_email,
+            email_sha256,
+            mode: AccountMode::Agent,
+            enabled: true,
+            priority: 2,
+            status: AccountHealth::Error,
+            status_reason: "응답 형식 오류(모델 목록)".into(),
+            last_checked_ms: 3_000,
+            models: Vec::new(),
+            usage: None,
+        };
+        reg.merge_scan(vec![ra.clone(), verified(b_masked, b_sha)]);
         let rb2 = reg.resolve("Profile B").unwrap();
         assert_eq!(rb2.mode, AccountMode::Agent);
-        assert_eq!(rb2.masked_email, mask_email(new_email));
-        assert_eq!(rb2.email_sha256, hash_email(new_email));
         assert_eq!(rb2.models, b_models);
         assert_eq!(rb2.status, AccountHealth::Error);
+
+        // Signed in as someone else: the new identity is kept without the old account's models.
+        let new_email = "other.beta@example.com";
+        reg.merge_scan(vec![ra, verified(mask_email(new_email), hash_email(new_email))]);
+        let rb3 = reg.resolve("Profile B").unwrap();
+        assert_eq!(rb3.mode, AccountMode::Agent);
+        assert_eq!(rb3.masked_email, mask_email(new_email));
+        assert_eq!(rb3.email_sha256, hash_email(new_email));
+        assert!(!b_models.is_empty());
+        assert_eq!(rb3.models, Vec::new(), "another account's model list is not carried over");
+        assert_eq!(rb3.status, AccountHealth::Error);
     }
 
     #[test]
