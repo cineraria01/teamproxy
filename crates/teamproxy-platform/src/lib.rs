@@ -4165,8 +4165,9 @@ mod tests {
         }
     }
 
-    /// `launchctl print gui/501/<label>` of a loaded LaunchAgent, shortened. The `path` line and the
-    /// three environment blocks, in this order, were checked against a real Mac on 2026-12-23.
+    /// `launchctl print gui/501/<label>` of a loaded LaunchAgent, shortened. The `path` line, the
+    /// three environment blocks, in this order, the job's own `state`/`pid` lines and the further
+    /// `state = active` lines in blocks below them were checked against a real Mac on 2026-12-23.
     fn launchctl_print(path: &str, env: &str) -> String {
         format!(
             "gui/501/com.teamproxy.gateway = {{\n\tactive count = 1\n\tpath = {path}\n\ttype = LaunchAgent\n\
@@ -4174,7 +4175,9 @@ mod tests {
              \tinherited environment = {{\n\t\tTEAMCLAUDE_CONFIG => /inherited.json\n\t}}\n\n\
              \tdefault environment = {{\n\t\tPATH => /usr/bin:/bin:/usr/sbin:/sbin\n\t}}\n\n\
              \tenvironment = {{\n\t\tTEAMCLAUDE_PROVIDER => gateway\n{env}\
-             \t\tXPC_SERVICE_NAME => com.teamproxy.gateway\n\t}}\n\n\tpid = 812\n}}\n"
+             \t\tXPC_SERVICE_NAME => com.teamproxy.gateway\n\t}}\n\n\tpid = 812\n\n\
+             \tresource coalition = {{\n\t\ttype = resource\n\t\tstate = active\n\t}}\n\n\
+             \tjetsam coalition = {{\n\t\ttype = jetsam\n\t\tstate = active\n\t}}\n}}\n"
         )
     }
 
