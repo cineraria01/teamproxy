@@ -73,7 +73,7 @@ use teamproxy_server::auto_update_task::{announce_this_process, effective_target
 use teamproxy_server::lifecycle::{
     install_pool_service, ServiceInstallReport,
     local_server_port, notify_running_server_sync as notify_server_sync,
-    probe_local_server, purge_pool, restart_local_server_opt, server_log_path, stop_local_server,
+    probe_local_server, purge_pool, PurgeReport, restart_local_server_opt, server_log_path, stop_local_server,
     RestartReport, StopReport,
 };
 use teamproxy_server::remote::{
@@ -4684,7 +4684,7 @@ trait ServiceOps {
     fn uninstall(&self, label: &str) -> Result<(), String>;
     fn definition(&self, label: &str) -> ServiceDefinition;
     /// Stop the pool's server and delete its files ([`purge_pool`]).
-    fn purge(&self, pool: PoolKind, cfg_path: &Path) -> Result<(), String>;
+    fn purge(&self, pool: PoolKind, cfg_path: &Path) -> Result<PurgeReport, String>;
 }
 
 /// [`ServiceOps`] of this OS (`teamproxy-platform`).
@@ -4712,7 +4712,7 @@ impl ServiceOps for OsServices {
     fn definition(&self, label: &str) -> ServiceDefinition {
         teamproxy_platform::service_definition(label)
     }
-    fn purge(&self, pool: PoolKind, cfg_path: &Path) -> Result<(), String> {
+    fn purge(&self, pool: PoolKind, cfg_path: &Path) -> Result<PurgeReport, String> {
         // Called from `run_blocking`, off the async workers.
         tokio::runtime::Handle::current().block_on(purge_pool(pool, cfg_path)).map_err(|e| e.to_string())
     }
@@ -4823,6 +4823,7 @@ fn uninstall_cli_and_services_at(
 ) -> Result<String, String> {
     let mut failures: Vec<String> = Vec::new();
     let mut kept_services: Vec<String> = Vec::new();
+    let mut kept_configs: Vec<String> = Vec::new();
     let mut note = |what: String, res: Result<(), String>| -> bool {
         let ok = res.is_ok();
         if let Err(e) = res {
@@ -4865,6 +4866,7 @@ fn uninstall_cli_and_services_at(
             } else {
                 Err("서비스를 제거하지 못해 서버가 다시 뜰 수 있어 지우지 않았습니다".to_string())
             };
+            let purged = purged.map(|report| kept_configs.extend(report.kept_note(&cfg_path)));
             note(format!("{} 삭제", cfg_path.display()), purged);
         }
     }
@@ -4874,8 +4876,9 @@ fn uninstall_cli_and_services_at(
             remove_multicall_link(bin_dir, SELF_LINK_NAME).map(|_| ()).map_err(|e| e.to_string()),
         );
     }
+    let kept_configs = kept_configs.iter().map(|kept| format!(" {kept}.")).collect::<String>();
     if !failures.is_empty() {
-        return Err(format!("일부 항목을 제거하지 못했습니다: {}", failures.join(" / ")));
+        return Err(format!("일부 항목을 제거하지 못했습니다: {}{kept_configs}", failures.join(" / ")));
     }
     let mut done = if purge {
         "CLI 심볼릭 링크와 OS 자동 시작 서비스를 제거하고, 풀 설정·상태·쿼터 캐시 파일도 삭제했습니다."
@@ -4883,6 +4886,7 @@ fn uninstall_cli_and_services_at(
     } else {
         "CLI 심볼릭 링크와 OS 자동 시작 서비스를 제거했습니다 (계정 설정 파일은 유지됩니다).".to_string()
     };
+    done.push_str(&kept_configs);
     if !kept_services.is_empty() {
         done.push_str(&format!(
             " 이 설정을 실행하는 것으로 확인되지 않은 서비스는 건드리지 않았습니다: {}",
@@ -9269,6 +9273,10 @@ mod tests {
         definition: ServiceDefinition,
         /// The pool whose registration fails, and why.
         install_error: Option<(PoolKind, &'static str)>,
+        /// The pool whose config is a link to this file.
+        linked_config: Option<(PoolKind, PathBuf)>,
+        /// The pool whose server does not stop.
+        purge_fails: Option<PoolKind>,
         calls: Mutex<Vec<String>>,
     }
 
@@ -9279,6 +9287,8 @@ mod tests {
                 display_error: None,
                 definition: ServiceDefinition::Absent,
                 install_error: None,
+                linked_config: None,
+                purge_fails: None,
                 calls: Mutex::new(Vec::new()),
             }
         }
@@ -9335,9 +9345,13 @@ mod tests {
         fn definition(&self, _label: &str) -> ServiceDefinition {
             self.definition.clone()
         }
-        fn purge(&self, pool: PoolKind, _cfg_path: &Path) -> Result<(), String> {
+        fn purge(&self, pool: PoolKind, _cfg_path: &Path) -> Result<PurgeReport, String> {
             self.calls.lock().unwrap().push(format!("purge {}", pool.pool_key()));
-            Ok(())
+            if self.purge_fails == Some(pool) {
+                return Err("still running".to_string());
+            }
+            let linked = self.linked_config.clone().filter(|(linked, _)| *linked == pool);
+            Ok(PurgeReport { kept_target: linked.map(|(_, target)| target) })
         }
     }
 
@@ -9516,6 +9530,31 @@ mod tests {
         let stop = calls.iter().position(|c| *c == format!("stop {label}")).expect("stopped");
         let rm = calls.iter().position(|c| *c == format!("uninstall {label}")).expect("removed");
         assert!(stop < rm, "{calls:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A linked config loses only its link: the result says so and names the file that stays, also
+    /// when another step failed.
+    #[test]
+    fn gui_uninstall_names_the_file_behind_a_linked_config() {
+        let (dir, _, bin_dir, cfg_dir) = install_layout("linked-config");
+        let target = dir.join("dotfiles").join("claude.json");
+        let mut services = FakeServices::new(Ok(service_state(false, false)));
+        services.linked_config = Some((PoolKind::Anthropic, target.clone()));
+        let expected = PurgeReport { kept_target: Some(target.clone()) }
+            .kept_note(&pool_config_path(&cfg_dir, PoolKind::Anthropic))
+            .unwrap();
+        let msg = uninstall_cli_and_services_at(&bin_dir, &cfg_dir, true, &services).expect("uninstall");
+        assert!(msg.contains(&expected), "{msg}");
+
+        services.linked_config = None;
+        let msg = uninstall_cli_and_services_at(&bin_dir, &cfg_dir, true, &services).expect("uninstall");
+        assert!(!msg.contains("링크만"), "{msg}");
+
+        services.linked_config = Some((PoolKind::Anthropic, target));
+        services.purge_fails = Some(PoolKind::Codex);
+        let err = uninstall_cli_and_services_at(&bin_dir, &cfg_dir, true, &services).unwrap_err();
+        assert!(err.contains("still running") && err.contains(&expected), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

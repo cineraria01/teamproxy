@@ -927,17 +927,42 @@ async fn stop_outside_service(
     Ok(report)
 }
 
+/// What [`purge_pool`] left behind.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PurgeReport {
+    /// The config was a link: only the link is gone, and this file, which holds the accounts and
+    /// their tokens, is still there.
+    pub kept_target: Option<PathBuf>,
+}
+
+impl PurgeReport {
+    /// What the user is told about [`PurgeReport::kept_target`] (CLI and GUI).
+    pub fn kept_note(&self, config_path: &Path) -> Option<String> {
+        let target = self.kept_target.as_ref()?;
+        Some(format!(
+            "{}은(는) 링크라 링크만 지웠고, 계정 토큰이 든 원본 {}은(는) 남아 있습니다",
+            config_path.display(),
+            target.display()
+        ))
+    }
+}
+
 /// `uninstall --purge` of one pool: stop its local server, then delete its config, `.server.json`
 /// and quota cache. A server that cannot be stopped — or that an external supervisor would bring
-/// back — keeps every file: it would write its accounts into a deleted config.
-pub async fn purge_pool(pool: PoolKind, config_path: &Path) -> Result<(), LifecycleError> {
+/// back — keeps every file: it would write its accounts into a deleted config. A config that is a
+/// link loses only the link ([`PurgeReport::kept_target`]).
+pub async fn purge_pool(pool: PoolKind, config_path: &Path) -> Result<PurgeReport, LifecycleError> {
     purge_pool_with(&system_ops(), pool, config_path).await
 }
 
-pub async fn purge_pool_with(ops: &SharedOps, pool: PoolKind, config_path: &Path) -> Result<(), LifecycleError> {
+pub async fn purge_pool_with(
+    ops: &SharedOps,
+    pool: PoolKind,
+    config_path: &Path,
+) -> Result<PurgeReport, LifecycleError> {
     let files = [get_server_state_path(config_path), get_quota_cache_path(config_path), config_path.to_path_buf()];
     if !files.iter().any(|f| f.symlink_metadata().is_ok()) {
-        return Ok(());
+        return Ok(PurgeReport::default());
     }
     // An unreadable config is still purged: its server, if any, is the one `.server.json` records.
     let cfg = load_config_readonly(config_path).ok().flatten().unwrap_or_else(|| TeamProxyConfig::create_default(pool));
@@ -951,6 +976,8 @@ pub async fn purge_pool_with(ops: &SharedOps, pool: PoolKind, config_path: &Path
         ));
     }
     stop_local_server_with(ops, pool, config_path, port).await?;
+    let linked = config_path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink());
+    let kept_target = if linked { config_path.canonicalize().ok() } else { None };
     for file in &files {
         match std::fs::remove_file(file) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -959,7 +986,7 @@ pub async fn purge_pool_with(ops: &SharedOps, pool: PoolKind, config_path: &Path
             _ => {}
         }
     }
-    Ok(())
+    Ok(PurgeReport { kept_target })
 }
 
 /// Signal the process `state` records — only after it proves its identity (a reused pid never
@@ -2292,6 +2319,40 @@ mod tests {
         let calls = fake.calls().len();
         purge_pool_with(&ops, PoolKind::Anthropic, &cfg).await.unwrap();
         assert_eq!(fake.calls().len(), calls);
+    }
+
+    /// Only the link of a linked config is deleted; the report names the file that stays.
+    #[tokio::test]
+    async fn purge_says_that_the_file_behind_a_linked_config_stays() {
+        if std::env::consts::FAMILY != "unix" {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let real = home.join("dotfiles").join("claude.json");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::rename(write_config(&home, closed_port(), false), &real).unwrap();
+        let before = std::fs::read(&real).unwrap();
+        let cfg = home.join("teamclaude.json");
+        let link = |target: &str| {
+            assert!(Command::new("ln").args(["-s", target]).arg(&cfg).status().unwrap().success());
+        };
+        let (_, ops) = fake_ops(Fake { default_config: cfg.clone(), ..Fake::default() });
+
+        link("dotfiles/claude.json");
+        let report = purge_pool_with(&ops, PoolKind::Anthropic, &cfg).await.unwrap();
+        assert_eq!(report.kept_target.as_deref(), Some(real.as_path()));
+        let note = report.kept_note(&cfg).unwrap();
+        assert!(note.contains(&real.display().to_string()) && note.contains("남아"), "{note}");
+        assert!(cfg.symlink_metadata().is_err(), "the link is gone");
+        assert_eq!(std::fs::read(&real).unwrap(), before, "the file behind it is untouched");
+
+        // Nothing stays behind a plain config, nor behind a link that leads nowhere.
+        write_config(&home, closed_port(), false);
+        assert_eq!(purge_pool_with(&ops, PoolKind::Anthropic, &cfg).await.unwrap(), PurgeReport::default());
+        link("dotfiles/none.json");
+        assert_eq!(purge_pool_with(&ops, PoolKind::Anthropic, &cfg).await.unwrap(), PurgeReport::default());
+        assert!(cfg.symlink_metadata().is_err());
     }
 
     #[tokio::test]

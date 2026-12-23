@@ -1179,6 +1179,45 @@ fn uninstall_purge_stops_the_running_server_and_deletes_only_that_pool() {
     assert!(other.exists());
 }
 
+/// A linked config loses only its link: the accounts file behind it stays, and the result says so
+/// instead of "deleted".
+#[test]
+fn uninstall_purge_of_a_linked_config_says_the_real_file_stays() {
+    if std::env::consts::FAMILY != "unix" {
+        return;
+    }
+    for as_json in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let (cfg_dir, bin_dir) = (home.join("cfg"), home.join("bin"));
+        let real = home.join("dotfiles").join("claude.json");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        save_config_atomic(&real, &lifecycle_config(PoolKind::Anthropic)).unwrap();
+        let cfg_path = cfg_dir.join("teamclaude.json");
+        assert!(Command::new("ln").arg("-s").args([&real, &cfg_path]).status().unwrap().success());
+
+        let mut args = vec!["claude", "uninstall", "--purge", "--config-dir", cfg_dir.to_str().unwrap()];
+        args.extend(["--bin-dir", bin_dir.to_str().unwrap()]);
+        if as_json {
+            args.push("--json");
+        }
+        let out = run_lifecycle(&home, &cfg_path, &args);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "stdout: {stdout}");
+        assert!(cfg_path.symlink_metadata().is_err() && real.is_file());
+        let kept = if as_json {
+            let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!((&j["ok"], &j["purged"]), (&json!(true), &json!(false)), "{j}");
+            assert_eq!(j["purgeKept"].as_array().map(Vec::len), Some(1), "{j}");
+            j["purgeKept"][0].as_str().unwrap().to_string()
+        } else {
+            assert!(stdout.contains("설정 삭제: false"), "{stdout}");
+            stdout.to_string()
+        };
+        assert!(kept.contains(real.to_str().unwrap()) && kept.contains("남아"), "{kept}");
+    }
+}
+
 #[test]
 fn uninstall_purge_with_mistyped_pool_deletes_nothing() {
     let tmp = tempfile::tempdir().unwrap();

@@ -5627,6 +5627,7 @@ async fn cmd_uninstall(pools: &[PoolKind], args: &[String]) -> i32 {
     let mut services = serde_json::Map::new();
     let mut link_failures: Vec<String> = Vec::new();
     let mut purge_failures: Vec<String> = Vec::new();
+    let mut purge_kept: Vec<String> = Vec::new();
     for pool in pools {
         let cfg_path = pool_config_path(&cfg_dir, *pool);
         // The service first: it would start the server again while its files are deleted.
@@ -5640,8 +5641,9 @@ async fn cmd_uninstall(pools: &[PoolKind], args: &[String]) -> i32 {
             } else {
                 purge_pool_with(&ops, *pool, &cfg_path).await.map_err(|e| e.to_string())
             };
-            if let Err(e) = purged {
-                purge_failures.push(format!("{} ({}): {e}", pool.pool_key(), cfg_path.display()));
+            match purged {
+                Ok(report) => purge_kept.extend(report.kept_note(&cfg_path)),
+                Err(e) => purge_failures.push(format!("{} ({}): {e}", pool.pool_key(), cfg_path.display())),
             }
         }
         removed.push(pool.pool_key());
@@ -5658,7 +5660,7 @@ async fn cmd_uninstall(pools: &[PoolKind], args: &[String]) -> i32 {
 
     let failures = uninstall_service_failures(&services);
     let ok = failures.is_empty() && link_failures.is_empty() && purge_failures.is_empty();
-    let purged = purge && purge_failures.is_empty();
+    let purged = purge && purge_failures.is_empty() && purge_kept.is_empty();
     if as_json {
         println!(
             "{}",
@@ -5672,6 +5674,7 @@ async fn cmd_uninstall(pools: &[PoolKind], args: &[String]) -> i32 {
                 "serviceFailures": failures,
                 "linkFailures": link_failures,
                 "purgeFailures": purge_failures,
+                "purgeKept": purge_kept,
             })
         );
     } else {
@@ -5684,6 +5687,9 @@ async fn cmd_uninstall(pools: &[PoolKind], args: &[String]) -> i32 {
             if r["action"] == "skipped_not_owned" {
                 println!("  {pool}: OS 서비스가 이 설정을 실행하는 것으로 확인되지 않아 건드리지 않았습니다.");
             }
+        }
+        for kept in &purge_kept {
+            println!("  {kept}.");
         }
         for f in &purge_failures {
             eprint_redacted(&format!("  설정을 지우지 않음: {f}"));
