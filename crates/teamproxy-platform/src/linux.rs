@@ -162,10 +162,10 @@ pub fn service_definition(label: &str) -> ServiceDefinition {
 }
 
 /// What the unit at `path` runs, given the `TEAMCLAUDE_CONFIG` value it sets. Without one the server
-/// opens the defaults of the config dir whose `systemd/user` holds the unit — unless the unit also
-/// reads `env_files`, which may set it unseen.
+/// opens the defaults of the config dir whose `systemd/user` holds the unit. A unit that also reads
+/// `env_files` cannot be told either way: they may set it unseen, over the value `config` states.
 fn definition_of_unit_at(path: &Path, config: Option<String>, env_files: bool) -> ServiceDefinition {
-    if config.is_none() && env_files {
+    if env_files {
         return ServiceDefinition::Unknown;
     }
     let config_dir = path
@@ -1945,8 +1945,8 @@ mod tests {
         assert_eq!(define(&loaded("/opt/x/teamclaude.service", ""), &own_missing), ServiceDefinition::Unknown);
         assert_eq!(define(&loaded("", ""), &own_missing), ServiceDefinition::Unknown);
 
-        // An `EnvironmentFile=` may set the config where `Environment` shows none: nobody may claim
-        // that unit. One that only adds to a stated config changes nothing.
+        // An `EnvironmentFile=` may set the config, and overrides `Environment` where both do:
+        // nobody may claim that unit, whatever config `Environment` states.
         let with_file = |env: &str| {
             let shown = format!(
                 "Environment={env}\nEnvironmentFiles=/etc/default/teamclaude (ignore_errors=yes)\n\
@@ -1955,9 +1955,11 @@ mod tests {
             FakeSystemctl::new(move |_| ok(&shown))
         };
         assert_eq!(define(&with_file("TEAMCLAUDE_PROVIDER=anthropic"), &own_missing), ServiceDefinition::Unknown);
-        assert_eq!(define(&with_file("TEAMCLAUDE_CONFIG=/real/teamclaude.json"), &own_missing), real_config);
-        let from_file = write_unit("envfile", "[Service]\nEnvironmentFile=-/etc/default/teamclaude\nExecStart=/x server\n");
-        assert_eq!(unit_file_definition(&from_file), ServiceDefinition::Unknown);
+        assert_eq!(define(&with_file("TEAMCLAUDE_CONFIG=/real/teamclaude.json"), &own_missing), ServiceDefinition::Unknown);
+        for stated in ["", "Environment=TEAMCLAUDE_CONFIG=/real/teamclaude.json\n"] {
+            let body = format!("[Service]\n{stated}EnvironmentFile=-/etc/default/teamclaude\nExecStart=/x server\n");
+            assert_eq!(unit_file_definition(&write_unit("envfile", &body)), ServiceDefinition::Unknown, "{body}");
+        }
 
         // Nothing loaded, or no user manager at all: this home's own file.
         for answer in [|| ok("LoadState=not-found\nFragmentPath=\n"), not_installed, || failed(NO_BUS)] {
