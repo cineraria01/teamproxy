@@ -291,6 +291,44 @@ async fn a_locked_mode_behind_a_quota_error_blocks_only_that_mode() {
     }
 }
 
+/// The registry may not know the asked model (its list was never read, or the model is newer than
+/// the last scan): the pre-send check cannot hold that mode back, so the account moves back.
+#[tokio::test]
+async fn a_locked_mode_the_registry_cannot_tell_moves_the_account_back() {
+    for known in [Vec::new(), vec![model("m-shared", "MODE_CATEGORY_FAST")]] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = seed(dir.path());
+        let mut reg = read(&path);
+        reg.accounts[0].models = known.clone();
+        AccountsRegistry::write(&path, &reg).unwrap();
+
+        let limited = Fake::new("multiPostSendQuota1037ProLocked");
+        let err = within(
+            "pro turn hits the limit",
+            web(&limited, &path).ask(Some("m-agent"), "질문", Effort::Auto),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), "quota_exhausted");
+
+        for turn in ["second", "third"] {
+            let ok = Fake::new("multiOkProOnBoth");
+            let answer = within(turn, web(&ok, &path).ask(Some("m-agent"), "질문", Effort::Auto))
+                .await
+                .unwrap();
+            assert_eq!(answer.account.unwrap().profile_id, "Profile B", "{turn} question, {known:?}");
+        }
+        assert_eq!(
+            read(&path).accounts[0].usage.as_ref().unwrap().unresolved_limit_signal,
+            Some(UnresolvedLimitSignal::Mode("MODE_CATEGORY_PRO".into()))
+        );
+        // Back in its slot once the reported refill time has passed.
+        let now = crate::config::now_ms();
+        assert_eq!(order(&path, now), ids(&["Profile B", "Profile C", "Profile A"]));
+        assert_eq!(order(&path, now + 25 * HOUR_MS), ids(&["Profile A", "Profile B", "Profile C"]));
+    }
+}
+
 #[tokio::test]
 async fn a_locked_mode_that_does_not_cover_the_failed_request_only_moves_the_account_back() {
     // The web default hit a limit while only one mode is reported locked: Ultra for the agent

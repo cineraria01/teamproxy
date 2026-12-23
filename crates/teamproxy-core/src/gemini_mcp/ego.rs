@@ -1755,6 +1755,9 @@ pub(crate) mod fake {
                 return Some(ok(200, body, page_path));
             }
             let body = match pid {
+                "Profile B" if scenario == "multiOkProOnBoth" => {
+                    models_body_for(&[("m-agent", "Agent Pro", "Agent only", Some(3))])
+                }
                 "Profile A" => models_body_for(&[
                     ("m-agent", "Agent Pro", "Agent only", Some(3)),
                     ("m-shared", "Shared Fast", "Common", Some(1)),

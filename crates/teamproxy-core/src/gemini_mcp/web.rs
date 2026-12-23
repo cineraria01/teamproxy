@@ -224,6 +224,8 @@ struct Visit {
 #[derive(Clone, Copy)]
 struct AskedMode<'a> {
     mode: AccountMode,
+    /// The asked model's category as the registry knows it (not the live model list): the one the
+    /// next pre-send check goes by.
     category: Option<&'a str>,
     effort: Effort,
 }
@@ -235,6 +237,8 @@ struct PreparedTurn {
     chosen: Option<WebModel>,
     account: Option<AccountRef>,
     prev_usage: Option<AccountUsage>,
+    /// See [`AskedMode::category`].
+    registry_category: Option<String>,
     xsrf_token: String,
     attachments: Vec<UploadedAttachment>,
 }
@@ -1261,6 +1265,7 @@ impl GeminiWeb {
             chosen,
             account: Some(acc.account_ref()),
             prev_usage: acc.usage.clone(),
+            registry_category: account_requested_mode_category(acc, requested_model).map(str::to_string),
             xsrf_token,
             attachments,
         })
@@ -1447,7 +1452,7 @@ impl GeminiWeb {
                     let held =
                         usage.active_pre_send_limit(mode, asked.category, asked.effort, now);
                     let signal = match held {
-                        // The per-mode check already holds this very request back until then.
+                        // The next pre-send check holds this very request back until then.
                         Some((_, mode_reset)) => {
                             resolved_reset = resolved_reset.or(mode_reset);
                             UnresolvedLimitSignal::account_wide_from_same_run(&usage, query_ok)
@@ -1646,7 +1651,7 @@ impl GeminiWeb {
         let mode = prepared.visit.mode;
         let asked = AskedMode {
             mode,
-            category: prepared.chosen.as_ref().and_then(|m| m.mode_category),
+            category: prepared.registry_category.as_deref(),
             effort,
         };
         let mut account = prepared.account.clone();
@@ -1891,6 +1896,7 @@ impl GeminiWeb {
                         chosen,
                         account: None,
                         prev_usage: None,
+                        registry_category: None,
                         xsrf_token,
                         attachments,
                     },
