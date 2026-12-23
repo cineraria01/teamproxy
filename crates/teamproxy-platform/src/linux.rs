@@ -253,30 +253,122 @@ WantedBy=default.target
     ))
 }
 
-pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
+pub fn service_install(config: &ServiceConfig) -> Result<(ServiceStatus, InstallUndo)> {
     // Before systemd opens `append:` with its own umask (0644): directory 0700, log 0600.
     crate::prepare_service_log(config)?;
     fs::create_dir_all(systemd_user_dir())?;
-    let path = unit_path(&config.label);
-    write_atomic_file(&path, render_unit(config)?.as_bytes(), false)?;
+    let undo = install_unit(config, &unit_path(&config.label), &run_systemctl)?;
+    Ok((service_status(&config.label)?, undo))
+}
 
-    let _ = Command::new("systemctl")
-        .args(["--user", "daemon-reload"])
-        .status();
+/// Write, enable and (re)start the unit of `config` over an explicit unit file and `systemctl`
+/// runner (the test seam). The answer is what it replaced, read before anything changed.
+fn install_unit(
+    config: &ServiceConfig,
+    unit: &Path,
+    systemctl: &dyn Fn(&[&str]) -> SystemctlResult,
+) -> Result<InstallUndo> {
+    let text = render_unit(config)?;
+    let label = config.label.as_str();
+    let undo = InstallUndo {
+        label: label.to_string(),
+        unit: unit.to_path_buf(),
+        previous: previous_unit(label, unit, systemctl)?,
+    };
+    write_atomic_file(unit, text.as_bytes(), false)?;
+
+    let _ = systemctl(&["--user", "daemon-reload"]);
     // `enable --now` leaves an already running unit on its old binary/env; restart always runs the new unit.
     for verb in ["enable", "restart"] {
-        let out = Command::new("systemctl")
-            .args(["--user", verb, &config.label])
-            .output()
-            .with_context(|| format!("failed to run systemctl --user {verb}"))?;
-        if !out.status.success() {
-            return Err(anyhow!(
-                "systemctl {verb} failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
+        run_unit_verb(systemctl, verb, label)?;
     }
-    service_status(&config.label)
+    Ok(undo)
+}
+
+fn run_unit_verb(systemctl: &dyn Fn(&[&str]) -> SystemctlResult, verb: &str, label: &str) -> Result<()> {
+    match systemctl(&["--user", verb, label]) {
+        Ok(run) if run.success => Ok(()),
+        failed => Err(systemctl_failure(verb, &failed)),
+    }
+}
+
+/// The unit an install replaced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreviousUnit {
+    text: Vec<u8>,
+    private: bool,
+    enabled: bool,
+    /// Up, or being retried by `Restart=` (it may lack its port, held by a daemon).
+    started: bool,
+}
+
+/// The unit file at `unit` and what systemd does with it; `None` without one. Not knowing whether
+/// it was enabled and started is an error, before an install changes anything.
+fn previous_unit(
+    label: &str,
+    unit: &Path,
+    systemctl: &dyn Fn(&[&str]) -> SystemctlResult,
+) -> Result<Option<PreviousUnit>> {
+    let text = match fs::read(unit) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(anyhow!(e).context(format!("failed to read {}", unit.display()))),
+    };
+    let shown = systemctl(&["--user", "show", "-p", "ActiveState", "-p", "UnitFileState", label]);
+    let state = match &shown {
+        Ok(run) if run.success => &run.stdout,
+        _ => return Err(systemctl_failure(&format!("show {label}"), &shown)),
+    };
+    let is = |property: &str, values: &[&str]| {
+        state.lines().filter_map(|l| l.strip_prefix(property)?.strip_prefix('=')).any(|v| values.contains(&v.trim()))
+    };
+    Ok(Some(PreviousUnit {
+        text,
+        private: file_is_private(unit) == Some(true),
+        enabled: is("UnitFileState", &["enabled", "enabled-runtime"]),
+        started: is("ActiveState", &["active", "activating", "reloading"]),
+    }))
+}
+
+/// What a finished install replaced ([`crate::ServiceInstallUndo`]).
+#[derive(Debug)]
+pub(crate) struct InstallUndo {
+    label: String,
+    unit: PathBuf,
+    previous: Option<PreviousUnit>,
+}
+
+impl InstallUndo {
+    pub(crate) fn undo(self) -> Result<Vec<String>> {
+        self.undo_with(&run_systemctl)
+    }
+
+    fn undo_with(&self, systemctl: &dyn Fn(&[&str]) -> SystemctlResult) -> Result<Vec<String>> {
+        let label = self.label.as_str();
+        let Some(previous) = &self.previous else {
+            return uninstall_unit(label, &self.unit, systemctl).map(|()| Vec::new());
+        };
+        // Every later step still helps when one fails. The install enabled the unit, so only one
+        // that was not enabled before needs a change — while the installed file, whose `[Install]`
+        // was enabled, is still there.
+        let mut steps = vec![run_unit_verb(systemctl, "stop", label)];
+        if !previous.enabled {
+            steps.push(run_unit_verb(systemctl, "disable", label));
+        }
+        steps.push(
+            write_atomic_file(&self.unit, &previous.text, previous.private)
+                .with_context(|| format!("failed to write {}", self.unit.display())),
+        );
+        steps.push(match systemctl(&["--user", "daemon-reload"]) {
+            Ok(run) if run.success => Ok(()),
+            failed => Err(systemctl_failure("daemon-reload", &failed)),
+        });
+        if previous.started {
+            steps.push(run_unit_verb(systemctl, "start", label));
+        }
+        let failures = steps.into_iter().filter_map(|step| step.err().map(|e| format!("{label}: {e:#}"))).collect();
+        crate::undo_outcome(vec![label.to_string()], failures, Vec::new())
+    }
 }
 
 /// What one `systemctl` call returned (the process ran; it may still have failed).
@@ -2112,6 +2204,85 @@ mod tests {
         uninstall_unit("teamclaude", &unit, &|a| fake.run(a)).unwrap();
         assert!(!unit.exists());
         assert_eq!(fake.verbs(), vec!["disable", "is-active", "daemon-reload"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A finished install that has to be undone leaves the unit file and what systemd did with it as
+    /// they were: enabled or not, and started where it ran or was being retried.
+    #[test]
+    fn undoing_an_install_puts_the_earlier_unit_back() {
+        for (shown, private, put_back) in [
+            // Retried by `Restart=` beside the daemon that holds its port.
+            ("ActiveState=activating\nUnitFileState=enabled\n", false, vec!["stop", "daemon-reload", "start"]),
+            ("ActiveState=inactive\nUnitFileState=enabled\n", true, vec!["stop", "daemon-reload"]),
+            ("UnitFileState=disabled\nActiveState=failed\n", false, vec!["stop", "disable", "daemon-reload"]),
+        ] {
+            let (dir, unit) = test_unit("undo", false);
+            let old = "[Service]\nExecStart=/home/u/.local/bin/teamclaude server\n";
+            write_atomic_file(&unit, old.as_bytes(), private).unwrap();
+            let fake = FakeSystemctl::new(move |verb| ok(if verb == "show" { shown } else { "" }));
+            let run = |a: &[&str]| fake.run(a);
+            let undo = install_unit(&unit_config("/c.json"), &unit, &run).unwrap();
+            assert_eq!(fake.verbs(), ["show", "daemon-reload", "enable", "restart"]);
+            assert_eq!(fs::read_to_string(&unit).unwrap(), render_unit(&unit_config("/c.json")).unwrap());
+
+            fake.calls.borrow_mut().clear();
+            assert_eq!(undo.undo_with(&run).unwrap(), ["teamclaude"], "{shown}");
+            assert_eq!(fs::read_to_string(&unit).unwrap(), old, "{shown}");
+            assert_eq!(file_is_private(&unit), Some(private), "{shown}");
+            assert_eq!(fake.verbs(), put_back, "{shown}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn undoing_a_first_install_removes_the_unit() {
+        let (dir, unit) = test_unit("undo-first", false);
+        let fake = FakeSystemctl::new(|verb| if verb == "is-active" { failed("") } else { ok("") });
+        let run = |a: &[&str]| fake.run(a);
+        let undo = install_unit(&unit_config("/c.json"), &unit, &run).unwrap();
+        assert_eq!(fake.verbs(), ["daemon-reload", "enable", "restart"], "nothing to ask about");
+        assert!(unit.exists());
+        assert!(undo.undo_with(&run).unwrap().is_empty());
+        assert!(!unit.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A unit kept elsewhere and linked in stays that link, and gets its text back.
+    #[test]
+    fn undoing_an_install_keeps_a_linked_unit_linked() {
+        let (dir, unit) = test_unit("undo-link", false);
+        let kept = dir.join("dotfiles.service");
+        fs::write(&kept, "[Service]\nExecStart=/old\n").unwrap();
+        symlink(&kept, &unit).unwrap();
+        let fake = FakeSystemctl::new(|_| ok("ActiveState=active\nUnitFileState=enabled\n"));
+        let run = |a: &[&str]| fake.run(a);
+        install_unit(&unit_config("/c.json"), &unit, &run).unwrap().undo_with(&run).unwrap();
+        assert_eq!(fs::read_link(&unit).unwrap(), kept);
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "[Service]\nExecStart=/old\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_undo_that_fails_part_way_does_the_rest_and_says_what_is_missing() {
+        let (dir, unit) = test_unit("undo-fails", true);
+        fs::write(&unit, "old").unwrap();
+        let fake = FakeSystemctl::new(|verb| match verb {
+            "show" => ok("ActiveState=active\nUnitFileState=enabled\n"),
+            "start" => failed("Job for teamclaude.service failed"),
+            _ => ok(""),
+        });
+        let run = |a: &[&str]| fake.run(a);
+        let err = install_unit(&unit_config("/c.json"), &unit, &run).unwrap().undo_with(&run).unwrap_err();
+        assert_eq!(err.to_string(), "teamclaude: systemctl start failed: Job for teamclaude.service failed");
+        assert_eq!(fs::read_to_string(&unit).unwrap(), "old");
+
+        // What the earlier unit was doing cannot be told: nothing is installed over it.
+        let fake = FakeSystemctl::new(|_| failed(NO_BUS));
+        let err = install_unit(&unit_config("/c.json"), &unit, &|a| fake.run(a)).unwrap_err();
+        assert!(err.to_string().contains("No medium found"), "{err:#}");
+        assert_eq!(fs::read_to_string(&unit).unwrap(), "old");
+        assert_eq!(fake.verbs(), ["show"]);
         let _ = fs::remove_dir_all(&dir);
     }
 

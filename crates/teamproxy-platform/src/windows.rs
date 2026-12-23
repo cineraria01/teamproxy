@@ -9,9 +9,9 @@ use crate::windows_render::{
     render_detached_service_handover_ps, render_multicall_shim,
     render_server_cmd, render_server_vbs, render_task_xml, resolve_handover_log_path,
     restart_windows_service_with, scheduled_service_membership_query, stop_windows_service_with,
-    task_action_query, task_runs_process_from_query, task_script_owner, task_state_query, task_tree_pids_from_query, win_process_query,
+    task_action_query, task_files, task_runs_process_from_query, task_script_owner, task_state_query, task_tree_pids_from_query, win_process_query,
     win_process_table_query, win_start_token, win_start_token_for, windows_service_status,
-    TaskScriptOwner, TaskState, WinProcessInfo, WindowsRestartRunner, WindowsStopRunner,
+    PreviousTask, TaskRegistrar, TaskScriptOwner, TaskState, WinProcessInfo, WindowsRestartRunner, WindowsStopRunner,
     WINDOWS_POWERSHELL_REL_PATH,
 };
 use crate::{ProcessIdentity, ServiceConfig, ServiceDefinition, ServiceStatus};
@@ -161,20 +161,64 @@ fn task_user() -> String {
     "User".to_string()
 }
 
-pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
+/// What a finished install replaced ([`crate::ServiceInstallUndo`]).
+#[derive(Debug)]
+pub(crate) struct InstallUndo(PreviousTask);
+
+impl InstallUndo {
+    pub(crate) fn undo(self) -> Result<Vec<String>> {
+        self.0.put_back(&mut OsTaskRegistrar)
+    }
+}
+
+struct OsTaskRegistrar;
+
+impl TaskRegistrar for OsTaskRegistrar {
+    fn stop(&mut self, label: &str) -> Result<()> {
+        service_stop(label)
+    }
+
+    fn uninstall(&mut self, label: &str) -> Result<()> {
+        service_uninstall(label)
+    }
+
+    fn create(&mut self, label: &str, xml: &Path) -> Result<()> {
+        run_schtasks(&["/Create", "/TN", label, "/XML", &xml.to_string_lossy(), "/F"])
+    }
+
+    fn disable(&mut self, label: &str) -> Result<()> {
+        run_schtasks(&["/Change", "/TN", label, "/DISABLE"])
+    }
+
+    fn start(&mut self, label: &str) -> Result<()> {
+        service_start(label)
+    }
+}
+
+fn run_schtasks(args: &[&str]) -> Result<()> {
+    let verb = args.first().copied().unwrap_or_default();
+    let out = hidden_command("schtasks")
+        .args(args)
+        .output()
+        .with_context(|| format!("failed to run schtasks {verb}"))?;
+    if !out.status.success() {
+        return Err(anyhow!("schtasks {verb} failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(())
+}
+
+pub fn service_install(config: &ServiceConfig) -> Result<(ServiceStatus, InstallUndo)> {
     if let Some(parent) = config.log_path.parent() {
         fs::create_dir_all(parent)?;
     }
     let dir = local_app_data().join("teamproxy");
     fs::create_dir_all(&dir)?;
-
-    let cmd_path = dir.join(format!("{}-server.cmd", config.label));
-    let vbs_path = dir.join(format!("{}-server.vbs", config.label));
-    let xml_path = dir.join(format!("{}-task.xml", config.label));
+    let [cmd_path, vbs_path, xml_path] = task_files(&dir, &config.label);
 
     // Render first: a value that cannot be written safely stops the install before anything changes.
     let server_cmd = render_server_cmd(config)?;
     let server_vbs = render_server_vbs(&cmd_path)?;
+    let previous = PreviousTask::read(&dir, &config.label, query_task_state(&config.label)?)?;
     // A running cmd re-reads its batch file after each command, and `/Run` below would start a second server.
     service_stop(&config.label)?;
     write_atomic_file(&cmd_path, server_cmd.as_bytes(), false)?;
@@ -184,26 +228,10 @@ pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
     let xml = render_task_xml(config, &task_user(), &vbs_path);
     write_atomic_file(&xml_path, &encode_utf16le_bom(&xml), false)?;
 
-    let out = hidden_command("schtasks")
-        .args([
-            "/Create",
-            "/TN",
-            &config.label,
-            "/XML",
-            &xml_path.to_string_lossy(),
-            "/F",
-        ])
-        .output()
-        .context("failed to run schtasks /Create")?;
-    if !out.status.success() {
-        return Err(anyhow!(
-            "schtasks /Create failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
+    OsTaskRegistrar.create(&config.label, &xml_path)?;
     service_start(&config.label)
         .with_context(|| format!("scheduled task {} was registered but did not start", config.label))?;
-    service_status(&config.label)
+    Ok((service_status(&config.label)?, InstallUndo(previous)))
 }
 
 pub fn service_uninstall(label: &str) -> Result<()> {
@@ -222,8 +250,7 @@ pub fn service_uninstall(label: &str) -> Result<()> {
         ));
     }
     let dir = local_app_data().join("teamproxy");
-    for suffix in ["-server.cmd", "-server.vbs", "-task.xml"] {
-        let p = dir.join(format!("{label}{suffix}"));
+    for p in task_files(&dir, label) {
         match fs::remove_file(&p) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(anyhow!(e).context(format!("failed to remove {}", p.display())));

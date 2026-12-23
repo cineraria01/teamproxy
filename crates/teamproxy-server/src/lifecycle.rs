@@ -182,6 +182,10 @@ pub trait SpawnedServer: Send {
     fn terminate(&mut self) -> Option<u32>;
 }
 
+/// Undoes one finished service install: the new registration goes and what it replaced comes back.
+/// The labels put back, or what could not be.
+pub type InstallUndo = Box<dyn FnOnce(&dyn LifecycleOps) -> anyhow::Result<Vec<String>> + Send>;
+
 /// Every OS action the lifecycle takes. [`SystemOps`] forwards to `teamproxy-platform`; tests
 /// substitute a fake so no real service or process is touched.
 pub trait LifecycleOps: Send + Sync {
@@ -210,6 +214,13 @@ pub trait LifecycleOps: Send + Sync {
     /// Register (or replace) and start the OS service of `config`, retiring legacy services of
     /// its pool in the same step.
     fn service_install(&self, config: &ServiceConfig) -> anyhow::Result<ServiceStatus>;
+    /// [`Self::service_install`], with what puts the machine back as it was before it. The default
+    /// knows of nothing that was replaced: it only takes the new registration away.
+    fn service_install_with_undo(&self, config: &ServiceConfig) -> anyhow::Result<(ServiceStatus, InstallUndo)> {
+        let label = config.label.clone();
+        let remove: InstallUndo = Box::new(move |ops| ops.service_uninstall(&label).map(|()| Vec::new()));
+        Ok((self.service_install(config)?, remove))
+    }
     fn service_stop(&self, label: &str) -> anyhow::Result<()>;
     /// Stop, disable and remove the OS service `label`.
     fn service_uninstall(&self, label: &str) -> anyhow::Result<()>;
@@ -345,6 +356,10 @@ impl LifecycleOps for SystemOps {
     }
     fn service_install(&self, config: &ServiceConfig) -> anyhow::Result<ServiceStatus> {
         teamproxy_platform::service_install(config)
+    }
+    fn service_install_with_undo(&self, config: &ServiceConfig) -> anyhow::Result<(ServiceStatus, InstallUndo)> {
+        let (status, undo) = teamproxy_platform::service_install_with_undo(config)?;
+        Ok((status, Box::new(move |_| undo.undo())))
     }
     fn service_stop(&self, label: &str) -> anyhow::Result<()> {
         teamproxy_platform::service_stop(label)
@@ -1392,8 +1407,9 @@ pub struct ServiceInstallReport {
 /// server up, or when something unverifiable holds its port. A missing config is created. The
 /// verified server the service did not start is stopped first: the new service could never take
 /// its port. When that server cannot be stopped nothing is registered, and when the registration
-/// fails, or the service's server does not come up in its place, it is started again (without the
-/// registration, which would fight it for the port).
+/// fails, or the service's server does not come up in its place, it is started again — in the
+/// latter case the registration is undone too: what it replaced (an earlier one, macOS legacy
+/// agents) is back, or named in the error.
 pub async fn install_pool_service(
     pool: PoolKind,
     program: &Path,
@@ -1457,31 +1473,41 @@ pub async fn install_pool_service_with(
         stop_outside_service(ops, pool, config_path, Some(server), &facts, timeouts).await?;
     }
     let config = service_config_for(pool, own.label.clone(), program.to_path_buf(), config_path);
-    let mut installed = blocking(ops, move |o| o.service_install(&config)).await?;
-    if let (Ok(_), Some(old)) = (&installed, &handed_over) {
-        let readiness = Readiness::of(cfg.client.is_some());
-        let timeout = timeouts.supervisor_ready_timeout();
-        let up =
-            wait_ready_replacement(ops, config_path, port, old.pid, old.start_token.as_deref(), readiness, timeout).await;
-        if let Err(e) = up {
-            let label = own.label.clone();
-            let undone = match blocking(ops, move |o| o.service_uninstall(&label)).await? {
-                Ok(()) => "등록을 지웠습니다".to_string(),
-                Err(e) => format!("등록도 지우지 못했습니다({e})"),
-            };
-            installed = Err(anyhow::anyhow!("서비스를 등록했지만 서버가 뜨지 않아 {undone}: {e}"));
-        }
-    }
-    match installed {
-        Ok(status) => Ok(ServiceInstallReport { status, stopped_pid: handed_over.map(|s| s.pid), retired_legacy }),
+    let (status, undo) = match blocking(ops, move |o| o.service_install_with_undo(&config)).await? {
+        Ok(installed) => installed,
         Err(e) => {
             let note = match handed_over {
                 Some(s) => bring_daemon_back(ops, pool, config_path, s.port, program, timeouts).await,
                 None => String::new(),
             };
-            Err(LifecycleError::Os(format!("{e}{note}")))
+            return Err(LifecycleError::Os(format!("{e}{note}")));
+        }
+    };
+    if let Some(old) = &handed_over {
+        let readiness = Readiness::of(cfg.client.is_some());
+        let timeout = timeouts.supervisor_ready_timeout();
+        let up =
+            wait_ready_replacement(ops, config_path, port, old.pid, old.start_token.as_deref(), readiness, timeout).await;
+        if let Err(e) = up {
+            // The daemon first: a registration that comes back may start a service that was trying
+            // for the same port beside it before, too.
+            let label = own.label.clone();
+            let not_stopped = match blocking(ops, move |o| o.service_stop(&label)).await? {
+                Ok(()) => String::new(),
+                Err(e) => format!(" — 새 서비스를 멈추지 못했습니다({e:#})"),
+            };
+            let daemon = bring_daemon_back(ops, pool, config_path, old.port, program, timeouts).await;
+            let undone = match blocking(ops, move |o| undo(o)).await? {
+                Ok(put_back) if put_back.is_empty() => "새 등록은 지웠습니다".to_string(),
+                Ok(put_back) => format!("새 등록은 지우고 전에 있던 등록({})을 되살렸습니다", put_back.join(", ")),
+                Err(e) => format!("등록을 설치 전으로 다 되돌리지는 못했습니다: {e:#}"),
+            };
+            return Err(LifecycleError::Os(format!(
+                "서비스를 등록했지만 서버가 뜨지 않아 되돌립니다: {e}{not_stopped}{daemon} — {undone}"
+            )));
         }
     }
+    Ok(ServiceInstallReport { status, stopped_pid: handed_over.map(|s| s.pid), retired_legacy })
 }
 
 // ── Sync ─────────────────────────────────────────────────────────────────
@@ -1722,7 +1748,10 @@ mod tests {
         spawn_records_late: bool,
         /// Pids of spawned children the lifecycle killed.
         killed: Arc<Mutex<Vec<u32>>>,
-        calls: Mutex<Vec<String>>,
+        /// What undoing the install answers: the labels it put back, or why it could not.
+        put_back: Vec<String>,
+        undo_fails: Option<&'static str>,
+        calls: Arc<Mutex<Vec<String>>>,
     }
 
     impl Fake {
@@ -1842,6 +1871,15 @@ mod tests {
                 self.start_server();
             }
             Ok(service_status(true, true, true, None))
+        }
+        fn service_install_with_undo(&self, config: &ServiceConfig) -> anyhow::Result<(ServiceStatus, InstallUndo)> {
+            let status = self.service_install(config)?;
+            let (calls, put_back, fails) = (self.calls.clone(), self.put_back.clone(), self.undo_fails);
+            let undo = move |_: &dyn LifecycleOps| {
+                calls.lock().unwrap().push("undo_install".into());
+                fails.map_or(Ok(put_back), |why| Err(anyhow::anyhow!(why)))
+            };
+            Ok((status, Box::new(undo)))
         }
         fn service_stop(&self, label: &str) -> anyhow::Result<()> {
             self.log(format!("service_stop {label}"));
@@ -2584,25 +2622,35 @@ mod tests {
         assert_eq!(read_server_state(&cfg).map(|s| s.pid), Some(32));
     }
 
-    /// Registered is not serving: a service whose server dies at once leaves the pool with the
-    /// daemon it had, and without a registration that would fight that daemon for the port.
+    /// Registered is not serving: a service whose server dies at once leaves the pool as it was. The
+    /// daemon has its port again before the registrations that were there come back, since one of
+    /// them may have been trying for that port all along; the error says what became of them.
     #[tokio::test]
-    async fn service_install_brings_the_daemon_back_when_the_services_server_never_comes_up() {
-        let dir = tempfile::tempdir().unwrap();
-        let port = reserved_port();
-        let path = write_config(dir.path(), port, false);
-        let mut hooked = load_config(&path).unwrap().unwrap();
-        hooked.lifecycle_wait_ms = Some(NEVER_HAPPENS.as_millis() as u64);
-        std::fs::write(&path, serde_json::to_string(&hooked).unwrap()).unwrap();
-        let (fake, ops) =
-            fake_ops(Fake { service_server_dies: true, ..daemon_beside_service(&path, port, (false, None)) });
-        *fake.start_as.lock().unwrap() = Some((path.clone(), 32, port));
-        let err = install(&ops, &path).await.unwrap_err().to_string();
-        assert!(err.contains("서버가 뜨지 않아") && err.contains("다시 띄웠습니다"), "{err}");
-        let calls: Vec<String> = fake.calls().into_iter().filter(|c| c != "detect_legacy").collect();
-        assert_eq!(calls[..3], ["terminate_graceful 31", INSTALL_CALL, "service_uninstall teamproxy.claude"]);
-        assert!(calls[3].starts_with("spawn "), "{calls:?}");
-        assert_eq!(read_server_state(&path).map(|s| s.pid), Some(32));
+    async fn service_install_leaves_everything_as_it_was_when_the_services_server_never_comes_up() {
+        let own_and_legacy = || vec!["teamproxy.claude".to_string(), "com.hyeongsu.teamclaude".to_string()];
+        for (put_back, undo_fails, says) in [
+            (Vec::new(), None, "새 등록은 지웠습니다"),
+            (own_and_legacy(), None, "전에 있던 등록(teamproxy.claude, com.hyeongsu.teamclaude)을 되살렸습니다"),
+            (Vec::new(), Some("x: 실패 (백업: x → /bak/x)"), "다 되돌리지는 못했습니다: x: 실패 (백업: x → /bak/x)"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let port = reserved_port();
+            let path = write_config(dir.path(), port, false);
+            let mut hooked = load_config(&path).unwrap().unwrap();
+            hooked.lifecycle_wait_ms = Some(NEVER_HAPPENS.as_millis() as u64);
+            std::fs::write(&path, serde_json::to_string(&hooked).unwrap()).unwrap();
+            let beside = daemon_beside_service(&path, port, (false, None));
+            let (fake, ops) = fake_ops(Fake { service_server_dies: true, put_back, undo_fails, ..beside });
+            *fake.start_as.lock().unwrap() = Some((path.clone(), 32, port));
+            let err = install(&ops, &path).await.unwrap_err().to_string();
+            assert!(err.contains("서버가 뜨지 않아") && err.contains("다시 띄웠습니다"), "{err}");
+            assert!(err.contains(says), "{err}");
+            let calls: Vec<String> = fake.calls().into_iter().filter(|c| c != "detect_legacy").collect();
+            assert_eq!(calls[..3], ["terminate_graceful 31", INSTALL_CALL, "service_stop teamproxy.claude"]);
+            assert!(calls[3].starts_with("spawn "), "{calls:?}");
+            assert_eq!(calls[4..], ["undo_install"], "{calls:?}");
+            assert_eq!(read_server_state(&path).map(|s| s.pid), Some(32));
+        }
     }
 
     /// The server is the service's own, or a legacy service's (which the install retires): the

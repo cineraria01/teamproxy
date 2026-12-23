@@ -1,10 +1,11 @@
 #![cfg(target_os = "macos")]
 
+use crate::app_bundle::{replace_bundle, sync_path, BundleOps};
 use crate::launchd::{
-    exit_wait, find_entry, job_labels, legacy_running_detail, legacy_services_from, loaded_job_definition,
+    exit_wait, find_entry, install_undo_outcome, job_labels, legacy_running_detail, legacy_services_from, loaded_job_definition,
     loaded_job_entry, plan_install_rollback, plan_restart_legacy, plan_retire_legacy,
     plan_service_install, plan_service_start, plan_service_stop, plan_service_uninstall,
-    plan_stop_legacy, plist_definition, plist_env_value, pool_for_service_label, render_plist, restarted_labels, step_labels,
+    plan_stop_legacy, plist_definition, plist_env_value, pool_for_service_label, render_plist, restarted_labels, step_label, step_labels,
     xml_escape, ExistingServiceSnapshot, LaunchctlEntry, LaunchctlStep, RetirePlan, RunningJob,
 };
 use crate::{ProcessIdentity, ServiceConfig, ServiceDefinition, ServiceStatus};
@@ -274,13 +275,16 @@ fn run_steps_counted_with(
     Ok(())
 }
 
-/// Run a rollback plan to the end even when one step fails (each later step still helps), and
-/// summarize the outcome for the error message.
+/// Run a rollback plan to the end even when one step fails (each later step still helps); what
+/// failed, by label.
+fn run_rollback_steps(steps: &[LaunchctlStep], env: &mut dyn LaunchdEnv) -> Vec<String> {
+    let failed = |step| run_step_with(step, env).err().map(|e| format!("{}: {e:#}", step_label(step)));
+    steps.iter().filter_map(failed).collect()
+}
+
+/// [`run_rollback_steps`], summarized for the error message.
 fn run_rollback_with(steps: &[LaunchctlStep], what: &str, env: &mut dyn LaunchdEnv) -> String {
-    let failures: Vec<String> = steps
-        .iter()
-        .filter_map(|step| run_step_with(step, env).err().map(|e| format!("{e:#}")))
-        .collect();
+    let failures = run_rollback_steps(steps, env);
     if failures.is_empty() {
         format!("{what} restored")
     } else {
@@ -414,7 +418,39 @@ fn read_optional_plist_bytes_and_mode(path: &Path) -> Result<Option<(Vec<u8>, Op
     }
 }
 
-fn service_install_with(config: &ServiceConfig, env: &mut dyn LaunchdEnv) -> Result<ServiceStatus> {
+/// What an install replaced ([`crate::ServiceInstallUndo`]). [`plan_install_rollback`] puts it
+/// back, for an install that fails part-way and for a finished one alike.
+#[derive(Debug)]
+pub(crate) struct InstallUndo {
+    pool: String,
+    label: String,
+    path: PathBuf,
+    previous: Option<ExistingServiceSnapshot>,
+    retire: RetirePlan,
+}
+
+impl InstallUndo {
+    /// The rollback from what launchd runs now.
+    fn rollback(&self, env: &mut dyn LaunchdEnv) -> Vec<LaunchctlStep> {
+        let running = env
+            .list_entries(&job_labels(&self.pool, Some(&self.label)))
+            .ok()
+            .and_then(|entries| running_job(&entries, &self.label, self.path.exists().then_some(self.path.as_path())));
+        plan_install_rollback(&self.retire, &self.label, &self.path, self.previous.as_ref(), running)
+    }
+
+    pub(crate) fn undo(self) -> Result<Vec<String>> {
+        self.undo_with(&mut RealLaunchd)
+    }
+
+    fn undo_with(&self, env: &mut dyn LaunchdEnv) -> Result<Vec<String>> {
+        let failures = run_rollback_steps(&self.rollback(env), env);
+        let own = self.previous.is_some().then_some(self.label.as_str());
+        install_undo_outcome(own, &self.retire, failures, Path::exists)
+    }
+}
+
+fn service_install_with(config: &ServiceConfig, env: &mut dyn LaunchdEnv) -> Result<(ServiceStatus, InstallUndo)> {
     // Before launchd opens `StandardOutPath` with its own umask (0644): directory 0700, log 0600.
     crate::prepare_service_log(config)?;
     let agents_dir = env.launch_agents_dir();
@@ -443,23 +479,20 @@ fn service_install_with(config: &ServiceConfig, env: &mut dyn LaunchdEnv) -> Res
     let existing_own = path.exists().then_some(path.as_path());
     let running = running_job(&entries_for_own, &config.label, existing_own);
     let steps = plan_service_install(&retire, &config.label, &path, render_plist(config), running);
-    if let Err((executed, err)) = run_steps_counted_with(&steps[retire.steps.len()..], env) {
+    let undo = InstallUndo { pool: config.pool.clone(), label: config.label.clone(), path, previous, retire };
+    if let Err((executed, err)) = run_steps_counted_with(&steps[undo.retire.steps.len()..], env) {
         // When `WritePlist` (step 0) itself failed atomically, our own plist and job were never
         // mutated; only undo legacy retirement if any legacy agents were retired.
         let rollback = if executed == 0 {
-            retire.undo_after(retire.steps.len())
+            undo.retire.undo_after(undo.retire.steps.len())
         } else {
-            let rollback_running = env
-                .list_entries(&labels)
-                .ok()
-                .and_then(|entries| running_job(&entries, &config.label, path.exists().then_some(path.as_path())));
-            plan_install_rollback(&retire, &config.label, &path, previous.as_ref(), rollback_running)
+            undo.rollback(env)
         };
         if rollback.is_empty() {
             return Err(err);
         }
-        if retire.steps.is_empty() {
-            let what = if previous.is_some() {
+        if undo.retire.steps.is_empty() {
+            let what = if undo.previous.is_some() {
                 "previous LaunchAgent"
             } else {
                 "pre-install LaunchAgent state"
@@ -471,7 +504,7 @@ fn service_install_with(config: &ServiceConfig, env: &mut dyn LaunchdEnv) -> Res
             .iter()
             .filter_map(|r| r.path.as_ref().map(|p| format!("{} → {}", r.label, p.display())))
             .collect();
-        let what = if executed > 0 && previous.is_some() {
+        let what = if executed > 0 && undo.previous.is_some() {
             "previous and legacy LaunchAgent"
         } else {
             "legacy LaunchAgent"
@@ -497,10 +530,10 @@ fn service_install_with(config: &ServiceConfig, env: &mut dyn LaunchdEnv) -> Res
             None => note,
         });
     }
-    Ok(status)
+    Ok((status, undo))
 }
 
-pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
+pub fn service_install(config: &ServiceConfig) -> Result<(ServiceStatus, InstallUndo)> {
     service_install_with(config, &mut RealLaunchd)
 }
 
@@ -1834,15 +1867,15 @@ fn swap_app_bundle(
 }
 
 /// Internal test seam behind [`swap_app_bundle`]: copies `staged_app` onto the same volume as
-/// `current`, runs `verify_bundle` on that on-volume stage copy right before `renamex_np`
-/// (closing the TOCTOU window), and cleans up the stage directory on every exit path.
+/// `current`; [`replace_bundle`] commits that copy to the disk, runs `verify_bundle` on it right
+/// before `renamex_np` (closing the TOCTOU window) and cleans up the stage directory.
 fn swap_app_bundle_with<F>(
     current: &Path,
     staged_app: &Path,
-    verify_bundle: F,
+    mut verify_bundle: F,
 ) -> std::result::Result<crate::AppliedSelfUpdate, crate::SelfUpdateError>
 where
-    F: FnOnce(&Path) -> std::result::Result<(), crate::SelfUpdateError>,
+    F: FnMut(&Path) -> std::result::Result<(), crate::SelfUpdateError>,
 {
     use crate::{SelfUpdateError, UpdateFailureKind};
     if !staged_app.is_dir() {
@@ -1877,17 +1910,11 @@ where
         let _ = fs::remove_dir_all(&stage);
         return Err(err);
     }
-    // Verify the on-volume copy right before swap so the verified tree is the exact one swapped in.
-    if let Err(err) = verify_bundle(&stage) {
-        let _ = fs::remove_dir_all(&stage);
-        return Err(err);
-    }
-    if let Err(err) = rename_swap(&stage, current) {
-        let _ = fs::remove_dir_all(&stage);
-        return Err(crate::self_update_io_error("앱 번들 원자 교체(renamex_np)", current, &err));
-    }
-    // `stage` now holds the previous bundle (a running process keeps its open files).
-    let _ = fs::remove_dir_all(&stage);
+    replace_bundle(
+        current,
+        &stage,
+        BundleOps { verify: &mut verify_bundle, swap: &rename_swap, sync: &sync_path },
+    )?;
     Ok(crate::AppliedSelfUpdate { replaced: vec![current.to_path_buf()] })
 }
 
@@ -3332,6 +3359,50 @@ read -r line || echo "stdin=eof"
             "legacy agent must be bootstrapped back: {:?}",
             env.calls
         );
+    }
+
+    /// A finished install whose server never comes up is undone the same way: the earlier plist and
+    /// the legacy agent are back, and one that did not start again is named.
+    #[test]
+    fn undoing_a_finished_install_restores_the_earlier_plist_and_the_legacy_agent() {
+        for bootstrap_fails in [false, true] {
+            let dir = fresh_dir("svc-undo");
+            let cfg = test_service_config(&dir.0);
+            let agents_dir = dir.0.join("LaunchAgents");
+            fs::create_dir_all(&agents_dir).unwrap();
+            let own_plist = agents_dir.join("com.teamproxy.claude.plist");
+            let legacy_plist = agents_dir.join("com.hyeongsu.teamclaude.plist");
+            fs::write(&own_plist, "<plist>own</plist>").unwrap();
+            fs::write(&legacy_plist, "<plist>legacy</plist>").unwrap();
+            let loaded = LaunchctlEntry { pid: None, label: "com.hyeongsu.teamclaude".into() };
+            let mut env = FakeLaunchd::new(&dir.0, vec![loaded], 0);
+            let (_, undo) = service_install_with(&cfg, &mut env).unwrap();
+            assert!(!legacy_plist.exists());
+
+            env.calls.clear();
+            env.bootstrap_fail_times = usize::from(bootstrap_fails);
+            let undone = undo.undo_with(&mut env);
+            assert_eq!(fs::read_to_string(&own_plist).unwrap(), "<plist>own</plist>");
+            assert_eq!(fs::read_to_string(&legacy_plist).unwrap(), "<plist>legacy</plist>");
+            // Only the legacy agent was loaded before.
+            assert_eq!(
+                env.calls,
+                [
+                    FakeLaunchctlCall::Bootout("com.teamproxy.claude".into()),
+                    FakeLaunchctlCall::Enable("com.hyeongsu.teamclaude".into()),
+                    FakeLaunchctlCall::Bootstrap {
+                        plist: legacy_plist,
+                        disk_bytes: Some(b"<plist>legacy</plist>".to_vec()),
+                    },
+                ]
+            );
+            if bootstrap_fails {
+                let err = undone.unwrap_err().to_string();
+                assert_eq!(err, "com.hyeongsu.teamclaude: simulated launchctl bootstrap failure");
+            } else {
+                assert_eq!(undone.unwrap(), ["com.teamproxy.claude", "com.hyeongsu.teamclaude"]);
+            }
+        }
     }
 
     #[test]

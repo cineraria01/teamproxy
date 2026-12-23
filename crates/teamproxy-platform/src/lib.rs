@@ -20,6 +20,9 @@ mod imp;
 // Pure Windows script/XML renderers: built on every OS so the renderers are checked everywhere.
 #[allow(dead_code)]
 mod windows_render;
+// Only macOS installs an app bundle; the order it is swapped in is tested on every Unix.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod app_bundle;
 
 /// Configuration for installing or managing a pool background service.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -682,6 +685,29 @@ pub(crate) mod launchd {
         steps
     }
 
+    /// The answer of an undo that ran a whole [`plan_install_rollback`]: `own` is the service's label
+    /// when it had an earlier registration, `failures` the steps that failed. A legacy agent that
+    /// was loaded without a plist has nothing to come back from; a backup that still `exists` never
+    /// went home.
+    pub(crate) fn install_undo_outcome(
+        own: Option<&str>,
+        retire: &RetirePlan,
+        mut failures: Vec<String>,
+        exists: impl Fn(&Path) -> bool,
+    ) -> anyhow::Result<Vec<String>> {
+        let mut replaced: Vec<String> = own.map(str::to_string).into_iter().collect();
+        let mut moved_away = Vec::new();
+        for agent in &retire.retired {
+            replaced.push(agent.label.clone());
+            match &agent.path {
+                Some(backup) if exists(backup) => moved_away.push((agent.label.clone(), backup.clone())),
+                Some(_) => {}
+                None => failures.push(format!("{}: 정의 파일(plist)이 없어 다시 등록할 수 없습니다", agent.label)),
+            }
+        }
+        super::undo_outcome(replaced, failures, moved_away)
+    }
+
     /// Stopping a pool (`stop`/`restart` without a teamproxy service): boot out loaded legacy agents
     /// for this login session only and wait for their processes; their plists stay, so they come
     /// back at the next login.
@@ -754,6 +780,20 @@ pub(crate) mod launchd {
             }
         }
         out
+    }
+
+    /// The label a step is about; a step that only names a plist is about the one it is called after.
+    pub(crate) fn step_label(step: &LaunchctlStep) -> String {
+        match step {
+            S::Bootout { label }
+            | S::Enable { label }
+            | S::Kickstart { label, .. }
+            | S::WaitExit { label, .. }
+            | S::MovePlist { label, .. } => label.clone(),
+            S::WritePlist { path, .. } | S::Bootstrap { plist: path } | S::RemovePlist { path } => {
+                path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+            }
+        }
     }
 
     /// Labels a plan acts on, in order and without repeats.
@@ -1031,7 +1071,43 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
 
 /// Install and enable an OS-managed user service for a pool.
 pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
-    imp::service_install(config)
+    service_install_with_undo(config).map(|(status, _)| status)
+}
+
+/// [`service_install`], keeping what it replaced for a caller that finds out later that the
+/// service does not work.
+pub fn service_install_with_undo(config: &ServiceConfig) -> Result<(ServiceStatus, ServiceInstallUndo)> {
+    imp::service_install(config).map(|(status, undo)| (status, ServiceInstallUndo(undo)))
+}
+
+/// The registrations a finished [`service_install_with_undo`] replaced: the service's own earlier
+/// one and, on macOS, the legacy agents it moved away.
+#[derive(Debug)]
+pub struct ServiceInstallUndo(imp::InstallUndo);
+
+impl ServiceInstallUndo {
+    /// Stop and remove what was installed and put back what was there before, running again where it
+    /// ran. The labels put back (none where the install was the first), or what could not be put
+    /// back and where its definition lies now.
+    pub fn undo(self) -> Result<Vec<String>> {
+        self.0.undo()
+    }
+}
+
+/// The answer of an undo over the registrations it had to put back (`replaced`): their labels,
+/// or an error naming every step that failed and the definitions still `moved_away`.
+fn undo_outcome(
+    replaced: Vec<String>,
+    failures: Vec<String>,
+    moved_away: Vec<(String, PathBuf)>,
+) -> Result<Vec<String>> {
+    if failures.is_empty() {
+        return Ok(replaced);
+    }
+    let backups: Vec<String> =
+        moved_away.iter().map(|(label, path)| format!("{label} → {}", path.display())).collect();
+    let backups = if backups.is_empty() { String::new() } else { format!(" (백업: {})", backups.join(", ")) };
+    Err(anyhow::anyhow!("{}{backups}", failures.join("; ")))
 }
 
 /// Stop, disable, and remove an OS-managed user service for a pool.
@@ -2680,13 +2756,18 @@ fn transient_reason_of(exe: &Path, target: &SelfUpdateTarget) -> Option<Unsuppor
 /// (Linux names a replaced binary `… (deleted)`) or does not last ([`transient_exe_reason`]).
 /// A development build may be installed: its folder stays.
 pub fn check_registrable_exe(exe: &Path) -> Result<()> {
+    check_registrable_with(exe, &imp::self_update_facts(exe))
+}
+
+/// [`check_registrable_exe`] over explicit facts about where `exe` lives (the test seam).
+fn check_registrable_with(exe: &Path, facts: &InstallFacts) -> Result<()> {
     if !exe.is_file() {
         anyhow::bail!(
             "실행 파일 {}이(가) 없어 등록하지 않았습니다. 방금 업데이트했다면 TeamProxy를 다시 켠 뒤 시도하세요.",
             exe.display()
         );
     }
-    match transient_exe_reason(exe) {
+    match transient_reason_of(exe, &classify_self_update_target(exe, current_release_arch(), facts)) {
         Some(reason) => check_registrable_reason(reason),
         None => Ok(()),
     }
@@ -4709,6 +4790,41 @@ mod tests {
         );
     }
 
+    /// What an undo could not put back is named with where it lies now.
+    #[test]
+    fn install_undo_outcome_names_what_did_not_come_back_and_its_backup() {
+        use launchd::LaunchctlStep as S;
+        let olds = vec![
+            legacy("com.hyeongsu.teambuild", Some("/a/com.hyeongsu.teambuild.plist"), true, None),
+            legacy("com.hyeongsu.teamcursor", Some("/a/com.hyeongsu.teamcursor.plist"), false, None),
+        ];
+        let retire = |olds: &[LegacyService]| {
+            launchd::plan_retire_legacy(olds, Path::new("/bak"), 9, |_| Duration::from_secs(20), |_| false)
+        };
+        let own = Some("com.teamproxy.cursor");
+        let all = launchd::install_undo_outcome(own, &retire(&olds), Vec::new(), |_| false).unwrap();
+        assert_eq!(all, ["com.teamproxy.cursor", "com.hyeongsu.teambuild", "com.hyeongsu.teamcursor"]);
+        assert!(launchd::install_undo_outcome(None, &retire(&[]), Vec::new(), |_| false).unwrap().is_empty());
+
+        // Only the backup that is still there is pointed at.
+        let step = S::Bootstrap { plist: "/a/com.hyeongsu.teambuild.plist".into() };
+        let failures = vec![format!("{}: launchctl bootstrap failed: 5", launchd::step_label(&step))];
+        let stuck = Path::new("/bak/com.hyeongsu.teambuild.plist.teamproxy-legacy-bak-9");
+        let err = launchd::install_undo_outcome(own, &retire(&olds), failures, |p| p == stuck).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "com.hyeongsu.teambuild: launchctl bootstrap failed: 5 (백업: com.hyeongsu.teambuild → {})",
+                stuck.display()
+            )
+        );
+
+        // Loaded without a plist: gone for good.
+        let no_plist = [legacy("com.hyeongsu.teambuild", None, true, None)];
+        let err = launchd::install_undo_outcome(None, &retire(&no_plist), Vec::new(), |_| false).unwrap_err();
+        assert!(err.to_string().starts_with("com.hyeongsu.teambuild: 정의 파일"), "{err}");
+    }
+
     #[test]
     fn plan_stop_legacy_only_boots_out_and_never_moves_plists() {
         use launchd::LaunchctlStep as S;
@@ -5662,9 +5778,11 @@ mod self_update_tests {
         let exe = dir.0.join("teamproxy");
         write(&exe, b"bin");
         assert!(check_registrable_exe(&exe).unwrap_err().to_string().contains("임시 폴더"));
-        let replaced = std::env::current_exe().unwrap().with_file_name("teamproxy-gui (deleted)");
-        assert!(check_registrable_exe(&replaced).unwrap_err().to_string().contains("(deleted)"));
-        assert!(check_registrable_exe(&std::env::current_exe().unwrap()).is_ok());
+        // The same file where its folder is no temp folder: where the tests were built or run says nothing.
+        let lasting = facts(imp::INSTALL_OS, &[], false, &[UNIX_CLI_NAME]);
+        assert!(check_registrable_with(&exe, &lasting).is_ok());
+        let replaced = exe.with_file_name("teamproxy-gui (deleted)");
+        assert!(check_registrable_with(&replaced, &lasting).unwrap_err().to_string().contains("(deleted)"));
     }
 
     #[test]

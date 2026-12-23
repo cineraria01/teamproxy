@@ -1237,6 +1237,76 @@ pub(crate) fn restart_windows_service_with(
     runner.start(label)
 }
 
+/// The files a task's service consists of: `[server .cmd, server .vbs, task definition .xml]`.
+pub(crate) fn task_files(dir: &Path, label: &str) -> [PathBuf; 3] {
+    ["-server.cmd", "-server.vbs", "-task.xml"].map(|suffix| dir.join(format!("{label}{suffix}")))
+}
+
+/// What an install does with Task Scheduler, for [`PreviousTask`] (tests record it on every OS).
+pub(crate) trait TaskRegistrar {
+    fn stop(&mut self, label: &str) -> Result<()>;
+    /// Stop and delete the task and its files.
+    fn uninstall(&mut self, label: &str) -> Result<()>;
+    /// `schtasks /Create /F` from a definition file.
+    fn create(&mut self, label: &str, xml: &Path) -> Result<()>;
+    fn disable(&mut self, label: &str) -> Result<()>;
+    fn start(&mut self, label: &str) -> Result<()>;
+}
+
+/// The task and files an install replaces, read before it changes anything.
+#[derive(Debug)]
+pub(crate) struct PreviousTask {
+    label: String,
+    state: TaskState,
+    /// [`task_files`] that existed, with their bytes.
+    files: Vec<(PathBuf, Vec<u8>)>,
+    xml: PathBuf,
+}
+
+impl PreviousTask {
+    pub(crate) fn read(dir: &Path, label: &str, state: TaskState) -> Result<Self> {
+        let paths = task_files(dir, label);
+        let xml = paths[2].clone();
+        let mut files = Vec::new();
+        for path in paths {
+            match std::fs::read(&path) {
+                Ok(bytes) => files.push((path, bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(anyhow::anyhow!(e).context(format!("failed to read {}", path.display()))),
+            }
+        }
+        Ok(Self { label: label.to_string(), state, files, xml })
+    }
+
+    /// Undo a finished install ([`crate::ServiceInstallUndo`]): the new task is stopped, and the old
+    /// one registered again from its own files — or the new one deleted when there was none.
+    pub(crate) fn put_back(&self, tasks: &mut dyn TaskRegistrar) -> Result<Vec<String>> {
+        if self.state == TaskState::Missing {
+            return tasks.uninstall(&self.label).map(|()| Vec::new());
+        }
+        let failures = self.register_again(tasks).err().map(|e| format!("{}: {e:#}", self.label));
+        crate::undo_outcome(vec![self.label.clone()], failures.into_iter().collect(), Vec::new())
+    }
+
+    fn register_again(&self, tasks: &mut dyn TaskRegistrar) -> Result<()> {
+        // A running cmd re-reads its batch file after each command.
+        tasks.stop(&self.label)?;
+        if !self.files.iter().any(|(path, _)| *path == self.xml) {
+            bail!("전에 있던 예약 작업의 정의 파일({})이 없어 다시 등록할 수 없습니다", self.xml.display());
+        }
+        for (path, bytes) in &self.files {
+            crate::write_atomic_file(path, bytes, false)
+                .map_err(|e| e.context(format!("failed to write {}", path.display())))?;
+        }
+        tasks.create(&self.label, &self.xml)?;
+        match self.state {
+            TaskState::Disabled => tasks.disable(&self.label),
+            TaskState::Running | TaskState::Queued => tasks.start(&self.label),
+            TaskState::Ready | TaskState::Unknown | TaskState::Missing => Ok(()),
+        }
+    }
+}
+
 /// PowerShell that prints the pids whose command line runs this task's `.vbs` or `.cmd` (wscript and cmd), never itself.
 pub(crate) fn task_process_query(dir: &Path, label: &str) -> String {
     let lit = |p: PathBuf| p.to_string_lossy().replace('\'', "''");
@@ -1609,6 +1679,86 @@ mod tests {
         assert_eq!(parse_task_state("Queued"), TaskState::Queued);
         assert_eq!(parse_task_state(&format!("{TASK_MISSING_MARKER}\r\n")), TaskState::Missing);
         assert_eq!(parse_task_state(""), TaskState::Unknown);
+    }
+
+    #[derive(Default)]
+    struct FakeRegistrar {
+        events: Vec<String>,
+        create_fails: bool,
+    }
+
+    impl TaskRegistrar for FakeRegistrar {
+        fn stop(&mut self, label: &str) -> Result<()> {
+            self.events.push(format!("stop {label}"));
+            Ok(())
+        }
+        fn uninstall(&mut self, label: &str) -> Result<()> {
+            self.events.push(format!("uninstall {label}"));
+            Ok(())
+        }
+        fn create(&mut self, label: &str, xml: &Path) -> Result<()> {
+            let definition = std::fs::read_to_string(xml)?;
+            self.events.push(format!("create {label} from {definition:?}"));
+            if self.create_fails {
+                bail!("schtasks /Create failed: denied");
+            }
+            Ok(())
+        }
+        fn disable(&mut self, label: &str) -> Result<()> {
+            self.events.push(format!("disable {label}"));
+            Ok(())
+        }
+        fn start(&mut self, label: &str) -> Result<()> {
+            self.events.push(format!("start {label}"));
+            Ok(())
+        }
+    }
+
+    /// An undone install registers the earlier task from its own files again, in the state it was in.
+    #[test]
+    fn undoing_an_install_registers_the_earlier_task_again() {
+        let name = format!("tp-task-undo-{}-{}", std::process::id(), crate::random_hex_suffix());
+        let dir = crate::TempDirGuard(std::env::temp_dir().join(name));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let files = task_files(&dir.0, "teamclaude");
+        let write_all = |text: &str| files.iter().for_each(|f| std::fs::write(f, text).unwrap());
+        for (state, last) in [
+            (TaskState::Running, Some("start teamclaude")),
+            (TaskState::Queued, Some("start teamclaude")),
+            (TaskState::Disabled, Some("disable teamclaude")),
+            (TaskState::Ready, None),
+        ] {
+            write_all("old");
+            let previous = PreviousTask::read(&dir.0, "teamclaude", state).unwrap();
+            write_all("new");
+            let mut tasks = FakeRegistrar::default();
+            assert_eq!(previous.put_back(&mut tasks).unwrap(), ["teamclaude"]);
+            let mut expected = vec!["stop teamclaude", "create teamclaude from \"old\""];
+            expected.extend(last);
+            assert_eq!(tasks.events, expected, "{state:?}");
+            for file in &files {
+                assert_eq!(std::fs::read_to_string(file).unwrap(), "old", "{state:?}");
+            }
+        }
+
+        write_all("old");
+        let mut tasks = FakeRegistrar { create_fails: true, ..Default::default() };
+        let previous = PreviousTask::read(&dir.0, "teamclaude", TaskState::Running).unwrap();
+        let err = previous.put_back(&mut tasks).unwrap_err();
+        assert_eq!(err.to_string(), "teamclaude: schtasks /Create failed: denied");
+
+        // Registered without its definition file: said, not passed over.
+        std::fs::remove_file(&files[2]).unwrap();
+        let previous = PreviousTask::read(&dir.0, "teamclaude", TaskState::Ready).unwrap();
+        let mut tasks = FakeRegistrar::default();
+        let err = previous.put_back(&mut tasks).unwrap_err().to_string();
+        assert!(err.contains("teamclaude-task.xml") && err.contains("다시 등록할 수 없습니다"), "{err}");
+
+        // No task before: the new one goes.
+        let previous = PreviousTask::read(&dir.0, "teamclaude", TaskState::Missing).unwrap();
+        let mut tasks = FakeRegistrar::default();
+        assert!(previous.put_back(&mut tasks).unwrap().is_empty());
+        assert_eq!(tasks.events, ["uninstall teamclaude"]);
     }
 
     #[test]
