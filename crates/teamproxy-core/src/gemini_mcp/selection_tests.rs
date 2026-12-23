@@ -242,7 +242,12 @@ fn model(id: &str, category: &str) -> AccountModelSummary {
 
 #[tokio::test]
 async fn a_locked_mode_behind_a_quota_error_blocks_only_that_mode() {
-    for scenario in ["multiPostSendQuota1037ProLocked", "multiPostSendQuota1037ProLockedAgentHost"] {
+    for (scenario, kind) in [
+        ("multiPostSendQuota1037ProLocked", "quota_exhausted"),
+        ("multiPostSendQuota1037ProLockedAgentHost", "quota_exhausted"),
+        ("multiPostSend429ProLocked", "rate_limited"),
+        ("multiPostSend429ProLockedAgentHost", "rate_limited"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let path = seed(dir.path());
         let mut reg = read(&path);
@@ -259,8 +264,9 @@ async fn a_locked_mode_behind_a_quota_error_blocks_only_that_mode() {
         )
         .await
         .unwrap_err();
-        assert_eq!(err.kind(), "quota_exhausted");
-        assert!(err.to_string().contains("한도 도달 · "), "the refill time is shown: {err}");
+        assert_eq!(err.kind(), kind);
+        let shown = &read(&path).accounts[0].status_reason;
+        assert!(shown.contains("한도 도달 · "), "{scenario}: the refill time is shown: {shown}");
         let usage = read(&path).accounts[0].usage.clone().unwrap();
         assert_eq!(usage.quota_limited_until_ms, None, "no account-wide block from one mode's lock");
         assert_eq!(mark_at(&path, "Profile A"), None, "the mode check alone holds that mode back");
@@ -295,21 +301,29 @@ async fn a_locked_mode_behind_a_quota_error_blocks_only_that_mode() {
 /// the last scan): the pre-send check cannot hold that mode back, so the account moves back.
 #[tokio::test]
 async fn a_locked_mode_the_registry_cannot_tell_moves_the_account_back() {
-    for known in [Vec::new(), vec![model("m-shared", "MODE_CATEGORY_FAST")]] {
+    for (scenario, kind, known) in [
+        ("multiPostSendQuota1037ProLocked", "quota_exhausted", Vec::new()),
+        (
+            "multiPostSendQuota1037ProLocked",
+            "quota_exhausted",
+            vec![model("m-shared", "MODE_CATEGORY_FAST")],
+        ),
+        ("multiPostSend429ProLocked", "rate_limited", Vec::new()),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let path = seed(dir.path());
         let mut reg = read(&path);
         reg.accounts[0].models = known.clone();
         AccountsRegistry::write(&path, &reg).unwrap();
 
-        let limited = Fake::new("multiPostSendQuota1037ProLocked");
+        let limited = Fake::new(scenario);
         let err = within(
             "pro turn hits the limit",
             web(&limited, &path).ask(Some("m-agent"), "질문", Effort::Auto),
         )
         .await
         .unwrap_err();
-        assert_eq!(err.kind(), "quota_exhausted");
+        assert_eq!(err.kind(), kind);
 
         for turn in ["second", "third"] {
             let ok = Fake::new("multiOkProOnBoth");
@@ -336,6 +350,8 @@ async fn a_locked_mode_that_does_not_cover_the_failed_request_only_moves_the_acc
     for (scenario, kind, refilled_after) in [
         ("multiPostSendQuota1173", "agent_quota_exhausted", 4 * HOUR_MS),
         ("multiPostSendQuota1037ProLockedChatHost", "quota_exhausted", 25 * HOUR_MS),
+        ("multiPostSend429ProLocked", "rate_limited", 25 * HOUR_MS),
+        ("multiPostSend429ProLockedChatHost", "rate_limited", 25 * HOUR_MS),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = seed(dir.path());
@@ -352,6 +368,98 @@ async fn a_locked_mode_that_does_not_cover_the_failed_request_only_moves_the_acc
             "{scenario}"
         );
     }
+}
+
+/// A 429 with the whole account used up is held back by that reading alone, without a mark that
+/// would outlive the reset.
+#[tokio::test]
+async fn a_429_on_a_used_up_account_leaves_no_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = seed(dir.path());
+    assert_eq!(auto_turn("multiPostSend429Exhausted", &path).await.unwrap_err(), "rate_limited");
+    let usage = read(&path).accounts[0].usage.clone().unwrap();
+    assert_eq!((mark_at(&path, "Profile A"), usage.quota_limited_until_ms), (None, None));
+    assert_eq!(auto_turn("multiOk", &path).await.unwrap(), "Profile B");
+}
+
+/// 2.0.45 wrote one locked mode's refill time as a block of the whole account. Such a record is
+/// judged again when the registry is read; a block of the whole account stays.
+#[tokio::test]
+async fn an_old_whole_account_block_from_one_locked_mode_is_read_as_that_mode() {
+    let now = crate::config::now_ms();
+    let (mode_refill, other) = (now + 20 * HOUR_MS, now + 5 * HOUR_MS);
+    let locked = |refill_at_ms: Option<i64>, top: Option<i64>, until: i64| AccountUsage {
+        disabled_modes: vec![DisabledModeInfo {
+            mode_category: "MODE_CATEGORY_PRO".into(),
+            disabled_thinking_levels: Vec::new(),
+            hosts: vec!["agent".into(), "chat".into()],
+            refill_at_ms,
+        }],
+        refill_at_ms: top,
+        fetched_at_ms: now - HOUR_MS,
+        quota_limited_until_ms: Some(until),
+        quota_limited_scope: Some(QuotaScope::Query),
+        quota_recorded_at_ms: Some(now - HOUR_MS),
+        ..AccountUsage::default()
+    };
+    let used_up = AccountUsage {
+        five_hour: Some(window(10_000, mode_refill)),
+        ..locked(Some(mode_refill), None, mode_refill)
+    };
+    let spent = AccountUsage {
+        budget_warning: BudgetWarningLevel::Exhausted,
+        ..locked(None, Some(mode_refill), mode_refill)
+    };
+    for (case, usage, whole_account) in [
+        ("the mode's own refill", locked(Some(mode_refill), None, mode_refill), false),
+        ("the shared refill", locked(None, Some(mode_refill), mode_refill), false),
+        ("the shared refill beside the mode's own", locked(Some(other), Some(mode_refill), mode_refill), false),
+        ("another time", locked(Some(mode_refill), None, other), true),
+        ("a used-up window", used_up, true),
+        ("a spent budget", spent, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = seed(dir.path());
+        let mut reg = read(&path);
+        reg.accounts[0].models = vec![
+            model("m-agent", "MODE_CATEGORY_PRO"),
+            model("m-shared", "MODE_CATEGORY_FAST"),
+        ];
+        reg.accounts[0].usage = Some(usage);
+        AccountsRegistry::write(&path, &reg).unwrap();
+
+        let shown = format_usage_summary_ko(read(&path).accounts[0].usage.as_ref().unwrap(), now);
+        assert_eq!(shown.contains("한도 도달 · "), whole_account, "{case}: {shown}");
+        let ok = Fake::new("multiOk");
+        let other_mode = within(case, web(&ok, &path).ask(Some("m-shared"), "질문", Effort::Auto))
+            .await
+            .unwrap();
+        let want = if whole_account { "Profile B" } else { "Profile A" };
+        assert_eq!(other_mode.account.unwrap().profile_id, want, "{case}");
+    }
+
+    // The locked mode itself stays held back, and a reading that failed in part (the lock is
+    // gone, the windows were not read) does not bring the old block back.
+    let dir = tempfile::tempdir().unwrap();
+    let path = seed(dir.path());
+    let mut reg = read(&path);
+    reg.accounts[0].models = vec![model("m-agent", "MODE_CATEGORY_PRO")];
+    reg.accounts[0].usage = Some(locked(Some(mode_refill), None, mode_refill));
+    AccountsRegistry::write(&path, &reg).unwrap();
+    let held = Fake::new("multiOk");
+    let err = within(
+        "locked mode",
+        web(&held, &path).ask_with_account(Some("Profile A"), Some("m-agent"), "질문", Effort::Auto),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind(), "agent_quota_exhausted");
+    let partly = Fake::new("multiUsageSigMissing");
+    within("partial refresh", web(&partly, &path).refresh_usage(Some("Profile A"), false))
+        .await
+        .unwrap();
+    assert_eq!(disk_usage(&path, "Profile A")["quotaLimitedUntilMs"], Value::Null);
+    assert_eq!(auto_turn("multiOk", &path).await.unwrap(), "Profile A");
 }
 
 #[tokio::test]

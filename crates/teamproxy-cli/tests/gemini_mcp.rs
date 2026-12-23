@@ -28,7 +28,7 @@ use teamproxy_core::gemini_mcp::relay::{
     self, RelaySessionState, RelayThreadState, BASE_SKILL_NEW, RELAY_AGENT_NAME,
 };
 use teamproxy_core::gemini_mcp::{
-    AccountUsage, BudgetWarningLevel, DisabledModeInfo, GeminiError, QuotaScope, ThreadKind,
+    AccountUsage, BudgetWarningLevel, DisabledModeInfo, GeminiError, QuotaScope, SendLatch, ThreadKind,
     UsagePct, UsageWindow, MAX_IMAGES,
 };
 use teamproxy_testkit::{wait_child, wait_until, wait_until_blocking, within};
@@ -49,9 +49,12 @@ struct Calls {
 }
 
 /// The fake's one "send": the registration check right before it, exactly where the live web
-/// checks it (after any wait), then the count.
-fn send(calls: &Calls, check: &SendCheck) -> Result<(), WebFailure> {
+/// checks it (after any wait), the question's latch, then the count.
+fn send(calls: &Calls, check: &SendCheck, latch: Option<&SendLatch>) -> Result<(), WebFailure> {
     check().map_err(|m| WebFailure::new("disabled", m))?;
+    if latch.is_some_and(|l| !l.launch()) {
+        return Err(WebFailure::new("disabled", "멈춘 작업"));
+    }
     calls.sends.fetch_add(1, Ordering::SeqCst);
     Ok(())
 }
@@ -108,7 +111,8 @@ fn attach_usage(
     acc_ref
 }
 
-/// Prompt `hold` waits for a `release` permit (like a turn waiting for the browser), `approve`
+/// Prompt `hold` waits for a `release` permit (like a turn waiting for the browser), `hold_sent`
+/// waits once its question went out (like a turn waiting for the answer), `approve`
 /// asks the user, `fail` is rate limited, anything else answers at once. With `hold_models`
 /// the model list waits for a permit too.
 struct FakeWeb {
@@ -171,7 +175,7 @@ impl WebBackend for FakeWeb {
             } else {
                 vec![json!({"id": "m-fast", "title": "Fast"}), json!({"id": "m-pro", "title": "Pro"})]
             };
-            let out = send(&calls, &check).map(|()| ModelsReply {
+            let out = send(&calls, &check, None).map(|()| ModelsReply {
                 mode,
                 account: acc_ref,
                 models,
@@ -184,6 +188,7 @@ impl WebBackend for FakeWeb {
     fn ask(
         &self,
         check: SendCheck,
+        latch: SendLatch,
         req: AskRequest,
     ) -> BoxFuture<'_, Result<WebReply, WebFailure>> {
         self.calls.asks.fetch_add(1, Ordering::SeqCst);
@@ -207,7 +212,11 @@ impl WebBackend for FakeWeb {
             }
             let (mode, acc_ref) = fake_account_for(req.account.as_deref());
             let acc_ref = attach_usage(acc_ref, &account_usages);
-            let out = send(&calls, &check).and_then(|()| match req.prompt.as_str() {
+            let sent = send(&calls, &check, Some(&latch));
+            if req.prompt == "hold_sent" {
+                release.acquire().await.unwrap().forget();
+            }
+            let out = sent.and_then(|()| match req.prompt.as_str() {
                 "hold" => Ok(WebReply {
                     mode,
                     account: acc_ref,
@@ -753,20 +762,55 @@ async fn a_question_that_may_have_been_sent_says_not_to_resend_it() {
     assert!(refused["error"].get("maybe_sent").is_none(), "{refused}");
     assert!(refused.get("hint").is_none(), "{refused}");
 
-    // Stopped from outside: nobody can tell, so it says so too.
-    let held = call(&s.service, "gemini_task_start", json!({"prompt": "hold"})).await;
-    let id = structured(&held)["task_id"].clone();
-    let cancelled = call(&s.service, "gemini_task_cancel", json!({"task_id": id})).await;
+    // Stopped from outside: it says so only once the question may have gone out, and says that
+    // nothing was sent only when nothing was and nothing will be.
     let limits = Limits { task_timeout: Duration::from_millis(1), ..Limits::default() };
     let slow = setup_with(true, true, limits);
-    let timed_out =
-        call(&slow.service, "gemini_task_start", json!({"prompt": "hold", "wait_seconds": 25})).await;
-    for (r, kind) in [(&cancelled, "cancelled"), (&timed_out, "timed_out")] {
-        let t = structured(r);
-        assert_eq!(t["error"]["type"], kind);
-        assert_eq!(t["error"]["maybe_sent"], true, "{t}");
-        assert!(t["error"]["message"].as_str().unwrap().contains("이미 Gemini 웹에 전송됐을 수 있습니다"));
+    for (prompt, sends) in [("hold_sent", 1), ("hold", 0)] {
+        let (calls, slow_calls) = (s.calls.clone(), slow.calls.clone());
+        let before = (calls.sends.load(Ordering::SeqCst), slow_calls.sends.load(Ordering::SeqCst));
+        let asks = calls.asks.load(Ordering::SeqCst);
+        let held = call(&s.service, "gemini_task_start", json!({"prompt": prompt})).await;
+        wait_until("the fake web is asked", || {
+            calls.asks.load(Ordering::SeqCst) == asks + 1
+                && calls.sends.load(Ordering::SeqCst) == before.0 + sends
+        })
+        .await;
+        let id = structured(&held)["task_id"].clone();
+        let cancelled = call(&s.service, "gemini_task_cancel", json!({"task_id": id})).await;
+        let timed_out =
+            call(&slow.service, "gemini_task_start", json!({"prompt": prompt, "wait_seconds": 25})).await;
+        assert_eq!(slow_calls.sends.load(Ordering::SeqCst), before.1 + sends, "{prompt}");
+        for (r, kind) in [(&cancelled, "cancelled"), (&timed_out, "timed_out")] {
+            let t = structured(r);
+            assert_eq!(t["error"]["type"], kind);
+            let message = t["error"]["message"].as_str().unwrap();
+            if sends == 1 {
+                assert_eq!(t["error"]["maybe_sent"], true, "{t}");
+                assert!(message.contains("이미 Gemini 웹에 전송됐을 수 있습니다"), "{t}");
+                assert!(t["hint"].as_str().unwrap().contains("다시 보내지 말고"), "{t}");
+            } else {
+                assert!(t["error"].get("maybe_sent").is_none(), "{t}");
+                assert!(message.ends_with("질문은 보내지 않았습니다."), "{t}");
+            }
+        }
     }
+}
+
+/// Cancelled in the very moment before the question goes out: it is not sent any more, so
+/// 「보내지 않았습니다」 stays true.
+#[tokio::test]
+async fn a_task_cancelled_before_its_question_never_sends_it() {
+    let s = setup();
+    let t = call(&s.service, "gemini_task_start", json!({"prompt": "hold"})).await;
+    let id = structured(&t)["task_id"].clone();
+    wait_until("the fake web is asked", || s.calls.asks.load(Ordering::SeqCst) == 1).await;
+    s.release.add_permits(1);
+    let c = call(&s.service, "gemini_task_cancel", json!({"task_id": id})).await;
+    wait_until("the web call is dropped", || s.calls.dropped.load(Ordering::SeqCst) == 1).await;
+    let t = structured(&c);
+    assert!(t["error"]["message"].as_str().unwrap().contains("보내지 않았습니다"), "{t}");
+    assert_eq!(s.calls.sends.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

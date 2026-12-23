@@ -18,7 +18,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use super::backend::{AskRequest, SendCheck, WebBackend, WebFailure, WebReply};
-use teamproxy_core::gemini_mcp::{AccountMode, AccountRef, ThreadKind, TASK_TIMEOUT};
+use teamproxy_core::gemini_mcp::{AccountMode, AccountRef, SendLatch, ThreadKind, TASK_TIMEOUT};
 
 /// Bounds of the job map.
 #[derive(Debug, Clone, Copy)]
@@ -99,6 +99,8 @@ struct Job {
     seq: u64,
     finished: Option<Instant>,
     handle: Option<JoinHandle<()>>,
+    /// Whether the question may have gone out, for a task stopped from outside.
+    latch: SendLatch,
 }
 
 #[derive(Default)]
@@ -182,7 +184,9 @@ impl Jobs {
         let id = format!("{}-{seq}", self.id_prefix);
         let now = now_ms();
         // Spawned while the map is locked: the task's own finish step waits until the job is in.
-        let handle = tokio::spawn(run_job(self.clone(), backend, check, id.clone(), job.clone()));
+        let latch = SendLatch::default();
+        let handle =
+            tokio::spawn(run_job(self.clone(), backend, check, latch.clone(), id.clone(), job.clone()));
         st.jobs.insert(
             id.clone(),
             Job {
@@ -202,6 +206,7 @@ impl Jobs {
                 seq,
                 finished: None,
                 handle: Some(handle),
+                latch,
             },
         );
         Ok(id)
@@ -311,45 +316,58 @@ impl Jobs {
     /// Cancel a running job (aborting its task drops the web call); a finished one is returned
     /// as it is.
     pub fn cancel(&self, id: &str) -> Option<Value> {
-        let handle = self.lock().jobs.get_mut(id)?.handle.take();
+        let (handle, latch) = {
+            let mut st = self.lock();
+            let job = st.jobs.get_mut(id)?;
+            (job.handle.take(), job.latch.clone())
+        };
         if let Some(h) = handle {
             h.abort();
         }
-        self.finish(id, JobStatus::Cancelled, None, Some(WebFailure::stopped("cancelled", "취소했습니다")));
+        self.finish(id, JobStatus::Cancelled, None, Some(WebFailure::stopped("cancelled", "취소했습니다", &latch)));
         self.get(id)
     }
 
     /// stdin closed: refuse new tasks, cancel every running one and wait for their tasks to end.
     pub async fn shutdown(&self) {
-        let running: Vec<(String, Option<JoinHandle<()>>)> = {
+        let running: Vec<(String, Option<JoinHandle<()>>, SendLatch)> = {
             let mut st = self.lock();
             st.closed = true;
             st.jobs
                 .iter_mut()
                 .filter(|(_, j)| j.status == JobStatus::Running)
-                .map(|(id, j)| (id.clone(), j.handle.take()))
+                .map(|(id, j)| (id.clone(), j.handle.take(), j.latch.clone()))
                 .collect()
         };
-        for (_, h) in &running {
+        for (_, h, _) in &running {
             if let Some(h) = h {
                 h.abort();
             }
         }
-        for (id, h) in running {
+        for (id, h, latch) in running {
             if let Some(h) = h {
                 let _ = h.await;
             }
-            self.finish(&id, JobStatus::Cancelled, None, Some(WebFailure::stopped("cancelled", "MCP 연결이 끝나 취소했습니다")));
+            let stopped = WebFailure::stopped("cancelled", "MCP 연결이 끝나 취소했습니다", &latch);
+            self.finish(&id, JobStatus::Cancelled, None, Some(stopped));
         }
     }
 }
 
-async fn run_job(jobs: Jobs, backend: Arc<dyn WebBackend>, check: SendCheck, id: String, job: StartJob) {
+async fn run_job(
+    jobs: Jobs,
+    backend: Arc<dyn WebBackend>,
+    check: SendCheck,
+    latch: SendLatch,
+    id: String,
+    job: StartJob,
+) {
     let timeout = jobs.limits.task_timeout;
     let asked = tokio::time::timeout(
         timeout,
         backend.ask(
             check,
+            latch.clone(),
             AskRequest {
                 account: job.account,
                 model: job.model,
@@ -372,6 +390,7 @@ async fn run_job(jobs: Jobs, backend: Arc<dyn WebBackend>, check: SendCheck, id:
             Some(WebFailure::stopped(
                 "timed_out",
                 &format!("{}초 안에 끝나지 않아 멈췄습니다", timeout.as_secs()),
+                &latch,
             )),
         ),
     }

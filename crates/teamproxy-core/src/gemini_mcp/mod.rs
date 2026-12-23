@@ -36,7 +36,7 @@ pub use accounts::{
     AccountHealth, AccountMode, AccountModelSummary, AccountPublicView, AccountRef,
     AccountsRegistry, GeminiWebAccount,
 };
-pub use ego::{EgoProfile, RawUsageResult, RunGate, UsageFetchSpec};
+pub use ego::{EgoProfile, RawUsageResult, RunGate, SendLatch, UsageFetchSpec};
 pub use error::GeminiError;
 pub use images::{ValidatedImage, MAX_IMAGES, MAX_IMAGE_BYTES};
 pub use protocol::{Effort, ThreadContinuation, UploadedAttachment, WebModel};

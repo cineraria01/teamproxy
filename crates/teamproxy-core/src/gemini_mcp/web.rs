@@ -14,7 +14,7 @@ use super::accounts::{
     AccountsRegistry, GeminiWebAccount,
 };
 use super::ego::{
-    EgoTransport, RawUsageResult, RunGate, SendFailure, UploadRequest, UsageFetchSpec, WebMethod, WebRequest,
+    EgoTransport, RawUsageResult, RunGate, SendFailure, SendLatch, UploadRequest, UsageFetchSpec, WebMethod, WebRequest,
     WebResponse, SPACE_NAME, UPLOAD_TIMEOUT, USAGE_TIMEOUT,
 };
 use super::error::GeminiError;
@@ -31,7 +31,7 @@ use super::stream::{
 };
 use super::usage::{
     format_quota_reached_ko, parse_usage_query_response, parse_vxubxb_response, AccountUsage,
-    QuotaScope, UnresolvedLimitSignal, EXECUTE_QUERY_SUFFIX,
+    LimitReach, QuotaScope, UnresolvedLimitSignal, EXECUTE_QUERY_SUFFIX,
 };
 
 /// Bound on each control request (page, model list, XSRF token).
@@ -627,6 +627,41 @@ fn account_requested_mode_category<'a>(
     None
 }
 
+/// After a limit error that records no block of the whole account: when the next pre-send check
+/// holds this very request back by the measured usage alone, returns until when; otherwise marks
+/// the account so that auto-selection tries it after the healthy ones. A cause that concerns the
+/// whole account beyond the held mode is marked too.
+fn hold_back_limited(
+    usage: &mut AccountUsage,
+    reach: Option<LimitReach>,
+    asked: AskedMode<'_>,
+    query_ok: bool,
+    mode_quota_ok: bool,
+    now_ms: i64,
+) -> Option<i64> {
+    let held = usage.active_pre_send_limit(asked.mode, asked.category, asked.effort, now_ms);
+    let signal = match (&held, reach) {
+        (Some(_), Some(LimitReach::Account(_))) => None,
+        (Some(_), _) => UnresolvedLimitSignal::account_wide_from_same_run(usage, query_ok),
+        (None, reach) => Some(
+            match (
+                UnresolvedLimitSignal::from_same_run(usage, query_ok, mode_quota_ok, asked.mode),
+                reach,
+            ) {
+                // The limit is a lock on the other host.
+                (UnresolvedLimitSignal::Unknown, Some(LimitReach::Mode(category))) => {
+                    UnresolvedLimitSignal::Mode(category)
+                }
+                (signal, _) => signal,
+            },
+        ),
+    };
+    if let Some(signal) = signal {
+        usage.mark_unresolved_limit(signal, now_ms);
+    }
+    held.and_then(|(_, until)| until)
+}
+
 fn check_account_pre_send_quota(
     acc: &GeminiWebAccount,
     requested_model: Option<&str>,
@@ -889,6 +924,13 @@ impl GeminiWeb {
     /// the turn's answer and the read-only usage reads right after it in that same run.
     pub fn with_gate(mut self, gate: RunGate) -> Self {
         self.transport = self.transport.gate(Some(gate));
+        self
+    }
+
+    /// Tell `latch` right before the browser run that carries a question; once it was stopped,
+    /// that run is not started ([`SendLatch`]).
+    pub fn with_send_latch(mut self, latch: SendLatch) -> Self {
+        self.transport = self.transport.send_latch(latch);
         self
     }
 
@@ -1441,40 +1483,17 @@ impl GeminiWeb {
                     }
                     None => (prev_usage.cloned().unwrap_or_default(), false, false),
                 };
-                let stated_reset = reset_at_ms.filter(|&t| t > now);
-                let mut resolved_reset =
-                    stated_reset.or_else(|| usage.resolve_reset_at_ms(scope, now));
-                if let Some(ts) = stated_reset.or_else(|| usage.account_reset_at_ms(now)) {
-                    usage.record_quota_hit_at(scope, Some(ts), now);
+                let reach = usage.limit_reach(scope, reset_at_ms, now);
+                let mut resolved_reset = reset_at_ms
+                    .filter(|&t| t > now)
+                    .or_else(|| usage.resolve_reset_at_ms(scope, now));
+                if let Some(LimitReach::Account(until)) = reach {
+                    usage.record_quota_hit_at(scope, Some(until), now);
                 } else {
                     // At most single modes are locked: never block the whole account for them.
                     usage.clear_quota_hit();
-                    let held =
-                        usage.active_pre_send_limit(mode, asked.category, asked.effort, now);
-                    let signal = match held {
-                        // The next pre-send check holds this very request back until then.
-                        Some((_, mode_reset)) => {
-                            resolved_reset = resolved_reset.or(mode_reset);
-                            UnresolvedLimitSignal::account_wide_from_same_run(&usage, query_ok)
-                        }
-                        None => Some(
-                            match UnresolvedLimitSignal::from_same_run(
-                                &usage,
-                                query_ok,
-                                mode_quota_ok,
-                                mode,
-                            ) {
-                                // The reset time came from a lock on the other host.
-                                UnresolvedLimitSignal::Unknown => usage
-                                    .locked_mode_with_reset(resolved_reset)
-                                    .map_or(UnresolvedLimitSignal::Unknown, UnresolvedLimitSignal::Mode),
-                                signal => signal,
-                            },
-                        ),
-                    };
-                    if let Some(signal) = signal {
-                        usage.mark_unresolved_limit(signal, now);
-                    }
+                    let held = hold_back_limited(&mut usage, reach, asked, query_ok, mode_quota_ok, now);
+                    resolved_reset = resolved_reset.or(held);
                 }
                 let reason = format_quota_reached_ko(scope, resolved_reset, now);
                 if let Some(acc) = account.as_mut() {
@@ -1522,26 +1541,18 @@ impl GeminiWeb {
                     };
                     // HTTP 429 is a transient rate limit: never record a synthetic pre-send
                     // `quota_limited_until_ms` block; only real exhaustion signals in `usage`
-                    // carry a reset timestamp. Without one, the account is only moved behind
-                    // the healthy ones (unresolved-limit mark).
-                    let resolved_reset = usage.resolve_reset_at_ms(QuotaScope::Query, now);
+                    // hold the next request back. Without one that does, the account is only
+                    // moved behind the healthy ones (unresolved-limit mark).
+                    let reach = usage.limit_reach(QuotaScope::Query, None, now);
+                    let held = hold_back_limited(&mut usage, reach, asked, query_ok, mode_quota_ok, now);
+                    let resolved_reset =
+                        usage.resolve_reset_at_ms(QuotaScope::Query, now).or(held);
                     let reason = match resolved_reset {
                         Some(ts) => format_quota_reached_ko(QuotaScope::Query, Some(ts), now),
                         None => "요청 한도(429)".to_string(),
                     };
-                    if resolved_reset.is_none() {
-                        usage.mark_unresolved_limit(
-                            UnresolvedLimitSignal::from_same_run(
-                                &usage,
-                                query_ok,
-                                mode_quota_ok,
-                                mode,
-                            ),
-                            now,
-                        );
-                    }
                     if let Some(path) = &self.accounts_path {
-                        if raw_usage.is_some() || resolved_reset.is_none() {
+                        if raw_usage.is_some() || usage.unresolved_limit_at_ms == Some(now) {
                             AccountsRegistry::record_usage_update_at(
                                 path,
                                 accounts::AccountUsageUpdate {
@@ -3254,7 +3265,11 @@ mod tests {
             ("multiPostSendQuota1037", "quota_exhausted", false),
             ("multiPostSendOverload1088", "overloaded", false),
             ("multiPostSendSpaceInUse", "needs_user", false),
+            ("multiPreRequestTimeout", "timed_out", false),
+            ("multiPreRequestHandedOff", "needs_user", false),
             ("multiPreSend429", "rate_limited", false),
+            // No proof either way.
+            ("multiPostSendError", "needs_user", true),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let reg_path = seed_multi_registry(dir.path());
@@ -3299,6 +3314,46 @@ mod tests {
         .unwrap_err();
         assert_eq!((err.error.kind(), err.maybe_sent), ("disabled", false));
         assert_eq!(fake.records().len(), 2, "page and xsrf only");
+    }
+
+    /// Whoever stops a task from outside learns exactly whether its question may have gone out:
+    /// stopped before the question's own run, that run never starts.
+    #[tokio::test]
+    async fn a_task_stopped_before_its_question_never_sends_it() {
+        for stop_before_question in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let reg_path = seed_multi_registry(dir.path());
+            let fake = Fake::new("multiOk");
+            let latch = SendLatch::default();
+            let stopper = latch.clone();
+            let runs = std::sync::atomic::AtomicUsize::new(0);
+            let web = GeminiWeb::with_transport(fake.transport.clone())
+                .with_accounts_path(reg_path)
+                .with_send_latch(latch.clone())
+                .with_gate(RunGate::new(move || {
+                    // Page, XSRF token, then the question.
+                    let run = runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if stop_before_question && run == 2 {
+                        assert!(!stopper.stop(), "nothing went out yet");
+                    }
+                    Ok(())
+                }));
+            let asked = within(
+                "stopped task",
+                web.ask_with_account_detailed(Some("Profile A"), None, "질문", Effort::Auto),
+            )
+            .await;
+            let sent = subscription_requests(&fake.records()).len();
+            if stop_before_question {
+                let err = asked.unwrap_err();
+                assert_eq!((err.error.kind(), err.maybe_sent, sent), ("disabled", false, 0));
+                assert!(!latch.stop(), "still certain when asked again");
+            } else {
+                asked.unwrap();
+                assert_eq!(sent, 1);
+                assert!(latch.stop(), "it may have been sent");
+            }
+        }
     }
 
     #[tokio::test]

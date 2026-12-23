@@ -334,6 +334,15 @@ impl UnresolvedLimitSignal {
     }
 }
 
+/// What a quota limit covers ([`AccountUsage::limit_reach`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LimitReach {
+    /// The whole account, until this time.
+    Account(i64),
+    /// Only this locked mode category.
+    Mode(String),
+}
+
 /// Parsed output of `UsagePageQuery`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -928,19 +937,62 @@ impl AccountUsage {
         }
     }
 
-    /// Category of the locked mode that refills at `reset_at_ms`.
-    pub fn locked_mode_with_reset(&self, reset_at_ms: Option<i64>) -> Option<String> {
-        reset_at_ms?;
+    /// What a quota limit on this account covers — the one place that tells the whole account from
+    /// a single locked mode, for a limit just hit and for a recorded one read back
+    /// ([`Self::settle_recorded_limit`]).
+    ///
+    /// `ends_at_ms` is the time the web (or the record) gave, if any. A time at which only a
+    /// locked mode refills is that mode's; any other is the whole account's. Without one, the
+    /// account's own used-up windows or spent budget come first, then a locked mode of `scope`'s
+    /// host. `None` = nothing tells.
+    pub fn limit_reach(
+        &self,
+        scope: QuotaScope,
+        ends_at_ms: Option<i64>,
+        now_ms: i64,
+    ) -> Option<LimitReach> {
+        let stated = ends_at_ms.filter(|&t| t > now_ms);
+        let mode = stated
+            .or_else(|| self.resolve_reset_at_ms(scope, now_ms))
+            .and_then(|t| self.locked_mode_ending_at(t, now_ms));
+        match (stated, mode) {
+            (Some(until), None) => Some(LimitReach::Account(until)),
+            (_, mode) => {
+                let account = self.account_resets(now_ms).max();
+                account.map(LimitReach::Account).or(mode.map(LimitReach::Mode))
+            }
+        }
+    }
+
+    /// Category of the locked mode a limit ending at `at_ms` belongs to; `None` when the account
+    /// itself is used up until then.
+    fn locked_mode_ending_at(&self, at_ms: i64, now_ms: i64) -> Option<String> {
+        if self.account_resets(now_ms).any(|t| t == at_ms) {
+            return None;
+        }
         self.disabled_modes
             .iter()
-            .find(|m| m.refill_at_ms.or(self.refill_at_ms) == reset_at_ms)
+            .find(|m| m.refill_at_ms.or(self.refill_at_ms) == Some(at_ms))
+            .or_else(|| self.disabled_modes.first().filter(|_| self.refill_at_ms == Some(at_ms)))
             .map(|m| m.mode_category.clone())
     }
 
-    /// The future time until which the whole account is used up: a 100% 5-hour / weekly window,
-    /// or the spent budget (the last of them). `None` when at most single modes are locked —
-    /// those hold back only their own mode ([`Self::active_pre_send_limit`]).
-    pub fn account_reset_at_ms(&self, now_ms: i64) -> Option<i64> {
+    /// Drop a recorded whole-account limit that [`Self::limit_reach`] tells is one locked mode's
+    /// (2.0.45 recorded those too): the mode check alone holds that mode back.
+    pub fn settle_recorded_limit(&mut self, now_ms: i64) {
+        let Some(until) = self.quota_limited_until_ms.filter(|&t| t > now_ms) else {
+            return;
+        };
+        let scope = self.quota_limited_scope.unwrap_or(QuotaScope::Query);
+        if let Some(LimitReach::Mode(_)) = self.limit_reach(scope, Some(until), now_ms) {
+            self.clear_quota_hit();
+        }
+    }
+
+    /// The future times until which the whole account is used up: 100% 5-hour / weekly windows
+    /// and the spent budget. Empty when at most single modes are locked — those hold back only
+    /// their own mode ([`Self::active_pre_send_limit`]).
+    fn account_resets(&self, now_ms: i64) -> impl Iterator<Item = i64> {
         let used_up = |w: &Option<UsageWindow>| {
             w.as_ref()
                 .filter(|w| w.percent_used.is_exhausted())
@@ -953,8 +1005,7 @@ impl AccountUsage {
         [used_up(&self.five_hour), used_up(&self.weekly), budget]
             .into_iter()
             .flatten()
-            .filter(|&t| t > now_ms)
-            .max()
+            .filter(move |&t| t > now_ms)
     }
 
     /// Check whether this account is currently known to be quota-limited before sending a turn.

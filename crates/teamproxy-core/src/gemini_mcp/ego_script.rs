@@ -22,7 +22,8 @@
 //!   already present) — or standalone `op: "readUsage"`, or one fixed image upload (`op: "upload"`,
 //!   `POST https://push.clients6.google.com/upload/`, `mode: cors`, `credentials: include`,
 //!   `redirect: error`), and prints a single result line — the status, body, fixed landed page
-//!   path and optional usage payload only (no headers, no URL, no cookie);
+//!   path and optional usage payload only (no headers, no URL, no cookie), or why it stopped, with
+//!   `notSent: true` when the request had not gone out;
 //! - on an interactive call that finds Gemini signed out, hands the space to the user so they
 //!   sign in themselves in the visible EGO window.
 //!
@@ -43,6 +44,13 @@ const ISLANDS_ASSET_PREFIX = "https://www.gstatic.com/bg3/boq-bard-web/islands/a
 const EXECUTE_QUERY_SUFFIX = "/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery";
 const SPACE = "TeamProxy Gemini";
 const PAGES = ["/agent", "/app"];
+
+// Set right before the input's own request goes out: a result without it says `notSent`.
+let requested = false;
+const request = (page, url, options) => {
+  requested = true;
+  return page.fetch(url, options);
+};
 
 const emit = (result, nonce) =>
   console.log("\n" + MARK_PREFIX + String(nonce || "") + " " + JSON.stringify(result));
@@ -547,7 +555,7 @@ async function run(input) {
     }
     let response;
     try {
-      response = await page.fetch(UPLOAD_URL, {
+      response = await request(page, UPLOAD_URL, {
         method: "POST",
         headers: input.headers,
         body: input.body,
@@ -594,7 +602,7 @@ async function run(input) {
     const targetPath = isAppPath(pathOf(cur)) ? "/app" : "/agent";
     let response;
     try {
-      response = await page.fetch(targetPath, options);
+      response = await request(page, targetPath, options);
     } catch (e) {
       const f = failure(e);
       if (f.kind !== "error") return f;
@@ -620,7 +628,7 @@ async function run(input) {
   }
   let response;
   try {
-    response = await page.fetch(input.path, options);
+    response = await request(page, input.path, options);
   } catch (e) {
     const f = failure(e);
     if (f.kind !== "error") return f;
@@ -652,5 +660,6 @@ try {
 } catch (e) {
   result = failure(e);
 }
+if (!requested) result.notSent = true;
 emit(result, nonce);
 "#;

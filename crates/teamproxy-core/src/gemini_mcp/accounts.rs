@@ -445,7 +445,8 @@ pub struct ScannedAccount {
 impl AccountsRegistry {
     /// Read the registry at `path`. `Ok(None)` = no file; an empty file reads as an empty
     /// registry; symlinks, broken JSON, non-object roots, and empty/duplicate `profileId`s fail
-    /// with a Korean error and are never overwritten.
+    /// with a Korean error and are never overwritten. Recorded limits are judged again
+    /// ([`AccountUsage::settle_recorded_limit`]).
     pub fn read(path: &Path) -> Result<Option<Self>> {
         match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -479,6 +480,10 @@ impl AccountsRegistry {
             reg.version = default_version();
         }
         reg.normalize_priorities();
+        let now = crate::config::now_ms();
+        for usage in reg.accounts.iter_mut().filter_map(|a| a.usage.as_mut()) {
+            usage.settle_recorded_limit(now);
+        }
         Ok(Some(reg))
     }
 

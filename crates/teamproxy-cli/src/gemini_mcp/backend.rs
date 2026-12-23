@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use teamproxy_core::gemini_mcp::registration::{self, Registration};
 use teamproxy_core::gemini_mcp::{
-    AccountMode, AccountPublicView, AccountRef, ThreadKind, MAYBE_SENT_NOTE,
+    AccountMode, AccountPublicView, AccountRef, SendLatch, ThreadKind, MAYBE_SENT_NOTE,
 };
 
 /// A boxed `Send` future (the backend trait stays object safe without extra crates).
@@ -44,9 +44,11 @@ impl WebFailure {
         }
     }
 
-    /// A call stopped from outside, which cannot tell whether the question had already gone out.
-    pub fn stopped(kind: &str, message: &str) -> Self {
-        Self::new(kind, format!("{message}. {MAYBE_SENT_NOTE}")).maybe_sent(true)
+    /// A call stopped from outside: `latch` tells whether its question may already have gone out.
+    pub fn stopped(kind: &str, message: &str, latch: &SendLatch) -> Self {
+        let maybe_sent = latch.stop();
+        let note = if maybe_sent { MAYBE_SENT_NOTE } else { "질문은 보내지 않았습니다." };
+        Self::new(kind, format!("{message}. {note}")).maybe_sent(maybe_sent)
     }
 
     pub fn maybe_sent(mut self, maybe_sent: bool) -> Self {
@@ -120,9 +122,12 @@ pub trait WebBackend: Send + Sync + 'static {
         account: Option<String>,
     ) -> BoxFuture<'_, Result<ModelsReply, WebFailure>>;
     /// Ask once. `effort`, `conversation_key`, and `images` were validated by the tool layer.
+    /// The question goes out only after `latch.launch()` returned `true`: a task stopped from
+    /// outside tells by it whether the question may have been sent.
     fn ask(
         &self,
         check: SendCheck,
+        latch: SendLatch,
         req: AskRequest,
     ) -> BoxFuture<'_, Result<WebReply, WebFailure>>;
 }

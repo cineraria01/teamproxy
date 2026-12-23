@@ -46,7 +46,7 @@ use teamproxy_core::gemini_mcp::relay;
 use teamproxy_core::gemini_mcp::{
     format_usage_summary_ko, refresh_ego_usage, scan_ego_accounts, AccountPublicView,
     AccountUsageOutcome, AccountsRegistry, Effort, GeminiError, GeminiWeb, GeminiWebAccount,
-    RelaySessionState, RunGate, TurnRequest, UsageRefreshResult, WebModel,
+    RelaySessionState, RunGate, SendLatch, TurnRequest, UsageRefreshResult, WebModel,
 };
 
 // ── The real web ─────────────────────────────────────────────────────────
@@ -104,6 +104,7 @@ impl WebBackend for LiveWeb {
     fn ask(
         &self,
         check: SendCheck,
+        latch: SendLatch,
         req: AskRequest,
     ) -> BoxFuture<'_, Result<WebReply, WebFailure>> {
         // Capture the task deadline synchronously before the caller's outer `TASK_TIMEOUT` starts
@@ -115,7 +116,9 @@ impl WebBackend for LiveWeb {
                 Some(e) => Effort::parse(e).map_err(|e| failure(&e))?,
                 None => Effort::default(),
             };
-            let web = gated_web(check)?.with_task_deadline(task_deadline);
+            let web = gated_web(check)?
+                .with_send_latch(latch)
+                .with_task_deadline(task_deadline);
             let image_paths: Vec<PathBuf> = req.images.iter().map(PathBuf::from).collect();
             let turn_req = TurnRequest {
                 account: req.account.as_deref(),

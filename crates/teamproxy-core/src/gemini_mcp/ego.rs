@@ -72,6 +72,7 @@ const FETCH_BLOCKED: &str =
     "Gemini 요청이 막혔습니다(로그인 페이지나 다른 페이지로 이동했거나 연결이 끊겼을 수 있습니다). TeamProxy 앱의 「EGO 연결 확인」으로 로그인 상태를 확인하세요.";
 const NO_RESULT: &str = "EGO 브라우저에서 결과를 받지 못했습니다. EGO 앱이 실행 중인지 확인하세요.";
 const NOT_ALLOWED: &str = "EGO 연결이 허용하지 않는 요청입니다.";
+const STOPPED_BEFORE_SENDING: &str = "작업이 멈춰 질문을 보내지 않았습니다.";
 const RUN_LOCK_FAILED: &str = "EGO 실행 순서 잠금(설정 폴더의 teamproxy/locks/gemini-ego.lock)을 열지 못해 요청하지 않았습니다. 그 폴더와 파일이 심볼릭 링크가 아닌지, 쓸 수 있는지 확인하세요.";
 
 /// One browser profile reported by EGO's `profiles()`.
@@ -237,6 +238,46 @@ pub(crate) struct SendFailure {
     pub(crate) maybe_sent: bool,
 }
 
+/// Whether a task's question may have gone out, shared with whoever can stop that task from
+/// outside. The run that carries the question starts only through [`Self::launch`], so
+/// [`Self::stop`] is exact even while the task is just about to start it.
+#[derive(Debug, Clone, Default)]
+pub struct SendLatch(std::sync::Arc<std::sync::Mutex<LatchState>>);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum LatchState {
+    #[default]
+    Unsent,
+    Launched,
+    /// Stopped before anything was launched: nothing may be sent any more.
+    Stopped,
+}
+
+impl SendLatch {
+    fn state(&self) -> std::sync::MutexGuard<'_, LatchState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Asked right before the question may go out; `false` = the task was stopped, do not send.
+    pub fn launch(&self) -> bool {
+        let mut state = self.state();
+        if *state == LatchState::Unsent {
+            *state = LatchState::Launched;
+        }
+        *state == LatchState::Launched
+    }
+
+    /// Stop the task: `true` = the question may already have been sent, `false` = it was not and
+    /// will not be.
+    pub fn stop(&self) -> bool {
+        let mut state = self.state();
+        if *state == LatchState::Unsent {
+            *state = LatchState::Stopped;
+        }
+        *state == LatchState::Launched
+    }
+}
+
 /// The caller's ON/OFF check, asked right before every browser run (after this process's
 /// one-at-a-time turn is held), so a switch turned off while a call waited stops it before
 /// that run sends anything. It is not asked again inside a run: the read-only usage reads that
@@ -276,6 +317,8 @@ pub struct EgoTransport {
     gate: Option<RunGate>,
     /// Asked at the same moment as `gate`: whether the account of this turn is still on.
     account_gate: Option<RunGate>,
+    /// Told right before the run that carries the question ([`Self::send_with_after_usage`]).
+    send_latch: SendLatch,
     /// The user pressed 「EGO 연결 확인」: a space whose control is with the user may be taken
     /// back, and a signed-out Gemini is handed to the user to sign in.
     interactive: bool,
@@ -378,6 +421,15 @@ struct EgoInput<'a> {
 
 /// The script's one result line.
 #[derive(Deserialize)]
+struct EgoLine {
+    #[serde(flatten)]
+    result: EgoResult,
+    /// The script stopped before the input's own request went out.
+    #[serde(default, rename = "notSent")]
+    not_sent: bool,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum EgoResult {
     Ok {
@@ -425,6 +477,7 @@ impl EgoTransport {
             bin,
             gate: None,
             account_gate: None,
+            send_latch: SendLatch::default(),
             interactive: false,
             space_name: SPACE_NAME.to_string(),
             profile_id: None,
@@ -485,6 +538,12 @@ impl EgoTransport {
     /// Ask `gate` too right before every run (the account being turned off meanwhile).
     pub(crate) fn account_gate(mut self, gate: Option<RunGate>) -> Self {
         self.account_gate = gate;
+        self
+    }
+
+    /// Tell `latch` right before the question's own run; once stopped, that run is not started.
+    pub(crate) fn send_latch(mut self, latch: SendLatch) -> Self {
+        self.send_latch = latch;
         self
     }
 
@@ -678,11 +737,13 @@ impl EgoTransport {
             nav_timeout_ms: millis(self.nav_timeout),
             after_usage: after_usage.map(EgoUsageSpec::from_spec),
         };
-        let mut launched = false;
+        // Only the question's own run is followed by a usage reading.
+        let latch = after_usage.map(|_| &self.send_latch);
+        let mut maybe_sent = false;
         // Boxed: the run's future is large and a turn nests it deeply.
-        let result = Box::pin(self.run_reporting(&input, run_limit, &mut launched))
+        let result = Box::pin(self.run_reporting(&input, run_limit, latch, &mut maybe_sent))
             .await
-            .map_err(|error| SendFailure { error, maybe_sent: launched })?;
+            .map_err(|error| SendFailure { error, maybe_sent })?;
         match result {
             // The user pressed the button and the page shows Gemini signed out: the user signs
             // in themselves in the EGO window.
@@ -705,14 +766,7 @@ impl EgoTransport {
                 landed_path,
                 usage: if after_usage.is_some() { usage } else { None },
             }),
-            other => Err(SendFailure {
-                // Every other result is only given before the request leaves the page.
-                maybe_sent: matches!(
-                    other,
-                    EgoResult::FetchFailed | EgoResult::Timeout | EgoResult::HandedOff
-                ),
-                error: self.judge(other),
-            }),
+            other => Err(SendFailure { error: self.judge(other), maybe_sent }),
         }
     }
 
@@ -826,15 +880,18 @@ impl EgoTransport {
 
     /// One bounded `ego-browser nodejs` run of the fixed script; the result line only.
     async fn run(&self, input: &EgoInput<'_>, limit: Duration) -> Result<EgoResult, GeminiError> {
-        Box::pin(self.run_reporting(input, limit, &mut false)).await
+        Box::pin(self.run_reporting(input, limit, None, &mut false)).await
     }
 
-    /// [`Self::run`], setting `launched` once `ego-browser` was started (the script may have run).
+    /// [`Self::run`], telling `latch` right before `ego-browser` is started. `maybe_sent` is set
+    /// from then on (the script may have run) and taken back only by a result line that says the
+    /// request had not gone out.
     async fn run_reporting(
         &self,
         input: &EgoInput<'_>,
         limit: Duration,
-        launched: &mut bool,
+        latch: Option<&SendLatch>,
+        maybe_sent: &mut bool,
     ) -> Result<EgoResult, GeminiError> {
         let (script, expected_mark) = build_script(input)?;
         let remaining_slack = |deadline: std::time::Instant| -> Option<Duration> {
@@ -907,11 +964,14 @@ impl EgoTransport {
         }
         teamproxy_platform::configure_isolated_process_group(cmd.as_std_mut());
         teamproxy_platform::configure_hidden_tokio_command(&mut cmd);
+        if latch.is_some_and(|l| !l.launch()) {
+            return Err(GeminiError::Disabled(STOPPED_BEFORE_SENDING.into()));
+        }
         let child = cmd.spawn().map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => GeminiError::EgoUnavailable,
             _ => GeminiError::NeedsUser(NO_RESULT.into()),
         })?;
-        *launched = true;
+        *maybe_sent = true;
         let mut guard = ChildTreeGuard::new(child);
         let stdin = guard.child.stdin.take();
         let mut stdout = guard.child.stdout.take();
@@ -971,7 +1031,8 @@ impl EgoTransport {
             }
         };
         match tokio::time::timeout(limit, io).await {
-            Ok(Ok(Some(result))) => {
+            Ok(Ok(Some(EgoLine { result, not_sent }))) => {
+                *maybe_sent = !not_sent;
                 let reap_grace = Duration::from_secs(2).min(self.start_slack);
                 let reaped = tokio::time::timeout(reap_grace, guard.child.wait()).await.is_ok();
                 let pipes_closed = reaped
@@ -1079,7 +1140,7 @@ async fn read_stream_until_result<R: tokio::io::AsyncRead + Unpin>(
     stream: &mut Option<R>,
     cap: u64,
     expected_mark: &str,
-) -> Result<Option<EgoResult>, GeminiError> {
+) -> Result<Option<EgoLine>, GeminiError> {
     let Some(reader) = stream.as_mut() else {
         return Ok(None);
     };
@@ -1147,7 +1208,7 @@ async fn stream_at_eof_briefly<R: tokio::io::AsyncRead + Unpin>(stream: Option<&
     .unwrap_or(false)
 }
 
-fn parse_result_line(line: &[u8], expected_mark: &str) -> Option<EgoResult> {
+fn parse_result_line(line: &[u8], expected_mark: &str) -> Option<EgoLine> {
     let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
     let text = String::from_utf8_lossy(trimmed);
     let payload = text.strip_prefix(expected_mark)?;
@@ -1818,22 +1879,50 @@ pub(crate) mod fake {
                     }
                     "multiPostSendQuota1037ProLocked"
                     | "multiPostSendQuota1037ProLockedAgentHost"
-                    | "multiPostSendQuota1037ProLockedChatHost" => {
+                    | "multiPostSendQuota1037ProLockedChatHost"
+                    | "multiPostSend429ProLocked"
+                    | "multiPostSend429ProLockedAgentHost"
+                    | "multiPostSend429ProLockedChatHost" => {
                         let hosts: &[i64] = match scenario {
                             s if s.ends_with("AgentHost") => &[2],
                             s if s.ends_with("ChatHost") => &[1],
                             _ => &[1, 2],
                         };
+                        let (status, body) = if scenario.contains("429") {
+                            (429, String::new())
+                        } else {
+                            (200, format!("[{}]", json!({"errors":[{"code":1037}]})))
+                        };
                         return Some(ok_turn(
-                            200,
-                            format!("[{}]", json!({"errors":[{"code":1037}]})),
+                            status,
+                            body,
                             has_after_usage.then(|| usage_locked_pro_json(hosts)),
                         ));
+                    }
+                    "multiPostSend429Exhausted" => {
+                        return Some(ok_turn(
+                            429,
+                            String::new(),
+                            has_after_usage.then(usage_exhausted_json),
+                        ));
+                    }
+                    // Ended while the page was still being opened: the script says so.
+                    "multiPreRequestTimeout" => {
+                        return Some(json!({"kind": "timeout", "notSent": true}));
+                    }
+                    "multiPreRequestHandedOff" => {
+                        return Some(json!({"kind": "handedOff", "notSent": true}));
+                    }
+                    // Handing the space over failed after the request: no word that it was not sent.
+                    "multiPostSendError" => {
+                        return Some(json!({"kind": "error", "code": "EGO_PAGE_UNRESPONSIVE"}));
                     }
                     "multiPostSendFetchFailed" => return Some(json!({"kind": "fetchFailed"})),
                     "multiPostSendTimeout" => return Some(json!({"kind": "timeout"})),
                     "multiPostSendNoResult" => return None,
-                    "multiPostSendSpaceInUse" => return Some(json!({"kind": "spaceInUse"})),
+                    "multiPostSendSpaceInUse" => {
+                        return Some(json!({"kind": "spaceInUse", "notSent": true}));
+                    }
                     "multiPostSendCutOff" => {
                         return Some(ok(200, format!("[{}", turn_frame("STREAMING", "중간")), page_path));
                     }
@@ -2638,6 +2727,13 @@ mod tests {
         ] {
             assert!(s.contains(required), "{required}");
         }
+        // `notSent` is proof only if every request of the input's own goes out through `request`.
+        assert!(s.contains("requested = true;\n  return page.fetch(url, options);"));
+        assert!(s.contains("if (!requested) result.notSent = true;"));
+        assert_eq!(s.matches("notSent").count(), 2, "set in one place");
+        assert_eq!(s.matches("requested = ").count(), 2, "never taken back");
+        let own_requests = s.matches("response = await ").count();
+        assert_eq!((own_requests, s.matches("response = await request(page, ").count()), (3, 3));
         for banned in [
             ".cdp(",
             "evaluate(",
