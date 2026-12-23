@@ -266,27 +266,32 @@ pub struct OwnershipFacts<'a> {
     pub server_pid: Option<u32>,
     /// Measured supervision of the running verified server (`.server.json` or live env fallback).
     pub server_supervision: Option<ServerSupervision>,
-    /// `true` when `server_pid` is a descendant of the running OS service's PID (a hand-written
-    /// unit that starts the server through a shell wrapper).
-    pub server_descends_from_service: bool,
+    /// Whether `server_pid` runs in the OS service's process tree: it is the running service's PID
+    /// or a descendant of it (a hand-written unit that starts the server through a shell wrapper),
+    /// or it runs under the scripts of a Windows task, which reports no PID. `None` when the OS
+    /// cannot tell.
+    pub server_descends_from_service: Option<bool>,
     /// `true` when `server_pid` is a descendant of a running legacy service's PID
     /// (e.g. a shell wrapper launched by launchd).
     pub server_descends_from_legacy: bool,
 }
 
 /// Whether the OS service started the server that runs now — being registered is not enough: a
-/// daemon may hold the port while the service keeps failing on it. The service is installed and
-/// running, and its pid is the verified server's (or that server's ancestor); where the OS reports
-/// no service pid, when the service runs this config (`owns_config`) and the server was not
-/// recorded as a daemon of our own.
+/// daemon may hold the port while the service keeps failing on it. The server runs in the service's
+/// process tree, even when the service itself reads "not running" (an ended Windows task leaves
+/// its script loop up); or the running service's pid is the server's. Where the OS tells neither,
+/// when the running service runs this config (`owns_config`) and the server was not recorded as a
+/// daemon of our own.
 pub fn service_owns_server(facts: &OwnershipFacts<'_>) -> bool {
-    let Some(service) = facts.service.filter(|s| s.installed && s.running) else {
+    let Some(service) = facts.service.filter(|s| s.installed) else {
         return false;
     };
-    match (service.pid, facts.server_pid) {
-        (Some(svc), Some(srv)) => svc == srv || facts.server_descends_from_service,
-        (Some(_), None) => false,
-        (None, _) => facts.owns_config && facts.server_supervision != Some(ServerSupervision::DaemonChild),
+    match (facts.server_descends_from_service, service.pid) {
+        (Some(true), _) => true,
+        _ if !service.running => false,
+        (_, Some(svc)) => facts.server_pid == Some(svc),
+        (Some(false), None) => false,
+        (None, None) => facts.owns_config && facts.server_supervision != Some(ServerSupervision::DaemonChild),
     }
 }
 
@@ -915,12 +920,34 @@ mod tests {
         // wrapper, or of a task whose pid the OS does not tell.
         let own = service(true, true, true, Some(99));
         let wrapped =
-            OwnershipFacts { server_descends_from_service: true, ..beside(&retrying, ServerSupervision::Supervisor) };
+            OwnershipFacts { server_descends_from_service: Some(true), ..beside(&retrying, ServerSupervision::Supervisor) };
         for owned in [beside(&own, ServerSupervision::Supervisor), wrapped, beside(&task, ServerSupervision::Supervisor)] {
             assert!(service_owns_server(&owned), "{owned:?}");
             assert_eq!(plan_restart(&owned), label(), "{owned:?}");
             assert!(plan_stop_service(&owned) && !external_supervisor_owns_server(&owned), "{owned:?}");
         }
+        // A Windows task that was ended reads "not running" while its script loop keeps the server
+        // up: still the service's.
+        let ended = OwnershipFacts {
+            server_descends_from_service: Some(true),
+            ..beside(&stopped, ServerSupervision::Supervisor)
+        };
+        assert!(service_owns_server(&ended));
+        assert_eq!(plan_restart(&ended), label());
+        assert!(plan_stop_service(&ended) && !external_supervisor_owns_server(&ended));
+        // A server outside a running task's process tree is not the task's, whatever it is.
+        let from_a_terminal = OwnershipFacts {
+            server_supervision: None,
+            server_descends_from_service: Some(false),
+            ..beside(&task, ServerSupervision::Supervisor)
+        };
+        assert!(!service_owns_server(&from_a_terminal));
+        assert_eq!(plan_restart(&from_a_terminal), label());
+        assert!(plan_stop_service(&from_a_terminal));
+        let theirs =
+            OwnershipFacts { server_supervision: Some(ServerSupervision::Supervisor), ..from_a_terminal };
+        assert_eq!(plan_restart(&theirs), RestartPlan::Supervisor);
+        assert!(external_supervisor_owns_server(&theirs));
         // Nothing runs: an idle service is left as it is.
         assert!(!plan_stop_service(&OwnershipFacts { owns_config: true, service: Some(&stopped), ..Default::default() }));
     }

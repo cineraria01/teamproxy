@@ -639,6 +639,10 @@ fn process_ppid(pid: u32) -> Option<u32> {
     after.split_whitespace().nth(1)?.parse::<u32>().ok()
 }
 
+pub fn service_runs_process(_label: &str, _pid: u32) -> Option<bool> {
+    None
+}
+
 pub fn process_is_descendant_of(child_pid: u32, ancestor_pid: u32) -> bool {
     crate::walk_descendant(child_pid, ancestor_pid, process_ppid)
 }

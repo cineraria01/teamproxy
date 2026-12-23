@@ -9,7 +9,7 @@ use crate::windows_render::{
     render_detached_service_handover_ps, render_multicall_shim,
     render_server_cmd, render_server_vbs, render_task_xml, resolve_handover_log_path,
     restart_windows_service_with, scheduled_service_membership_query, stop_windows_service_with,
-    task_action_query, task_script_owner, task_state_query, task_tree_pids_from_query, win_process_query,
+    task_action_query, task_runs_process_from_query, task_script_owner, task_state_query, task_tree_pids_from_query, win_process_query,
     win_process_table_query, win_start_token, win_start_token_for, windows_service_status,
     TaskScriptOwner, TaskState, WinProcessInfo, WindowsRestartRunner, WindowsStopRunner,
     WINDOWS_POWERSHELL_REL_PATH,
@@ -306,16 +306,27 @@ pub fn service_start(label: &str) -> Result<()> {
     Ok(())
 }
 
+/// The [`win_process_table_query`] of every process on this machine.
+fn query_process_table() -> Result<std::process::Output> {
+    hidden_command("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &win_process_table_query()])
+        .output()
+        .context("failed to run powershell Get-CimInstance Win32_Process")
+}
+
+pub fn service_runs_process(label: &str, pid: u32) -> Option<bool> {
+    let out = query_process_table().ok()?;
+    let dir = local_app_data().join("teamproxy");
+    task_runs_process_from_query(out.status.success(), &String::from_utf8_lossy(&out.stdout), pid, &dir, label)
+}
+
 struct OsWindowsStopRunner {
     killed_pids: Vec<u32>,
 }
 
 impl WindowsStopRunner for OsWindowsStopRunner {
     fn collect_target_pids(&mut self, dir: &Path, label: &str) -> Result<Vec<u32>> {
-        let out = hidden_command("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &win_process_table_query()])
-            .output()
-            .context("failed to run powershell Get-CimInstance Win32_Process")?;
+        let out = query_process_table()?;
         task_tree_pids_from_query(
             out.status.success(),
             &String::from_utf8_lossy(&out.stdout),

@@ -71,7 +71,7 @@ pub struct LegacyService {
     pub label: String,
     /// Definition file (plist / unit / task) if it still exists on disk.
     pub path: Option<PathBuf>,
-    /// Registered with the OS service manager (e.g. present in `launchctl list`).
+    /// Registered with the OS service manager (e.g. loaded in launchd's `gui/<uid>` domain).
     pub loaded: bool,
     pub running: bool,
     pub pid: Option<u32>,
@@ -119,7 +119,7 @@ pub fn restart_legacy_services(pool: &str) -> Result<Vec<LegacyService>> {
     imp::restart_legacy_services(pool)
 }
 
-/// Pure `launchctl list` / legacy-LaunchAgent logic. Built on every OS so the parsing is checked
+/// Pure `launchctl print` / legacy-LaunchAgent logic. Built on every OS so the parsing is checked
 /// by the Linux/Windows verification too.
 #[allow(dead_code)]
 pub(crate) mod launchd {
@@ -272,38 +272,50 @@ pub(crate) mod launchd {
     /// Pool keys that own a service (see [`legacy_service_labels`]).
     const SERVICE_POOLS: [&str; 6] = ["claude", "codex", "agy", "grok", "cursor", "gateway"];
 
-    /// One row of `launchctl list` (`PID\tStatus\tLabel`, PID `-` when not running).
+    /// One loaded launchd job, with its live process.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct LaunchctlEntry {
         pub(crate) pid: Option<u32>,
         pub(crate) label: String,
     }
 
-    pub(crate) fn parse_launchctl_list(stdout: &str) -> Vec<LaunchctlEntry> {
-        let mut out = Vec::new();
-        for line in stdout.lines() {
-            let cols: Vec<&str> = if line.contains('\t') {
-                line.splitn(3, '\t').map(str::trim).collect()
-            } else {
-                line.split_whitespace().collect()
-            };
-            if cols.len() < 3 || cols[2].is_empty() {
-                continue;
+    /// The job `label` as `launchctl print gui/<uid>/<label>` shows it: `None` when launchd has no
+    /// such job loaded, an error when launchd did not say. Its live process is the `pid = …` line
+    /// of the job itself; the blocks inside it (endpoints, event channels) have lines of their own.
+    pub(crate) fn loaded_job_entry(
+        label: &str,
+        success: bool,
+        stdout: &str,
+        stderr: &str,
+    ) -> anyhow::Result<Option<LaunchctlEntry>> {
+        if !success {
+            // No GUI session (`Could not find domain`): nothing is loaded in it either.
+            if ["Could not find service", "Could not find domain"].iter().any(|m| stderr.contains(m) || stdout.contains(m)) {
+                return Ok(None);
             }
-            // Header row: `PID Status Label`.
-            if cols[0] == "PID" && cols[2] == "Label" {
-                continue;
-            }
-            let pid = cols[0].parse::<u32>().ok().filter(|&p| p > 0);
-            if pid.is_none() && cols[0] != "-" {
-                continue;
-            }
-            out.push(LaunchctlEntry {
-                pid,
-                label: cols[2].to_string(),
-            });
+            anyhow::bail!("launchctl print {label} failed: {}", stderr.trim());
         }
-        out
+        let mut depth = 0u32;
+        let mut pid = None;
+        for line in stdout.lines().map(str::trim) {
+            if line.ends_with(" {") {
+                depth += 1;
+            } else if line == "}" {
+                depth = depth.saturating_sub(1);
+            } else if let (1, None, Some(value)) = (depth, pid, line.strip_prefix("pid = ")) {
+                pid = value.parse::<u32>().ok().filter(|&p| p > 0);
+            }
+        }
+        Ok(Some(LaunchctlEntry { pid, label: label.to_string() }))
+    }
+
+    /// Every job label the actions on `pool` look at: `own` and the pool's legacy ones.
+    pub(crate) fn job_labels(pool: &str, own: Option<&str>) -> Vec<String> {
+        let mut labels = legacy_service_labels(pool);
+        if let Some(own) = own.filter(|own| !labels.iter().any(|l| l == own)) {
+            labels.push(own.to_string());
+        }
+        labels
     }
 
     pub(crate) fn find_entry<'a>(entries: &'a [LaunchctlEntry], label: &str) -> Option<&'a LaunchctlEntry> {
@@ -453,7 +465,7 @@ pub(crate) mod launchd {
         Ok(steps)
     }
 
-    /// A job's live process as `launchctl list` shows it, with how long to wait for it to exit
+    /// A job's live process as launchd shows it, with how long to wait for it to exit
     /// after `bootout` (its plist `ExitTimeOut`, see [`exit_wait`]).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) struct RunningJob {
@@ -1206,6 +1218,14 @@ pub fn process_is_descendant_of(child_pid: u32, ancestor_pid: u32) -> bool {
         return false;
     }
     imp::process_is_descendant_of(child_pid, ancestor_pid)
+}
+
+/// Whether process `pid` runs under the OS service `label` — asked where the service manager reports
+/// no service pid: a Windows task's wrapper and script loop outlive the task itself, so its state
+/// says nothing about the server they keep up. `None` when that cannot be told (always on
+/// macOS/Linux, whose [`ServiceStatus::pid`] answers it).
+pub fn service_runs_process(label: &str, pid: u32) -> Option<bool> {
+    imp::service_runs_process(label, pid)
 }
 
 /// Parse `KEY=VALUE` pairs matching `keys` from macOS `ps eww -o command=` output.
@@ -4121,26 +4141,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn launchctl_list_parsing_handles_running_stopped_and_header() {
-        let out = "PID\tStatus\tLabel\n\
-                   812\t0\tcom.hyeongsu.teamclaude\n\
-                   -\t78\tcom.hyeongsu.teamcodex\n\
-                   -\t0\tcom.teamproxy.claude\n\
-                   garbage line\n";
-        let entries = launchd::parse_launchctl_list(out);
-        assert_eq!(
-            entries,
-            vec![
-                launchd::LaunchctlEntry { pid: Some(812), label: "com.hyeongsu.teamclaude".into() },
-                launchd::LaunchctlEntry { pid: None, label: "com.hyeongsu.teamcodex".into() },
-                launchd::LaunchctlEntry { pid: None, label: "com.teamproxy.claude".into() },
-            ]
-        );
-        assert!(launchd::find_entry(&entries, "com.teamproxy.claude").is_some());
-        assert!(launchd::find_entry(&entries, "com.teamproxy.grok").is_none());
-    }
-
     /// `launchctl print gui/501/<label>` of a loaded LaunchAgent, shortened. The `path` line and the
     /// three environment blocks, in this order, were checked against a real Mac on 2026-12-23.
     fn launchctl_print(path: &str, env: &str) -> String {
@@ -4175,6 +4175,37 @@ mod tests {
         for other in ["Could not find domain for user gui: 501", "Operation not permitted", ""] {
             assert_eq!(launchd::loaded_job_definition(false, "", other), Some(ServiceDefinition::Unknown), "{other}");
         }
+    }
+
+    /// The status is read from the `gui/<uid>` domain a service is installed in, so an SSH session,
+    /// whose own `launchctl list` does not have it, sees the running service too.
+    #[test]
+    fn the_job_launchd_loaded_says_which_process_it_runs() {
+        let label = "com.teamproxy.gateway";
+        let entry = |out: &str| launchd::loaded_job_entry(label, true, out, "").unwrap().unwrap();
+        let running = launchctl_print("/Users/u/Library/LaunchAgents/com.teamproxy.gateway.plist", "");
+        assert_eq!(entry(&running), launchd::LaunchctlEntry { pid: Some(812), label: label.into() });
+        // Loaded without a process (stopped, or between two retries).
+        let idle = running.replace("state = running", "state = not running").replace("\tpid = 812\n", "");
+        assert_eq!(entry(&idle).pid, None);
+        // A process named inside a block of the job is not the job's.
+        let nested = idle.replace("\tprogram =", "\tendpoints = {\n\t\t\"x\" = {\n\t\t\tpid = 9\n\t\t}\n\t}\n\tprogram =");
+        assert_ne!(nested, idle);
+        assert_eq!(entry(&nested).pid, None);
+        assert_eq!(entry(&nested.replace("\n}\n", "\n\tpid = 813\n}\n")).pid, Some(813));
+
+        for missing in ["Could not find service \"x\" in domain for user gui: 501", "Could not find domain for user gui: 501"] {
+            assert_eq!(launchd::loaded_job_entry(label, false, "", missing).unwrap(), None, "{missing}");
+        }
+        // Not told is never "not running".
+        assert!(launchd::loaded_job_entry(label, false, "", "Operation not permitted").is_err());
+
+        assert_eq!(
+            launchd::job_labels("cursor", Some("com.teamproxy.cursor")),
+            ["com.hyeongsu.teambuild", "com.hyeongsu.teamcursor", "com.teamproxy.cursor"]
+        );
+        assert_eq!(launchd::job_labels("claude", None), ["com.hyeongsu.teamclaude"]);
+        assert_eq!(launchd::job_labels("claude", Some("com.hyeongsu.teamclaude")), ["com.hyeongsu.teamclaude"]);
     }
 
     #[test]
@@ -4777,9 +4808,10 @@ mod tests {
 
     #[test]
     fn legacy_services_are_found_by_launchd_entry_or_plist_and_skip_the_managed_label() {
-        let entries = launchd::parse_launchctl_list(
-            "PID\tStatus\tLabel\n812\t0\tcom.hyeongsu.teambuild\n-\t0\tcom.teamproxy.cursor\n",
-        );
+        let entries = [
+            launchd::LaunchctlEntry { pid: Some(812), label: "com.hyeongsu.teambuild".into() },
+            launchd::LaunchctlEntry { pid: None, label: "com.teamproxy.cursor".into() },
+        ];
         let plist_dir = PathBuf::from("/Users/u/Library/LaunchAgents");
         let plists = |label: &str| {
             (label == "com.hyeongsu.teamcursor").then(|| plist_dir.join(format!("{label}.plist")))

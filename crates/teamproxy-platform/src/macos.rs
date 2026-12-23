@@ -1,8 +1,8 @@
 #![cfg(target_os = "macos")]
 
 use crate::launchd::{
-    exit_wait, find_entry, legacy_running_detail, legacy_services_from, loaded_job_definition,
-    parse_launchctl_list, plan_install_rollback, plan_restart_legacy, plan_retire_legacy,
+    exit_wait, find_entry, job_labels, legacy_running_detail, legacy_services_from, loaded_job_definition,
+    loaded_job_entry, plan_install_rollback, plan_restart_legacy, plan_retire_legacy,
     plan_service_install, plan_service_start, plan_service_stop, plan_service_uninstall,
     plan_stop_legacy, plist_definition, plist_env_value, pool_for_service_label, render_plist, restarted_labels, step_labels,
     xml_escape, ExistingServiceSnapshot, LaunchctlEntry, LaunchctlStep, RetirePlan, RunningJob,
@@ -80,19 +80,31 @@ fn gui_domain() -> String {
     format!("gui/{uid}")
 }
 
-/// Rows of `launchctl list` for the user's GUI domain.
-fn launchctl_entries() -> Result<Vec<LaunchctlEntry>> {
+/// Success, stdout and stderr of `launchctl print gui/<uid>/<label>`: the domain services are
+/// installed in and `bootout` acts on. `launchctl list` misses it from an SSH session.
+fn launchctl_print(label: &str) -> Result<(bool, String, String)> {
     let out = Command::new("/bin/launchctl")
-        .arg("list")
+        .args(["print", &format!("{}/{label}", gui_domain())])
+        .stdin(Stdio::null())
         .output()
-        .context("failed to run launchctl list")?;
-    if !out.status.success() {
-        return Err(anyhow!(
-            "launchctl list failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        .context("failed to run launchctl print")?;
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    Ok((out.status.success(), text(&out.stdout), text(&out.stderr)))
+}
+
+/// Those of `labels` launchd has loaded.
+fn launchctl_entries(labels: &[String]) -> Result<Vec<LaunchctlEntry>> {
+    let mut entries = Vec::new();
+    for label in labels {
+        let (success, stdout, stderr) = launchctl_print(label)?;
+        entries.extend(loaded_job_entry(label, success, &stdout, &stderr)?);
     }
-    Ok(parse_launchctl_list(&String::from_utf8_lossy(&out.stdout)))
+    Ok(entries)
+}
+
+/// The job `label`, when launchd has it loaded.
+fn launchctl_entry(label: &str) -> Result<Option<LaunchctlEntry>> {
+    Ok(launchctl_entries(&[label.to_string()])?.pop())
 }
 
 /// Plist of `label` in `~/Library/LaunchAgents`, when it exists.
@@ -126,9 +138,7 @@ fn launchctl_bootout(label: &str) -> Result<()> {
     if out.status.success() {
         return Ok(());
     }
-    let still_loaded = launchctl_entries()
-        .map(|entries| find_entry(&entries, label).is_some())
-        .unwrap_or(true);
+    let still_loaded = launchctl_entry(label).map(|entry| entry.is_some()).unwrap_or(true);
     if still_loaded {
         return Err(anyhow!(
             "launchctl bootout {target} failed: {}",
@@ -144,7 +154,8 @@ fn launchctl_bootout(label: &str) -> Result<()> {
 trait LaunchdEnv {
     fn launch_agents_dir(&self) -> PathBuf;
     fn backup_dir(&self) -> PathBuf;
-    fn list_entries(&mut self) -> Result<Vec<LaunchctlEntry>>;
+    /// Those of `labels` launchd has loaded.
+    fn list_entries(&mut self, labels: &[String]) -> Result<Vec<LaunchctlEntry>>;
     fn bootout(&mut self, label: &str) -> Result<()>;
     fn enable(&mut self, label: &str) -> Result<()>;
     fn bootstrap(&mut self, plist: &Path) -> Result<()>;
@@ -163,8 +174,8 @@ impl LaunchdEnv for RealLaunchd {
         legacy_backup_dir()
     }
 
-    fn list_entries(&mut self) -> Result<Vec<LaunchctlEntry>> {
-        launchctl_entries()
+    fn list_entries(&mut self, labels: &[String]) -> Result<Vec<LaunchctlEntry>> {
+        launchctl_entries(labels)
     }
 
     fn bootout(&mut self, label: &str) -> Result<()> {
@@ -330,13 +341,13 @@ fn run_retire_with(plan: &RetirePlan, env: &mut dyn LaunchdEnv) -> Result<()> {
 
 fn retire_legacy_except(pool: &str, keep: Option<&str>) -> Result<Vec<crate::LegacyService>> {
     let mut env = RealLaunchd;
-    let entries = env.list_entries()?;
+    let entries = env.list_entries(&job_labels(pool, keep))?;
     let plan = plan_retire_with(pool, keep, &entries, &env);
     run_retire_with(&plan, &mut env)?;
     Ok(plan.retired)
 }
 
-/// Legacy services of `pool` (fresh `launchctl list`) restricted to `labels`.
+/// Legacy services of `pool` (asked afresh) restricted to `labels`.
 fn legacy_state_of(pool: &str, labels: &[String]) -> Vec<crate::LegacyService> {
     detect_legacy_services(pool)
         .into_iter()
@@ -345,14 +356,14 @@ fn legacy_state_of(pool: &str, labels: &[String]) -> Vec<crate::LegacyService> {
 }
 
 pub fn stop_legacy_services(pool: &str) -> Result<Vec<crate::LegacyService>> {
-    let legacy = legacy_services_from(pool, None, &launchctl_entries()?, existing_plist);
+    let legacy = legacy_services_from(pool, None, &launchctl_entries(&job_labels(pool, None))?, existing_plist);
     let steps = plan_stop_legacy(&legacy, legacy_exit_wait);
     run_steps(&steps).context("failed to stop legacy LaunchAgent")?;
     Ok(legacy_state_of(pool, &step_labels(&steps)))
 }
 
 pub fn restart_legacy_services(pool: &str) -> Result<Vec<crate::LegacyService>> {
-    let legacy = legacy_services_from(pool, None, &launchctl_entries()?, existing_plist);
+    let legacy = legacy_services_from(pool, None, &launchctl_entries(&job_labels(pool, None))?, existing_plist);
     let steps = plan_restart_legacy(&legacy, legacy_exit_wait);
     run_steps(&steps).context("failed to restart legacy LaunchAgent")?;
     // Only the agent that was kickstarted/bootstrapped: duplicates that were just booted out
@@ -369,15 +380,11 @@ fn legacy_backup_dir() -> PathBuf {
         .join("legacy-launchagents")
 }
 
-/// The job is looked up in the same `gui/<uid>` domain `bootout` acts on: `launchctl list` misses it
-/// from an SSH session.
 pub fn service_definition(label: &str) -> ServiceDefinition {
-    let target = format!("{}/{label}", gui_domain());
-    let Ok(out) = Command::new("/bin/launchctl").args(["print", &target]).stdin(Stdio::null()).output() else {
+    let Ok((success, stdout, stderr)) = launchctl_print(label) else {
         return ServiceDefinition::Unknown;
     };
-    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    loaded_job_definition(out.status.success(), &stdout, &stderr).unwrap_or_else(|| {
+    loaded_job_definition(success, &stdout, &stderr).unwrap_or_else(|| {
         let path = plist_path(label);
         match fs::read_to_string(&path) {
             Ok(text) => plist_definition(Some(&path), plist_env_value(&text, crate::SERVICE_CONFIG_ENV)),
@@ -388,7 +395,7 @@ pub fn service_definition(label: &str) -> ServiceDefinition {
 }
 
 pub fn detect_legacy_services(pool: &str) -> Vec<crate::LegacyService> {
-    let entries = launchctl_entries().unwrap_or_default();
+    let entries = launchctl_entries(&job_labels(pool, None)).unwrap_or_default();
     legacy_services_from(pool, None, &entries, existing_plist)
 }
 
@@ -412,7 +419,8 @@ fn service_install_with(config: &ServiceConfig, env: &mut dyn LaunchdEnv) -> Res
     crate::prepare_service_log(config)?;
     let agents_dir = env.launch_agents_dir();
     let path = agents_dir.join(format!("{}.plist", config.label));
-    let initial_entries = env.list_entries()?;
+    let labels = job_labels(&config.pool, Some(&config.label));
+    let initial_entries = env.list_entries(&labels)?;
     let existing_entry = find_entry(&initial_entries, &config.label);
     let previous = read_optional_plist_bytes_and_mode(&path)?.map(|(plist_bytes, mode)| {
         ExistingServiceSnapshot {
@@ -430,7 +438,7 @@ fn service_install_with(config: &ServiceConfig, env: &mut dyn LaunchdEnv) -> Res
     let entries_for_own = if retire.steps.is_empty() {
         initial_entries
     } else {
-        env.list_entries()?
+        env.list_entries(&labels)?
     };
     let existing_own = path.exists().then_some(path.as_path());
     let running = running_job(&entries_for_own, &config.label, existing_own);
@@ -442,7 +450,7 @@ fn service_install_with(config: &ServiceConfig, env: &mut dyn LaunchdEnv) -> Res
             retire.undo_after(retire.steps.len())
         } else {
             let rollback_running = env
-                .list_entries()
+                .list_entries(&labels)
                 .ok()
                 .and_then(|entries| running_job(&entries, &config.label, path.exists().then_some(path.as_path())));
             plan_install_rollback(&retire, &config.label, &path, previous.as_ref(), rollback_running)
@@ -497,7 +505,7 @@ pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
 }
 
 pub fn service_uninstall(label: &str) -> Result<()> {
-    let entries = launchctl_entries()?;
+    let entries = launchctl_entries(&[label.to_string()])?;
     let path = plist_path(label);
     let running = running_job(&entries, label, existing_plist(label).as_deref());
     run_steps(&plan_service_uninstall(label, running, &path))
@@ -506,7 +514,8 @@ pub fn service_uninstall(label: &str) -> Result<()> {
 fn service_status_with(label: &str, env: &mut dyn LaunchdEnv) -> Result<ServiceStatus> {
     let agents_dir = env.launch_agents_dir();
     let installed = agents_dir.join(format!("{label}.plist")).exists();
-    let entries = env.list_entries()?;
+    let pool = pool_for_service_label(label);
+    let entries = env.list_entries(&job_labels(pool.unwrap_or_default(), Some(label)))?;
     let entry = find_entry(&entries, label);
     let loaded = entry.is_some();
     let pid = entry.and_then(|e| e.pid);
@@ -514,7 +523,7 @@ fn service_status_with(label: &str, env: &mut dyn LaunchdEnv) -> Result<ServiceS
         let p = agents_dir.join(format!("{l}.plist"));
         p.exists().then_some(p)
     };
-    let legacy = pool_for_service_label(label)
+    let legacy = pool
         .map(|pool| legacy_services_from(pool, Some(label), &entries, existing_in))
         .unwrap_or_default();
     let mut detail = if loaded {
@@ -553,12 +562,12 @@ pub fn service_status_for_display(label: &str) -> Result<ServiceStatus> {
 
 pub fn service_start(label: &str) -> Result<()> {
     let path = plist_path(label);
-    let loaded = find_entry(&launchctl_entries()?, label).is_some();
+    let loaded = launchctl_entry(label)?.is_some();
     run_steps(&plan_service_start(label, loaded, &path, path.exists())?)
 }
 
 pub fn service_stop(label: &str) -> Result<()> {
-    let entries = launchctl_entries()?;
+    let entries = launchctl_entries(&[label.to_string()])?;
     let loaded = find_entry(&entries, label).is_some();
     let running = running_job(&entries, label, existing_plist(label).as_deref());
     run_steps(&plan_service_stop(label, loaded, running))
@@ -574,7 +583,7 @@ pub fn service_restart(config: &ServiceConfig) -> Result<()> {
     // End the old server within the config's grace first: `kickstart -k` gives it only the
     // `ExitTimeOut` of the plist launchd has loaded, 20s in one installed before that key was
     // written. `KeepAlive` brings it back; `kickstart` alone just skips the throttle wait.
-    let pid = launchctl_entries().ok().and_then(|entries| find_entry(&entries, label)?.pid);
+    let pid = launchctl_entry(label).ok().flatten().and_then(|entry| entry.pid);
     let stopped = pid.is_some_and(|pid| {
         let id = ProcessIdentity { pid, start_token: process_start_token(pid), command_contains: None };
         terminate_verified_process_with_grace(&id, config.stop_grace).unwrap_or(false)
@@ -738,6 +747,10 @@ fn process_ppid(pid: u32) -> Option<u32> {
         return None;
     }
     String::from_utf8_lossy(&out.stdout).trim().parse::<u32>().ok()
+}
+
+pub fn service_runs_process(_label: &str, _pid: u32) -> Option<bool> {
+    None
 }
 
 pub fn process_is_descendant_of(child_pid: u32, ancestor_pid: u32) -> bool {
@@ -2955,8 +2968,8 @@ read -r line || echo "stdin=eof"
             self.backup_dir.clone()
         }
 
-        fn list_entries(&mut self) -> Result<Vec<LaunchctlEntry>> {
-            Ok(self.entries.clone())
+        fn list_entries(&mut self, labels: &[String]) -> Result<Vec<LaunchctlEntry>> {
+            Ok(self.entries.iter().filter(|e| labels.contains(&e.label)).cloned().collect())
         }
 
         fn bootout(&mut self, label: &str) -> Result<()> {

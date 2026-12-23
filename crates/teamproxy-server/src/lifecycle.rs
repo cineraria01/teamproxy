@@ -248,6 +248,11 @@ pub trait LifecycleOps: Send + Sync {
     fn process_supervision(&self, _pool: PoolKind, _pid: u32) -> Option<ServerSupervision> {
         None
     }
+    /// Whether process `pid` runs under the OS service `label`, where the service manager reports
+    /// no pid to compare with (Windows tasks); `None` when that cannot be told.
+    fn service_runs_process(&self, _label: &str, _pid: u32) -> Option<bool> {
+        None
+    }
     /// `true` when `child_pid` descends from `ancestor_pid` in the OS process tree.
     fn is_descendant_of(&self, _child_pid: u32, _ancestor_pid: u32) -> bool {
         false
@@ -405,6 +410,9 @@ impl LifecycleOps for SystemOps {
     fn process_supervision(&self, pool: PoolKind, pid: u32) -> Option<ServerSupervision> {
         let env = teamproxy_platform::process_env_values(pid, PROCESS_SUPERVISION_ENV_KEYS);
         supervision_from_process_env(pool, &env)
+    }
+    fn service_runs_process(&self, label: &str, pid: u32) -> Option<bool> {
+        teamproxy_platform::service_runs_process(label, pid)
     }
     fn is_descendant_of(&self, child_pid: u32, ancestor_pid: u32) -> bool {
         teamproxy_platform::process_is_descendant_of(child_pid, ancestor_pid)
@@ -736,7 +744,7 @@ struct Ownership {
     service: Option<ServiceStatus>,
     legacy: Vec<LegacyService>,
     server_supervision: Option<ServerSupervision>,
-    server_descends_from_service: bool,
+    server_descends_from_service: Option<bool>,
     server_descends_from_legacy: bool,
 }
 
@@ -777,7 +785,13 @@ async fn ownership(
             (Some(parent), Some(server)) => parent != server && o.is_descendant_of(server, parent),
             _ => false,
         };
-        let server_descends_from_service = service.as_ref().is_some_and(|s| descends_from(s.running, s.pid));
+        let server_descends_from_service = match (service.as_ref().filter(|s| s.installed), verified_pid) {
+            (Some(s), Some(server)) => match s.pid.filter(|_| s.running) {
+                Some(pid) => Some(pid == server || o.is_descendant_of(server, pid)),
+                None => o.service_runs_process(&label, server),
+            },
+            _ => None,
+        };
         let server_descends_from_legacy = legacy.iter().any(|l| descends_from(l.running, l.pid));
         Ownership {
             label,
@@ -845,7 +859,7 @@ async fn stop_server(
 
     // 1. The OS service manager owns the server or would start one on the freed port: a
     //    signalled pid alone would just be respawned.
-    let service_running = own.service.as_ref().is_some_and(|s| s.running);
+    let service_running = own.service.as_ref().is_some_and(|s| s.running) || service_owns_server(&facts);
     let mut idle_service_error = None;
     if plan_stop_service(&facts) {
         let label = own.label.clone();
@@ -1636,6 +1650,8 @@ mod tests {
         supervisions: Mutex<HashMap<u32, ServerSupervision>>,
         /// Simulated `(child_pid, ancestor_pid)` process-tree pairs.
         descendants: Mutex<Vec<(u32, u32)>>,
+        /// What the OS says about the server running under the service's scripts (Windows tasks).
+        in_service_tree: Option<bool>,
         /// When true, `terminate_verified*` simulates an external supervisor respawning `start_as`.
         respawn_on_terminate: bool,
         /// Optional signal fired when `terminate_verified` or `terminate_verified_graceful` runs.
@@ -1862,6 +1878,9 @@ mod tests {
         }
         fn process_supervision(&self, _pool: PoolKind, pid: u32) -> Option<ServerSupervision> {
             self.supervisions.lock().unwrap().get(&pid).copied()
+        }
+        fn service_runs_process(&self, _label: &str, _pid: u32) -> Option<bool> {
+            self.in_service_tree
         }
         fn is_descendant_of(&self, child_pid: u32, ancestor_pid: u32) -> bool {
             self.descendants.lock().unwrap().contains(&(child_pid, ancestor_pid))
@@ -2504,6 +2523,75 @@ mod tests {
         }
     }
 
+    /// A Windows task that was ended reads "not running" while its script loop keeps the server up
+    /// (recorded as supervised, like an external supervisor's): it is the service's own, so
+    /// install, restart, stop and purge all go through the service.
+    #[tokio::test]
+    async fn a_server_of_the_ended_task_is_the_services_own() {
+        let scene = |cfg: &Path, port: u16| {
+            let fake =
+                Fake { in_service_tree: Some(true), ..daemon_beside_service(cfg, port, (false, None)) };
+            record_state_with(cfg, 31, port, Some(ServerSupervision::Supervisor));
+            fake_ops(fake)
+        };
+        let calls = |fake: &Fake| -> Vec<String> {
+            fake.calls().into_iter().filter(|c| c != "detect_legacy").collect()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let port = closed_port();
+        let cfg = write_config(dir.path(), port, false);
+        let (fake, ops) = scene(&cfg, port);
+        assert_eq!(install(&ops, &cfg).await.unwrap().stopped_pid, None);
+        assert_eq!(calls(&fake), [INSTALL_CALL]);
+
+        let new_port = reserved_port();
+        let cfg = write_config(dir.path(), new_port, false);
+        let (fake, ops) = scene(&cfg, port);
+        *fake.start_as.lock().unwrap() = Some((cfg.clone(), 32, new_port));
+        let launch = ServerLaunch::new("/bin/tp");
+        let r = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, port, &launch, PATIENT).await.unwrap();
+        assert_eq!(r.plan, RestartPlan::Service("teamproxy.claude".into()));
+        assert_eq!(calls(&fake), ["service_restart teamproxy.claude"]);
+
+        let cfg = write_config(dir.path(), port, false);
+        let (fake, ops) = scene(&cfg, port);
+        let r = stop_local_server_with(&ops, PoolKind::Anthropic, &cfg, port).await.unwrap();
+        assert!(r.stopped);
+        assert_eq!(r.service.as_deref(), Some("teamproxy.claude"));
+        assert_eq!(calls(&fake)[0], "service_stop teamproxy.claude");
+
+        let (fake, ops) = scene(&cfg, port);
+        purge_pool_with(&ops, PoolKind::Anthropic, &cfg).await.unwrap();
+        assert_eq!(calls(&fake)[0], "service_stop teamproxy.claude");
+        assert!(!cfg.exists());
+    }
+
+    /// A server started from a terminal beside a running Windows task (which reports no pid) is
+    /// not the task's: install and restart end it before the service needs its port.
+    #[tokio::test]
+    async fn a_terminal_server_beside_a_running_task_is_ended_before_the_service_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        for restart in [false, true] {
+            let (old_port, port) = (closed_port(), reserved_port());
+            let cfg = write_config(dir.path(), port, false);
+            let fake =
+                Fake { in_service_tree: Some(false), ..daemon_beside_service(&cfg, old_port, (true, None)) };
+            record_state(&cfg, 31, old_port);
+            let (fake, ops) = fake_ops(fake);
+            *fake.start_as.lock().unwrap() = Some((cfg.clone(), 32, port));
+            let launch = ServerLaunch::new("/bin/tp");
+            let started = if restart {
+                restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, old_port, &launch, PATIENT).await.unwrap();
+                "service_restart teamproxy.claude"
+            } else {
+                assert_eq!(install(&ops, &cfg).await.unwrap().stopped_pid, Some(31));
+                INSTALL_CALL
+            };
+            let calls: Vec<String> = fake.calls().into_iter().filter(|c| c != "detect_legacy").collect();
+            assert_eq!(calls, ["terminate_graceful 31", started]);
+        }
+    }
+
     #[tokio::test]
     async fn service_install_is_refused_before_anything_changes() {
         let refused = |fake: Fake, cfg: PathBuf, why: &'static str| async move {
@@ -2521,12 +2609,25 @@ mod tests {
         let fake = Fake { definitions: theirs, default_config: missing.clone(), ..Fake::default() };
         refused(fake, missing, "다른 설정").await;
 
-        // An external supervisor would bring the stopped server right back.
+        // An external supervisor would bring the stopped server right back: beside no service, a
+        // stopped one, one that keeps retrying, and tasks (idle or running) whose scripts did not
+        // start it.
         let port = closed_port();
         let cfg = write_config(dir.path(), port, false);
-        let fake = daemon_beside_service(&cfg, port, (false, None));
-        record_state_with(&cfg, 31, port, Some(ServerSupervision::Supervisor));
-        refused(fake, cfg, "감독").await;
+        for (service, in_service_tree) in [
+            (None, None),
+            (Some((false, None)), None),
+            (Some((true, Some(500))), None),
+            (Some((false, None)), Some(false)),
+            (Some((true, None)), Some(false)),
+        ] {
+            let fake = Fake { in_service_tree, ..daemon_beside_service(&cfg, port, service.unwrap_or_default()) };
+            if service.is_none() {
+                *fake.service.lock().unwrap() = None;
+            }
+            record_state_with(&cfg, 31, port, Some(ServerSupervision::Supervisor));
+            refused(fake, cfg.clone(), "감독").await;
+        }
 
         // Something that cannot be verified, so not stopped either, holds the port.
         let dir = tempfile::tempdir().unwrap();

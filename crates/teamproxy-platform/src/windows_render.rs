@@ -820,6 +820,20 @@ pub(crate) fn process_runs_under_task_scripts(
     false
 }
 
+/// [`process_runs_under_task_scripts`] over what the [`win_process_table_query`] process returned;
+/// `None` when the query failed or does not list `pid`.
+pub(crate) fn task_runs_process_from_query(
+    success: bool,
+    stdout: &str,
+    pid: u32,
+    dir: &Path,
+    label: &str,
+) -> Option<bool> {
+    let rows = parse_win_process_table(stdout);
+    (success && pid != 0 && rows.iter().any(|r| r.pid == pid))
+        .then(|| process_runs_under_task_scripts(pid, &rows, dir, label))
+}
+
 /// Single PowerShell query checking whether scheduled task `label` is both `Enabled` and
 /// `Running`, and — only when it is — emitting the Win32 process table so Rust can verify
 /// whether the current server PID descends from that task's `.vbs`/`.cmd` wrapper.
@@ -1765,6 +1779,14 @@ mod tests {
         assert_eq!(collect_task_tree_pids(1, &rows, dir, "teamagy"), [100, 101, 102]);
         for (pid, inside) in [(102, true), (40, false), (41, false), (42, false), (43, false), (0, false)] {
             assert_eq!(process_runs_under_task_scripts(pid, &rows, dir, "teamagy"), inside, "{pid}");
+        }
+
+        // What the lifecycle asks about a server: under the task's scripts (its state, "Ready"
+        // after an `/End`, does not matter), elsewhere, or not known.
+        for (success, pid, runs) in
+            [(true, 102, Some(true)), (true, 40, Some(false)), (true, 7, None), (true, 0, None), (false, 102, None)]
+        {
+            assert_eq!(task_runs_process_from_query(success, table, pid, dir, "teamagy"), runs, "{pid}");
         }
 
         // Both queries print the creation time the rows are read with…
