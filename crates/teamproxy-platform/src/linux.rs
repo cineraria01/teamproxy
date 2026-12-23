@@ -983,16 +983,6 @@ pub fn default_ego_browser_candidates() -> Vec<PathBuf> {
     ]
 }
 
-/// Official OpenAI `tunnel-client` install locations outside a shell `PATH`.
-pub fn default_tunnel_client_candidates() -> Vec<PathBuf> {
-    vec![
-        home_dir().join(".local").join("bin").join("tunnel-client"),
-        PathBuf::from("/usr/local/bin/tunnel-client"),
-        PathBuf::from("/opt/tunnel-client/tunnel-client"),
-        PathBuf::from("/usr/bin/tunnel-client"),
-    ]
-}
-
 pub fn current_os_installer_kind() -> crate::InstallerKind {
     crate::InstallerKind::PosixShell
 }
@@ -1220,6 +1210,61 @@ pub(crate) fn open_for_read_nofollow(path: &Path) -> std::io::Result<Option<fs::
     {
         Ok(file) => Ok(Some(file)),
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// `O_PATH`: passing through a directory needs no permission to list it.
+const DIR_WALK_FLAGS: libc::c_int = libc::O_PATH | libc::O_DIRECTORY;
+
+/// Unix half of `crate::open_regular_beneath`: every directory from `/` down is opened relative to
+/// the one before it and never through a link, so nothing can be swapped in between a check and
+/// this open.
+pub(crate) fn open_beneath_nofollow(root: &Path, rel: &[&str]) -> std::io::Result<Option<fs::File>> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+
+    fn open_at(dir: Option<&OwnedFd>, name: &std::ffi::OsStr, flags: libc::c_int) -> std::io::Result<OwnedFd> {
+        let name = std::ffi::CString::new(name.as_bytes())?;
+        let at = dir.map_or(libc::AT_FDCWD, |d| d.as_raw_fd());
+        // SAFETY: `name` is a NUL-terminated string that outlives the call and `at` is an open
+        // directory (or AT_FDCWD); a non-negative result is a descriptor only this owns.
+        unsafe {
+            let fd = libc::openat(at, name.as_ptr(), flags | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(OwnedFd::from_raw_fd(fd))
+        }
+    }
+
+    let Some((leaf, parents)) = rel.split_last() else {
+        return Ok(None);
+    };
+    let mut names = Vec::new();
+    let mut absolute = false;
+    for part in root.components() {
+        match part {
+            Component::RootDir => absolute = true,
+            Component::Normal(name) => names.push(name),
+            _ => return Ok(None),
+        }
+    }
+    if !absolute {
+        return Ok(None);
+    }
+    names.extend(parents.iter().map(std::ffi::OsStr::new));
+    let walk = || {
+        let mut dir = open_at(None, std::ffi::OsStr::new("/"), DIR_WALK_FLAGS)?;
+        for name in names {
+            dir = open_at(Some(&dir), name, DIR_WALK_FLAGS)?;
+        }
+        open_at(Some(&dir), std::ffi::OsStr::new(leaf), libc::O_RDONLY | libc::O_NONBLOCK)
+    };
+    match walk() {
+        Ok(fd) => Ok(Some(fs::File::from(fd))),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => Ok(None),
         Err(e) => Err(e),
     }
 }

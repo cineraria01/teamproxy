@@ -3,7 +3,6 @@
 pub mod busy;
 pub mod byok;
 pub mod dashboard;
-pub mod dot_bridge;
 pub mod gemini_mcp;
 pub mod ime_input;
 pub mod install;

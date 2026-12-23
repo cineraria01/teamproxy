@@ -1156,16 +1156,6 @@ pub fn default_ego_browser_candidates() -> Vec<PathBuf> {
     out
 }
 
-/// Official OpenAI `tunnel-client` outside `PATH`: the user bin dir, then `%LOCALAPPDATA%\Programs\tunnel-client`.
-pub fn default_tunnel_client_candidates() -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for dir in [default_bin_dir(), local_app_data().join("Programs").join("tunnel-client")] {
-        out.push(dir.join("tunnel-client.exe"));
-        out.push(dir.join("tunnel-client.cmd"));
-    }
-    out
-}
-
 pub fn current_os_installer_kind() -> crate::InstallerKind {
     crate::InstallerKind::PowerShell
 }
@@ -1339,6 +1329,55 @@ pub(crate) fn open_for_read_nofollow(path: &Path) -> std::io::Result<Option<fs::
         return fs::File::open(path).map(Some);
     }
     Ok(Some(file))
+}
+
+/// Windows half of `crate::open_regular_beneath`: opens the path without following a link at its
+/// end, then asks the *opened handle* where it really is. A junction or link anywhere on the way
+/// (whenever it was put there) gives another place than `root`\\`rel` and is refused.
+pub(crate) fn open_beneath_nofollow(root: &Path, rel: &[&str]) -> std::io::Result<Option<fs::File>> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            file: *mut std::ffi::c_void,
+            path: *mut u16,
+            path_chars: u32,
+            flags: u32,
+        ) -> u32;
+    }
+
+    // `:` would name an alternate data stream, `\\` a further directory level.
+    if rel.is_empty() || !root.is_absolute() || rel.iter().any(|c| c.contains([':', '\\', '/'])) {
+        return Ok(None);
+    }
+    let mut path = root.to_path_buf();
+    path.extend(rel);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&path)?;
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Ok(None);
+    }
+    let mut buf = vec![0u16; 32 * 1024];
+    // SAFETY: the handle is open for the whole call and `buf` holds the length passed with it.
+    let len = unsafe {
+        GetFinalPathNameByHandleW(file.as_raw_handle().cast(), buf.as_mut_ptr(), buf.len() as u32, 0)
+    } as usize;
+    if len == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if len >= buf.len() {
+        return Ok(None);
+    }
+    let real = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
+    let plain = |p: &Path| crate::strip_windows_verbatim(p).to_string_lossy().to_lowercase();
+    Ok((plain(&real) == plain(&path)).then_some(file))
 }
 
 pub(crate) struct SignalWatcher;

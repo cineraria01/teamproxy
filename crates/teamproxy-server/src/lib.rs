@@ -2,10 +2,9 @@
 //! control plane + BYOK surface + Tailscale remote access & relay).
 
 pub mod auto_update_task;
+pub mod chatgpt_tools;
 pub mod cursor_h2;
 pub mod cursor_lane;
-pub mod dot_adapter;
-pub mod dot_protocol;
 pub mod lifecycle;
 pub mod proxy;
 pub mod remote;

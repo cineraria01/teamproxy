@@ -289,7 +289,6 @@ struct WarmupSettings {
 pub struct WarmupController {
     am: AccountManager,
     config_path: Option<PathBuf>,
-    dot_dir: Option<PathBuf>,
     provider: PoolKind,
     settings: Arc<RwLock<Arc<WarmupSettings>>>,
     /// Bumped by [`WarmupController::apply_config`] when the settings change, so the background
@@ -343,25 +342,15 @@ impl WarmupSettings {
 impl WarmupController {
     pub fn new(am: AccountManager, config: &TeamProxyConfig, config_path: Option<PathBuf>) -> Self {
         let provider = config.pool_kind();
-        let dot_dir = (provider == PoolKind::Codex).then(|| {
-            teamproxy_core::dot_bridge::resolve_dot_dir(Some(config), config_path.as_deref())
-        });
         Self {
             am,
             config_path,
-            dot_dir,
             provider,
             settings: Arc::new(RwLock::new(Arc::new(WarmupSettings::from_config(provider, config)))),
             settings_rev: Arc::new(watch::Sender::new(0)),
             inner: Arc::new(Mutex::new(WarmupInner::default())),
             snapshots: Arc::new(SnapshotWriter::default()),
         }
-    }
-
-    fn codex_dot_enabled(&self) -> bool {
-        self.dot_dir
-            .as_deref()
-            .is_some_and(teamproxy_core::dot_bridge::is_dot_enabled_in)
     }
 
     /// The settings in force now (one consistent snapshot per use).
@@ -771,7 +760,7 @@ impl WarmupController {
 
     /// Codex fast lane (`maybeRefreshCodexUsage`): call when a request on `account_id` completes.
     pub fn maybe_refresh_codex_usage(&self, account_id: u64) {
-        if self.provider == PoolKind::Codex && !self.codex_dot_enabled() {
+        if self.provider == PoolKind::Codex {
             let active_ms = self.settings().codex_usage_active_ms;
             self.maybe_refresh_usage(account_id, active_ms, |q| q.codex_usage_at);
         }
@@ -1524,9 +1513,6 @@ impl WarmupController {
     /// Background read-only quota refresh executed shortly after server startup and on each
     /// periodic warmup tick so GUI/CLI status shows fresh values even before inference traffic.
     async fn refresh_stale_quotas(&self) {
-        if self.codex_dot_enabled() {
-            return;
-        }
         match self.provider {
             PoolKind::Agy | PoolKind::Codex | PoolKind::Cursor | PoolKind::Gateway => {
                 let _ = self.refresh_quota_all().await;
@@ -1604,12 +1590,10 @@ impl WarmupController {
                     tokio::select! {
                         _ = startup_shut.changed() => {}
                         _ = tokio::time::sleep(STARTUP_SETTLE) => {
-                            if !startup_self.codex_dot_enabled() {
-                                // Renew tokens that lapsed while the server was down first, so they
-                                // are persisted right after boot and the quota pass uses them.
-                                startup_self.am.refresh_lapsed_tokens().await;
-                                startup_self.refresh_stale_quotas().await;
-                            }
+                            // Renew tokens that lapsed while the server was down first, so they
+                            // are persisted right after boot and the quota pass uses them.
+                            startup_self.am.refresh_lapsed_tokens().await;
+                            startup_self.refresh_stale_quotas().await;
                         }
                     }
                 })
@@ -1643,9 +1627,7 @@ impl WarmupController {
                         self.save_quota_snapshot_now();
                     }
                     _ = sweep_tick.tick() => {
-                        if !self.codex_dot_enabled() {
-                            self.am.refresh_lapsed_tokens().await;
-                        }
+                        self.am.refresh_lapsed_tokens().await;
                         self.heal_auth_revoked_agy().await;
                     }
                     _ = async {

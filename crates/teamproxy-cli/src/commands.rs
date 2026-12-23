@@ -391,8 +391,12 @@ pub async fn dispatch(argv: &[String]) -> i32 {
     if cmd == "gemini-mcp" {
         return crate::gemini_mcp::cmd_gemini_mcp(inv.pool, sub_args).await;
     }
-    if cmd == "dot" && sub_args.first().map(String::as_str) == Some("mcp-serve") {
-        return crate::dot::cmd_dot_mcp_serve(&sub_args[1..]).await;
+    // Always the Codex pool's, whichever name it was called through.
+    if cmd == "chatgpt-tools" {
+        return crate::chatgpt_tools::cmd_chatgpt_tools(sub_args).await;
+    }
+    if cmd == "dot" {
+        return crate::chatgpt_tools::cmd_dot_moved(sub_args);
     }
     if cmd == "cli" {
         return cmd_cli(&inv, sub_args).await;
@@ -458,7 +462,6 @@ pub async fn dispatch(argv: &[String]) -> i32 {
         "env" => cmd_env(inv.pool, &config_path, sub_args).await,
         "byok" => cmd_byok(inv.pool, &config_path, sub_args).await,
         "remote" => cmd_remote(inv.pool, &config_path, sub_args).await,
-        "dot" => crate::dot::cmd_dot(inv.pool, &config_path, sub_args).await,
         other => {
             let msg = format!("알 수 없는 명령입니다: {other}");
             if as_json {
@@ -491,7 +494,7 @@ const KNOWN_NON_PASSTHROUGH_COMMANDS: &[&str] = &[
     "gui",
     "statusline",
     "doctor",
-    "dot",
+    "chatgpt-tools",
     "gemini-mcp",
     "cli",
     "self-update",
@@ -684,12 +687,14 @@ BYOK & 원격:
       --check 확인만 · --force 같은 버전 재설치 · 실행 중 서버는 유휴 시 자동 전환
   self-update --auto on|off|status [--json]       자동 업데이트 켜기·끄기·조회 (GUI와 같은 설정)
 
-ChatGPT Dot 연동 (Codex · teamcodex 전용):
-  dot [status|on|off|check|prompt|subs|restart-tunnel|reset-owner] [--json]
-      체크(on)만 켜면 별도 터널/API 키 설정 없이 EGO 브라우저의 ChatGPT Dot으로 즉시 동작(일반 Codex 미사용)
-  dot setup [--mode ego|tunnel] [--model <모델>] [--effort <강도>] [--tunnel-id <ID>] [--org-id <ORG>] [--api-key <키>|--api-key-stdin] [--clear-api-key] [--on|--off] [--json]
-      기본 서브레인 모델·강도 및 고급 서버용 순수 Rust 내장 터널(외부 tunnel-client 불필요) 설정
-  dot mcp-serve [--dot-dir <경로>]                선택적 stdio MCP 서버 진입점
+ChatGPT에서 이 컴퓨터의 파일 보기 (읽기 전용 · teamcodex 서버가 OpenAI 공식 터널로 연결):
+  chatgpt-tools [status|on|off] [--json]          상태와 다음 할 일 · 켜기 · 끄기(다음 호출부터 거절)
+  chatgpt-tools setup [--json]                    터널 ID와 API 키를 물어 저장 (파이프면 두 줄로)
+  chatgpt-tools folders [add|remove <경로>] [--json]
+      보여 줄 git 저장소 (처음엔 없음 · git이 추적하는 파일만, 비밀 파일 꼴은 제외)
+  chatgpt-tools pair|reset-owner [--json]         5분 안에 처음 부른 ChatGPT 계정 하나만 허용 · 연결 지우기
+  chatgpt-tools log [--limit <개수>] [--json]     접근 기록 (시각·도구·프로젝트·경로·허용/거절)
+  chatgpt-tools clear-old-data [--json]           없어진 Dot 연동이 남긴 대화 기록 지우기
 
 Gemini 웹 MCP (Antigravity · teamagy 전용):
   gemini-mcp install|status|uninstall [--json]
@@ -2018,7 +2023,7 @@ async fn cmd_run(
             RelayTimeouts::from_config(&cfg),
         )
         .await?;
-        let exit = run_pool_cli(pool, relay_port, &cfg, None, None, &user_args, PoolCliLaunch::WaitBesideRelay).await;
+        let exit = run_pool_cli(pool, relay_port, &cfg, None, &user_args, PoolCliLaunch::WaitBesideRelay).await;
         let _ = shut_tx.send(true);
         return exit;
     }
@@ -2039,7 +2044,7 @@ async fn cmd_run(
     };
 
     // The server is its own daemon process: nothing here needs to outlive the hand-over.
-    run_pool_cli(pool, port, &cfg, Some(config_path), verified_pid, &user_args, PoolCliLaunch::HandOver).await
+    run_pool_cli(pool, port, &cfg, verified_pid, &user_args, PoolCliLaunch::HandOver).await
 }
 
 /// Final pool CLI argv for `run` / `resume`: teamproxy's own flags removed, the resume
@@ -2153,12 +2158,11 @@ async fn run_pool_cli(
     pool: PoolKind,
     port: u16,
     cfg: &TeamProxyConfig,
-    config_path: Option<&Path>,
     verified_pid: Option<u32>,
     user_args: &[String],
     launch: PoolCliLaunch,
 ) -> Result<i32> {
-    match pool_cli_command(pool, port, cfg, config_path, verified_pid, user_args).await? {
+    match pool_cli_command(pool, port, cfg, verified_pid, user_args).await? {
         Some(cmd) => launch_pool_cli(pool, cmd, launch).await,
         None => Ok(0),
     }
@@ -2170,7 +2174,6 @@ async fn pool_cli_command(
     pool: PoolKind,
     port: u16,
     cfg: &TeamProxyConfig,
-    config_path: Option<&Path>,
     verified_pid: Option<u32>,
     user_args: &[String],
 ) -> Result<Option<Command>> {
@@ -2200,14 +2203,7 @@ async fn pool_cli_command(
         PoolKind::Codex => {
             assert_safe_codex_args(user_args)?;
             let bin = resolve_codex_cli_bin();
-            let dot_on = teamproxy_core::dot_bridge::is_dot_enabled_in(
-                &teamproxy_core::dot_bridge::resolve_dot_dir(Some(cfg), config_path),
-            );
-            let router = if dot_on {
-                None
-            } else {
-                teamproxy_core::providers::codex::resolve_codex_router(cfg)?
-            };
+            let router = teamproxy_core::providers::codex::resolve_codex_router(cfg)?;
             let final_args = build_codex_proxy_args(
                 port,
                 user_args,
@@ -6823,7 +6819,7 @@ mod tests {
             ("install", "install [--pools"),
             ("uninstall", "uninstall [--pools"),
             ("doctor", "doctor [--json]"),
-            ("dot", "dot [status|on|off"),
+            ("chatgpt-tools", "chatgpt-tools folders [add|remove <경로>]"),
             ("gui", "gui "),
             ("gemini-mcp", "gemini-mcp relay install"),
             ("self-update", "self-update --auto on|off|status"),

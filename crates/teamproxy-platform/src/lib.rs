@@ -1706,38 +1706,6 @@ pub fn find_ego_browser_from(
     path_var: Option<std::ffi::OsString>,
     candidates: &[PathBuf],
 ) -> Option<PathBuf> {
-    find_named_binary_from("ego-browser", override_path, path_var, candidates)
-}
-
-/// Environment override for the official OpenAI `tunnel-client` executable (an absolute path).
-/// When set, it alone decides.
-pub const TUNNEL_CLIENT_ENV: &str = "TEAMPROXY_TUNNEL_CLIENT";
-
-/// The installed OpenAI Secure MCP Tunnel daemon (`tunnel-client`): [`TUNNEL_CLIENT_ENV`] when
-/// set, else `PATH`, else the per-OS install locations.
-pub fn find_tunnel_client() -> Option<PathBuf> {
-    find_tunnel_client_from(
-        std::env::var_os(TUNNEL_CLIENT_ENV),
-        std::env::var_os("PATH"),
-        &imp::default_tunnel_client_candidates(),
-    )
-}
-
-/// [`find_tunnel_client`] over explicit inputs.
-pub fn find_tunnel_client_from(
-    override_path: Option<std::ffi::OsString>,
-    path_var: Option<std::ffi::OsString>,
-    candidates: &[PathBuf],
-) -> Option<PathBuf> {
-    find_named_binary_from("tunnel-client", override_path, path_var, candidates)
-}
-
-fn find_named_binary_from(
-    bin_name: &str,
-    override_path: Option<std::ffi::OsString>,
-    path_var: Option<std::ffi::OsString>,
-    candidates: &[PathBuf],
-) -> Option<PathBuf> {
     let runnable = |p: &Path| {
         p.is_absolute() && p.to_str().is_some_and(|s| imp::resolve_binary_in_path_var(s, std::ffi::OsStr::new("")).is_some())
     };
@@ -1746,7 +1714,7 @@ fn find_named_binary_from(
         return runnable(&p).then_some(p);
     }
     path_var
-        .and_then(|pv| imp::resolve_binary_in_path_var(bin_name, &pv))
+        .and_then(|pv| imp::resolve_binary_in_path_var("ego-browser", &pv))
         .or_else(|| candidates.iter().find(|c| runnable(c)).cloned())
 }
 
@@ -3208,6 +3176,22 @@ pub fn open_for_read_nofollow(path: &Path) -> std::io::Result<Option<std::fs::Fi
     imp::open_for_read_nofollow(path)
 }
 
+/// Open the regular file `rel` (one name per element) inside the directory `root` for reading.
+///
+/// `root` must be the real path (no link in it). No link is followed anywhere, neither in `root`
+/// nor on the way down nor at the end, and the opened handle itself is what was checked — so a
+/// file or directory swapped for a link after an earlier check is never read through.
+/// `Ok(None)` = there is a link on the way, or it is not a regular file.
+pub fn open_regular_beneath(root: &Path, rel: &[&str]) -> std::io::Result<Option<std::fs::File>> {
+    if rel.iter().any(|name| name.is_empty() || matches!(*name, "." | "..") || name.contains('/')) {
+        return Ok(None);
+    }
+    match imp::open_beneath_nofollow(root, rel)? {
+        Some(file) if file.metadata()?.is_file() => Ok(Some(file)),
+        _ => Ok(None),
+    }
+}
+
 /// Try to take the exclusive OS lock on the private lock file `path` (created owner-only when
 /// missing; its parent must exist) without blocking. `Ok(None)` while another open handle —
 /// in this process or any other — holds it. Dropping the returned [`PrivateFileLock`] explicitly
@@ -3815,34 +3799,6 @@ mod tests {
     }
 
     #[test]
-    fn tunnel_client_is_found_by_override_then_path_then_install_locations() {
-        let base = unique_test_dir("tunnel-client");
-        let on_path = base.join("path");
-        let installed = base.join("installed");
-        std::fs::create_dir_all(&on_path).unwrap();
-        std::fs::create_dir_all(&installed).unwrap();
-        let name = format!("tunnel-client{}", std::env::consts::EXE_SUFFIX);
-        let exe = std::env::current_exe().unwrap();
-        std::fs::copy(&exe, on_path.join(&name)).unwrap();
-        std::fs::copy(&exe, installed.join(&name)).unwrap();
-        let missing = base.join("missing").join(&name);
-        let path_var = Some(std::env::join_paths([&on_path]).unwrap());
-        let empty_path = Some(std::env::join_paths([base.join("empty")]).unwrap());
-        let candidates = [missing.clone(), installed.join(&name)];
-
-        assert_eq!(find_tunnel_client_from(Some(exe.clone().into()), None, &[]), Some(exe));
-        assert_eq!(find_tunnel_client_from(Some(missing.clone().into()), path_var.clone(), &candidates), None);
-        assert_eq!(find_tunnel_client_from(Some(name.clone().into()), path_var.clone(), &candidates), None);
-        let found = find_tunnel_client_from(None, path_var, &candidates).unwrap();
-        assert_eq!(found.parent(), Some(on_path.as_path()));
-        assert_eq!(find_tunnel_client_from(None, empty_path.clone(), &candidates), Some(installed.join(&name)));
-        assert_eq!(find_tunnel_client_from(None, None, &candidates), Some(installed.join(&name)));
-        assert_eq!(find_tunnel_client_from(None, empty_path, &[missing]), None);
-        assert!(imp::default_tunnel_client_candidates().iter().all(|c| c.is_absolute()));
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
     fn unique_private_dirs_are_fresh_private_and_never_reused() {
         let parent = unique_test_dir("unique-private").join("tmp");
         let a = create_unique_private_dir(&parent, "codex-home-").unwrap();
@@ -3862,6 +3818,44 @@ mod tests {
         }
         assert_eq!(private_temp_root(), default_config_dir().join("teamproxy").join("tmp"));
         let _ = std::fs::remove_dir_all(parent.parent().unwrap());
+    }
+
+    /// A regular file opens; a link at the end, on the way or in the root itself, a folder, a
+    /// pipe and every name that is not one plain part do not.
+    #[test]
+    fn open_regular_beneath_follows_no_link_anywhere() {
+        use std::io::Read as _;
+        let made = unique_test_dir("beneath");
+        let base = strip_windows_verbatim(&std::fs::canonicalize(&made).unwrap());
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::write(root.join("dir/file"), "inside").unwrap();
+        std::fs::write(base.join("file"), "outside").unwrap();
+
+        let mut text = String::new();
+        let mut file = open_regular_beneath(&root, &["dir", "file"]).unwrap().unwrap();
+        file.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "inside");
+        assert!(open_regular_beneath(&root, &["dir", "none"]).is_err());
+        for rel in [&["..", "file"][..], &["dir", ".", "file"], &["dir/file"], &["", "file"], &[]] {
+            assert!(open_regular_beneath(&root, rel).unwrap().is_none(), "{rel:?}");
+        }
+        assert!(open_regular_beneath(Path::new("root"), &["dir", "file"]).unwrap().is_none(), "relative root");
+
+        if current_os_installer_kind() == InstallerKind::PosixShell {
+            let make = |program: &str, args: &[&str]| {
+                assert!(std::process::Command::new(program).args(args).current_dir(&base).status().unwrap().success());
+            };
+            make("ln", &["-s", "../file", "root/link"]);
+            make("ln", &["-s", "..", "root/up"]);
+            make("ln", &["-s", "root", "alias"]);
+            make("mkfifo", &["root/pipe"]);
+            for rel in [&["link"][..], &["up", "file"], &["dir"], &["pipe"]] {
+                assert!(open_regular_beneath(&root, rel).unwrap().is_none(), "{rel:?}");
+            }
+            assert!(open_regular_beneath(&base.join("alias"), &["dir", "file"]).unwrap().is_none());
+        }
+        let _ = std::fs::remove_dir_all(&made);
     }
 
     #[test]

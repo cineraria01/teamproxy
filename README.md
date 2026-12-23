@@ -140,6 +140,12 @@ teamclaude remote use <https://host.ts.net:8443> --token-file <경로>
 teamclaude statusline
 teamcodex statusline --mcp
 
+# ChatGPT에서 이 컴퓨터의 파일 보기 (기본 꺼짐 · 읽기 전용)
+teamproxy chatgpt-tools                  # 상태와 다음 할 일
+teamproxy chatgpt-tools setup            # 터널 ID · API 키를 물어 저장
+teamproxy chatgpt-tools folders [add|remove <저장소 폴더>]
+teamproxy chatgpt-tools on / off / pair / reset-owner / log / clear-old-data
+
 # Gemini 웹 MCP (기본 미등록)
 teamagy gemini-mcp install     # Antigravity에 등록
 teamagy gemini-mcp status      # 등록 상태 보기
@@ -152,6 +158,21 @@ teamagy gemini-mcp relay new <대화키>
 teamagy gemini-mcp relay off <대화키>
 teamagy gemini-mcp relay default on|off|status [--account <계정>] [--model <모델>] [--effort <강도>] [--json]
 ```
+
+**ChatGPT에서 이 컴퓨터의 파일 보기**
+
+ChatGPT가 허용한 git 저장소의 파일을 찾고 읽습니다. 고치거나 명령을 실행하는 도구는 없습니다. 연결은 OpenAI의 공식 Secure MCP Tunnel로 하고, `teamcodex` 서버 안에서 돕니다(따로 설치할 것 없음, Codex 요청은 늘 그대로 Codex로 갑니다).
+
+1. [OpenAI 플랫폼](https://platform.openai.com/settings/organization/tunnels)에서 터널을 만들고, 그 터널을 쓸 [API 키](https://platform.openai.com/settings/organization/api-keys)(권한 Tunnels Read + Use)를 만듭니다.
+2. `teamproxy chatgpt-tools setup`에 터널 ID와 API 키를 넣습니다.
+3. `teamproxy chatgpt-tools folders add <저장소 폴더>`로 보여 줄 저장소를 더합니다. 처음에는 하나도 없습니다.
+4. `teamproxy chatgpt-tools on`으로 켜고, ChatGPT 설정의 커넥터에서 이 터널을 연결합니다.
+5. `teamproxy chatgpt-tools pair`를 실행하고 5분 안에 ChatGPT에서 「내 컴퓨터의 프로젝트 목록을 보여 줘」처럼 한 번 부릅니다. 처음 부른 계정 하나만 앞으로 쓸 수 있습니다.
+
+- **보이는 것**: git이 추적하는 일반 파일만. `.gitignore`로 빠진 파일, 심볼릭 링크, 하위 모듈, `.git` 안은 보이지 않습니다. 추적하더라도 비밀 파일 꼴(`.env*`·`*.pem`·`*.key`·`id_*`·`credentials*` 등)은 거절하고, 내용 속 토큰 모양은 가립니다.
+- **끄기**: `teamproxy chatgpt-tools off` — 다음 호출부터 거절하고 연결을 끊습니다. 계정을 바꾸려면 `reset-owner` 뒤 다시 `pair`.
+- **기록**: `teamproxy chatgpt-tools log` — 시각·도구·프로젝트·경로·허용/거절만 이 컴퓨터에 남깁니다(내용과 검색어는 남기지 않음).
+- 예전 「ChatGPT Dot 연동」은 없어졌습니다. 그때의 대화 기록이 남아 있으면 상태에 크기가 보이고, `clear-old-data`로 지웁니다.
 
 **Gemini 웹 MCP 쓰는 법**
 

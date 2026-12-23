@@ -93,9 +93,6 @@ where
     ]
     .spacing(10)
     .align_y(Alignment::Center);
-    if d.pool == PoolKind::Codex && state.codex_dot.is_enabled() {
-        title_row = title_row.push(chip("Dot 연동 사용 중 · Codex 미사용", p.success, p.success_soft));
-    }
     if let Some(notice) = pending_upgrade_notice(d.running, d.pending_upgrade.as_deref()) {
         title_row = title_row.push(chip(notice, p.warning, p.warning_soft));
     }
@@ -416,9 +413,6 @@ where
         page = page.push(accounts_body).extend(onboarding).push(toolbar).push(now_row).push(cumulative);
     } else {
         page = page.push(toolbar).extend(onboarding).push(now_row).push(cumulative).push(accounts_body);
-    }
-    if state.selected_pool == PoolKind::Codex {
-        page = page.push(crate::views::dot_bridge::card(mode, &state.codex_dot, busy));
     }
     if state.selected_pool == PoolKind::Agy {
         page = page.push(crate::views::gemini_mcp::card(mode, &state.gemini_mcp));
