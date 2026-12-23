@@ -11,7 +11,9 @@
 //!
 //! The answer is remembered per fingerprint. A file that says the same version (a rebuild), an
 //! older one or nothing usable is ignored and not asked again — unless a newer marker appears
-//! that was not there when it was asked — so nothing can restart in a loop.
+//! that was not there when it was asked — so nothing can restart in a loop. A file that gave no
+//! answer (it could not be started, failed, or ran out of time on a busy machine) is asked again
+//! for as long as it is there, waiting twice as long each time up to [`UPGRADE_PROBE_RETRY_MAX`].
 //!
 //! Once detected, `pendingUpgrade` is shown (and withdrawn when the file this process runs is
 //! back, or one that says it is no newer) and the server waits for [`UPGRADE_IDLE_STABLE`] of
@@ -35,6 +37,9 @@ use tokio::time::Instant;
 
 /// How often the binary on disk is checked.
 pub const UPGRADE_POLL_INTERVAL: Duration = Duration::from_secs(15);
+/// The longest wait before a changed file that gave no answer to `--version` is asked again (the
+/// first is two checks, and each next one twice the last).
+pub const UPGRADE_PROBE_RETRY_MAX: Duration = Duration::from_secs(15 * 60);
 /// No upgrade is acted on before the server has run this long (a fresh restart settles first).
 pub const UPGRADE_MIN_UPTIME: Duration = Duration::from_secs(15);
 /// The server must stay idle (`active == 0`) this long before it drains.
@@ -283,12 +288,39 @@ impl UpgradeWatcherConfig {
 /// `<binary> --version` → the version it reports (`None` = not a usable teamproxy binary).
 pub type VersionProbe = Arc<dyn Fn(&Path) -> Option<String> + Send + Sync>;
 
+/// What `<binary> --version` came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeAnswer {
+    /// The version it reported.
+    Version(String),
+    /// It ran to its end and said nothing a teamproxy binary says.
+    Unusable,
+    /// It did not answer: it could not be started, failed, or ran out of time (a busy machine).
+    NoAnswer,
+}
+
+impl ProbeAnswer {
+    pub fn version(&self) -> Option<&str> {
+        match self {
+            Self::Version(v) => Some(v),
+            Self::Unusable | Self::NoAnswer => None,
+        }
+    }
+}
+
+impl From<Option<String>> for ProbeAnswer {
+    fn from(version: Option<String>) -> Self {
+        version.map_or(Self::Unusable, Self::Version)
+    }
+}
+
 /// What a changed file said when it was asked for its version.
 struct Answer {
-    /// The version it reported (`None` = nothing usable, or it failed the pre-shutdown probe).
-    version: Option<String>,
+    said: ProbeAnswer,
     /// The newer version the applied marker named at that moment.
     marker: Option<String>,
+    /// When a file that gave no answer is asked again, and the wait that led there.
+    retry: Option<(Instant, Duration)>,
 }
 
 /// What one check found at the launch path.
@@ -305,7 +337,7 @@ pub struct BinaryUpgradeWatcher {
     cfg: UpgradeWatcherConfig,
     initial: Option<FileFingerprint>,
     started: Instant,
-    probe: VersionProbe,
+    probe: Arc<dyn Fn(&Path) -> ProbeAnswer + Send + Sync>,
     /// Fingerprint at the previous check.
     last_seen: Option<FileFingerprint>,
     answers: HashMap<FileFingerprint, Answer>,
@@ -319,7 +351,7 @@ impl BinaryUpgradeWatcher {
             initial: file_fingerprint(&cfg.launch_exe),
             cfg,
             started: Instant::now(),
-            probe: Arc::new(probe_binary_version),
+            probe: Arc::new(ask_binary_version),
             last_seen: None,
             answers: HashMap::new(),
             announced_version: None,
@@ -330,18 +362,35 @@ impl BinaryUpgradeWatcher {
         &self.cfg.current_version
     }
 
-    pub fn with_version_probe(mut self, probe: VersionProbe) -> Self {
-        self.probe = probe;
+    pub fn with_version_probe<A: Into<ProbeAnswer> + 'static>(
+        mut self,
+        probe: Arc<dyn Fn(&Path) -> A + Send + Sync>,
+    ) -> Self {
+        self.probe = Arc::new(move |exe| probe(exe).into());
         self
     }
 
-    /// Mark the file that was last reported as an upgrade as unusable (e.g. a pre-shutdown probe
-    /// failed) so the server stays up with `pendingUpgrade` intact and does not retry the same
-    /// broken binary, while still detecting a later valid replacement.
-    pub fn reject_current_verified(&mut self) {
-        if let Some(answer) = self.last_seen.and_then(|fp| self.answers.get_mut(&fp)) {
-            answer.version = None;
+    /// The file that was last reported as an upgrade failed its pre-shutdown probe with `said`:
+    /// the server stays up with `pendingUpgrade` intact. A file that answered is not asked again
+    /// (a later replacement still is); one that did not answer is, like any other.
+    pub fn reject_current_verified(&mut self, said: ProbeAnswer) {
+        let said = match said {
+            ProbeAnswer::NoAnswer => ProbeAnswer::NoAnswer,
+            ProbeAnswer::Version(_) | ProbeAnswer::Unusable => ProbeAnswer::Unusable,
+        };
+        if let Some(fp) = self.last_seen {
+            let marker = self.answers.get(&fp).and_then(|a| a.marker.clone());
+            self.remember(fp, said, marker);
         }
+    }
+
+    fn remember(&mut self, fp: FileFingerprint, said: ProbeAnswer, marker: Option<String>) {
+        let retry = (said == ProbeAnswer::NoAnswer).then(|| {
+            let last = self.answers.get(&fp).and_then(|a| a.retry).map_or(self.cfg.poll_interval, |(_, wait)| wait);
+            let wait = (last * 2).min(UPGRADE_PROBE_RETRY_MAX);
+            (Instant::now() + wait, wait)
+        });
+        self.answers.insert(fp, Answer { said, marker, retry });
     }
 
     /// One detection pass: the newer version a verified swapped binary reports, if any.
@@ -372,23 +421,24 @@ impl BinaryUpgradeWatcher {
         let ask = match self.answers.get(&fp) {
             None => settled || marker.is_some(),
             Some(answer) => {
-                !answer.version.as_deref().is_some_and(|v| self.is_newer(v))
-                    && marker.is_some()
-                    && marker != answer.marker
+                !answer.said.version().is_some_and(|v| self.is_newer(v))
+                    && (marker.is_some() && marker != answer.marker
+                        || answer.retry.is_some_and(|(at, _)| Instant::now() >= at))
             }
         };
         if ask {
             let (probe, exe) = (self.probe.clone(), self.cfg.launch_exe.clone());
-            let version = tokio::task::spawn_blocking(move || probe(&exe)).await.ok().flatten();
-            if !version.as_deref().is_some_and(|v| self.is_newer(v)) {
-                tracing::warn!(
-                    "[upgrade] 새 실행 파일({})이 새 판으로 확인되지 않아 이 파일로는 재기동하지 않습니다",
-                    self.cfg.launch_exe.display()
-                );
+            let said = tokio::task::spawn_blocking(move || probe(&exe)).await.unwrap_or(ProbeAnswer::NoAnswer);
+            if !said.version().is_some_and(|v| self.is_newer(v)) {
+                let what = match said {
+                    ProbeAnswer::NoAnswer => "이 --version에 답하지 않아 나중에 다시 묻습니다",
+                    _ => "이 새 판으로 확인되지 않아 이 파일로는 재기동하지 않습니다",
+                };
+                tracing::warn!("[upgrade] 새 실행 파일({}){what}", self.cfg.launch_exe.display());
             }
-            self.answers.insert(fp, Answer { version, marker });
+            self.remember(fp, said, marker);
         }
-        match self.answers.get(&fp).and_then(|a| a.version.as_deref()) {
+        match self.answers.get(&fp).and_then(|a| a.said.version()) {
             Some(v) if self.is_newer(v) => OnDisk::Newer(v.to_string()),
             Some(_) => OnDisk::NotNewer,
             None => OnDisk::Unknown,
@@ -491,15 +541,25 @@ fn parse_version_output(out: &str) -> Option<String> {
 
 /// Run `<exe> --version` (bounded by [`VERSION_PROBE_TIMEOUT`]) and parse its answer.
 pub fn probe_binary_version(exe: &Path) -> Option<String> {
+    match ask_binary_version(exe) {
+        ProbeAnswer::Version(v) => Some(v),
+        ProbeAnswer::Unusable | ProbeAnswer::NoAnswer => None,
+    }
+}
+
+/// [`probe_binary_version`], telling a file that did not answer from one whose answer is no use.
+pub fn ask_binary_version(exe: &Path) -> ProbeAnswer {
     let mut cmd = std::process::Command::new(exe);
     teamproxy_platform::configure_hidden_command(&mut cmd);
-    let mut child = cmd
+    let spawned = cmd
         .arg("--version")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
+        .spawn();
+    let Ok(mut child) = spawned else {
+        return ProbeAnswer::NoAnswer;
+    };
     let deadline = std::time::Instant::now() + VERSION_PROBE_TIMEOUT;
     loop {
         match child.try_wait() {
@@ -508,13 +568,16 @@ pub fn probe_binary_version(exe: &Path) -> Option<String> {
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                return ProbeAnswer::NoAnswer;
             }
         }
     }
     let mut out = String::new();
-    child.stdout.take()?.read_to_string(&mut out).ok()?;
-    parse_version_output(&out)
+    if let Some(mut stdout) = child.stdout.take() {
+        // Not text: an answer, but nothing a teamproxy binary says.
+        let _ = stdout.read_to_string(&mut out);
+    }
+    parse_version_output(&out).into()
 }
 
 #[cfg(test)]
@@ -763,10 +826,68 @@ mod tests {
         }
     }
 
-    /// The real probe on a file that cannot be run: ignored without asking again, until our
-    /// updater's marker says a swap to a newer version finished there (one more question).
+    /// A busy machine, or a file that becomes runnable a moment later: a file that gave no answer
+    /// is asked again, ever less often but never given up on, and only its answer hands over.
+    #[tokio::test(start_paused = true)]
+    async fn a_file_that_gave_no_answer_is_asked_again_at_growing_intervals() {
+        let fx = Fixture::new();
+        let answers = Arc::new(Mutex::new(None::<String>));
+        let (count, says) = (fx.probes.clone(), answers.clone());
+        let mut cfg = fx.cfg(Duration::ZERO);
+        cfg.poll_interval = UPGRADE_POLL_INTERVAL;
+        let mut w = BinaryUpgradeWatcher::new(cfg).with_version_probe(Arc::new(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            match says.lock().unwrap().clone() {
+                Some(v) => ProbeAnswer::Version(v),
+                None => ProbeAnswer::NoAnswer,
+            }
+        }));
+        fx.swap_binary(b"new build on a busy machine");
+        let start = Instant::now();
+        let mut asked_at = Vec::new();
+        while start.elapsed() < Duration::from_secs(3 * 3600) {
+            let before = fx.probes.load(Ordering::SeqCst);
+            assert_eq!(w.check().await, None, "no answer is no ground");
+            if fx.probes.load(Ordering::SeqCst) > before {
+                asked_at.push(start.elapsed());
+            }
+            tokio::time::advance(UPGRADE_POLL_INTERVAL).await;
+        }
+        let gaps: Vec<Duration> = asked_at.windows(2).map(|p| p[1] - p[0]).collect();
+        assert!(gaps.len() >= 8, "{gaps:?}");
+        assert!(gaps.windows(2).all(|g| g[0] <= g[1]), "{gaps:?}");
+        assert!(gaps[0] <= Duration::from_secs(60), "{gaps:?}");
+        assert_eq!(*gaps.last().unwrap(), UPGRADE_PROBE_RETRY_MAX, "still asked, at the longest interval");
+
+        *answers.lock().unwrap() = Some("2.0.22".into());
+        let mut found = None;
+        for _ in 0..=(UPGRADE_PROBE_RETRY_MAX.as_secs() / UPGRADE_POLL_INTERVAL.as_secs()) {
+            tokio::time::advance(UPGRADE_POLL_INTERVAL).await;
+            found = w.check().await;
+            if found.is_some() {
+                break;
+            }
+        }
+        assert_eq!(found.as_deref(), Some("2.0.22"));
+        let asked = fx.probes.load(Ordering::SeqCst);
+        assert_eq!(w.check().await.as_deref(), Some("2.0.22"));
+        assert_eq!(fx.probes.load(Ordering::SeqCst), asked, "an answer is remembered");
+    }
+
+    /// The real probe tells a file that answered from one that did not.
+    #[test]
+    fn a_file_that_cannot_be_run_gives_no_answer() {
+        let fx = Fixture::new();
+        assert_eq!(ask_binary_version(&fx.exe), ProbeAnswer::NoAnswer);
+        assert_eq!(ask_binary_version(&fx.dir.path().join("missing")), ProbeAnswer::NoAnswer);
+        // This test program knows `--list`, not `--version`: it ends with a failure.
+        assert_eq!(ask_binary_version(&std::env::current_exe().unwrap()), ProbeAnswer::NoAnswer);
+    }
+
+    /// The real probe on a file that cannot be run: our updater's marker, saying a swap to a newer
+    /// version finished there, is one more question at once, ahead of the next retry.
     #[tokio::test]
-    async fn an_unrunnable_file_is_asked_again_only_when_a_newer_marker_appears() {
+    async fn an_unrunnable_file_is_asked_at_once_when_a_newer_marker_appears() {
         let fx = Fixture::new();
         let count = fx.probes.clone();
         let mut w = BinaryUpgradeWatcher::new(fx.cfg(Duration::ZERO)).with_version_probe(Arc::new(move |exe| {
