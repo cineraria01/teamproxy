@@ -56,7 +56,7 @@ args = ["statusline", "--mcp", "--pool", "codex"]
 
 | 풀 | 저절로 붙는 옵션 | 이것을 주면 붙지 않음 |
 |---|---|---|
-| Claude | `--dangerously-skip-permissions` | `--permission-mode` · `--allow-dangerously-skip-permissions` |
+| Claude | `--dangerously-skip-permissions` | `--permission-mode` · `--permission-prompt-tool` · `--permission-prompts` · `--allow-dangerously-skip-permissions` |
 | Codex | `--dangerously-bypass-approvals-and-sandbox` | `-s`/`--sandbox` · `-a`/`--ask-for-approval` · `--approve-for-me` · `--full-auto` · `-c sandbox_mode=…` · `-c approval_policy=…` |
 | Antigravity | `--dangerously-skip-permissions` | `--mode` · `--sandbox` |
 | Grok | `--always-approve` | `--permission-mode` · `--sandbox` |

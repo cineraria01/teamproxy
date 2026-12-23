@@ -64,8 +64,28 @@ teamclaude accounts                 # 풀마다 확인
 
 ### 2-1. Claude 장기 토큰(`claude setup-token`) 계정
 
-갱신 토큰 없이 약 1년 쓰는 계정이다. 이미 설정에 들어 있는 계정은 그대로 쓰인다. 예전에 이런 계정을 한꺼번에 넣던 스크립트는
-Rust 판에 없다. 프록시가 이 계정을 다루는 방식은 [runbook](../runbooks/claude-setup-token-accounts.md)에 있다.
+갱신 토큰 없이 약 1년 쓰는 계정이다. `teamclaude login` 계정은 약 한 달 뒤 `Refresh token expired`로 끊기지만 이 계정은 그 만료가 없고,
+토큰이 바뀌지 않으므로 같은 토큰을 여러 머신에 넣어도 서로 끊지 않는다.
+
+1. 발급(계정마다, Claude Code 세션 밖의 일반 터미널에서). 브라우저에서 그 계정으로 승인하고 출력된 `sk-ant-oat01-…`를 복사한다.
+   ```sh
+   env -u ANTHROPIC_BASE_URL -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_API_KEY ~/.local/bin/claude setup-token
+   ```
+2. 길이가 **108자**인지 본다. 터미널 줄바꿈에서 끝 글자가 빠져 107자 무효 토큰이 된 일이 두 번 있었다.
+   ```sh
+   pbpaste | tr -d '[:space:]' | wc -c     # Linux는 pbpaste 대신 wl-paste 또는 xclip -o -selection clipboard
+   ```
+3. 이름을 정해 넣는다. 토큰은 표준 입력으로만 지나가 명령 인자·셸 기록·출력에 남지 않는다.
+   ```sh
+   pbpaste | tr -d '[:space:]' | sed 's/.*/{"accessToken":"&"}/' | teamclaude import --name lt-1 --file /dev/stdin
+   ```
+   - 같은 이름의 장기 토큰 계정이 있으면 토큰만 바뀌고 순서·우선순위·켜짐은 그대로다(교체할 때도 같은 명령).
+   - 그 이름이 로그인(갱신 방식)·API 키 계정이거나, 같은 토큰이 다른 이름으로 이미 있으면 저장하지 않는다.
+   - 넣을 때 프로필 조회가 **403이면 정상**(권한이 없을 뿐)이고, 401이면 무효 토큰이라 저장하지 않는다.
+   - Windows에는 `/dev/stdin`이 없다. `{"accessToken":"…"}`를 파일로 만들어 `--file <파일>`로 넣고 그 파일을 지운다.
+4. 실행 중인 서버에는 바로 반영된다. 계정 이메일을 알 수 없으니 어느 이름이 어느 계정인지, 언제 발급했는지 적어 둔다(약 1년 뒤 교체).
+
+프록시가 이 계정을 다루는 방식은 [runbook](../runbooks/claude-setup-token-accounts.md)에 있다.
 
 ## 3. 설정
 
