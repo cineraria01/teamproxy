@@ -3518,7 +3518,8 @@ async fn forward_request(
             //    A request that has excluded every account is judged on the pool as a whole, minus
             //    the accounts that refused its authentication: those have room but cannot serve it.
             let live = shared.account_manager.enabled_non_error_account_ids();
-            if live.iter().all(|id| eff_exclude.contains(id)) {
+            let all_tried = live.iter().all(|id| eff_exclude.contains(id));
+            if all_tried {
                 eff_exclude.retain(|id| auth401.contains_key(id));
             }
             let reason = shared
@@ -3544,6 +3545,19 @@ async fn forward_request(
                 }
                 // A slot frees within seconds: never another account's reset, never a long wait.
                 AcquireFailureReason::AllCapped => {
+                    // An account this request already tried still has a free slot: nothing is busy,
+                    // the upstream refused. Its last 429 is the answer (not for Agy, whose saved 429
+                    // may carry another account's quota reset days away).
+                    if all_tried
+                        && pool != PoolKind::Agy
+                        && shared
+                            .account_manager
+                            .any_usable(Some(&eff_exclude), current_model.as_deref())
+                    {
+                        if let Some((st, hdrs, bytes)) = last_429 {
+                            return build_buffered_response(st, &hdrs, bytes);
+                        }
+                    }
                     return pool_short_retry(pool, "every account is busy (at its concurrency limit).");
                 }
                 AcquireFailureReason::SwitchDraining

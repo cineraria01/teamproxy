@@ -3956,6 +3956,42 @@ async fn a_pool_that_is_only_busy_answers_503_with_a_short_retry() {
     up.handle.abort();
 }
 
+/// One account refused this request for a moment, the other is used up: nothing is busy, so the
+/// answer is the upstream's own last 429, not the short "every account is busy" retry.
+#[tokio::test]
+async fn a_momentary_429_next_to_a_used_up_account_answers_the_upstreams_429() {
+    let up = raw_upstream(|head, _| {
+        if head.contains("bearer tok-brief") {
+            return vec![Step::Send(json_reply(
+                "429 Too Many Requests",
+                "retry-after: 2\r\n",
+                r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#,
+            ))];
+        }
+        let reset = now_ms() / 1000 + 3600;
+        vec![Step::Send(json_reply(
+            "429 Too Many Requests",
+            &format!(
+                "retry-after: 3600\r\nanthropic-ratelimit-unified-status: rejected\r\nanthropic-ratelimit-unified-5h-utilization: 1.0\r\nanthropic-ratelimit-unified-5h-reset: {reset}\r\nx-codex-primary-used-percent: 100\r\nx-codex-primary-window-minutes: 300\r\nx-codex-primary-reset-at: {reset}\r\n"
+            ),
+            r#"{"type":"error","error":{"type":"rate_limit_error","message":"used up"}}"#,
+        ))]
+    })
+    .await;
+    for (i, (pool, path, body)) in DEAD_END_REQUESTS.into_iter().take(2).enumerate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proxy = start_proxy_server(dead_end_config(pool, &up, &["brief", "spent"], &tmp), None, false)
+            .await
+            .unwrap();
+        let (status, retry, text, v) = dead_end(&proxy, path, body).await;
+        assert_eq!((status, text.as_str()), (StatusCode::TOO_MANY_REQUESTS, "used up"), "{pool:?}: {v}");
+        assert_eq!(retry, Some(3600), "{pool:?}");
+        assert_eq!(up.heads.lock().unwrap().len(), 2 * (i + 1), "{pool:?}: one try per account");
+        proxy.shutdown(Duration::from_secs(2)).await;
+    }
+    up.handle.abort();
+}
+
 /// Logins that need a new sign-in next to an account at its limit: waiting helps, so the answer is
 /// the limit (with its reset), whether the login was known bad or refused this very request.
 #[tokio::test]
