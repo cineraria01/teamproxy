@@ -1269,31 +1269,70 @@ pub(crate) fn hand_over_process(cmd: &mut Command) -> std::io::Result<i32> {
     Err(cmd.exec())
 }
 
-/// The terminal on stdin with echo, line editing and signal keys off, until dropped.
+/// The terminal on stdin with echo, line editing and signal keys off, until dropped — or until
+/// SIGTERM ends the process, which never runs a `Drop`.
 pub(crate) struct HiddenInput {
-    saved: String,
+    saved: &'static libc::termios,
+    on_sigterm: libc::sighandler_t,
+}
+
+/// The mode [`end_with_terminal_restored`] puts back.
+static TERMINAL_MODE: std::sync::atomic::AtomicPtr<libc::termios> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Signal handler: only async-signal-safe calls (atomics, tcsetattr, signal, raise).
+extern "C" fn end_with_terminal_restored(signal: libc::c_int) {
+    let mode = TERMINAL_MODE.load(std::sync::atomic::Ordering::SeqCst);
+    // SAFETY: `mode` is null or a leaked termios; the raised signal ends the process as it would
+    // have without this handler, once the handler returns.
+    unsafe {
+        if !mode.is_null() {
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, mode);
+        }
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
 }
 
 impl HiddenInput {
     pub(crate) fn begin() -> std::io::Result<Self> {
-        let guard = Self { saved: stty(&["-g"])?.trim().to_string() };
-        stty(&["-echo", "-icanon", "-isig", "min", "1", "time", "0"])?;
+        let mut mode = std::mem::MaybeUninit::<libc::termios>::zeroed();
+        // SAFETY: tcgetattr fills `mode`, all of whose fields are plain integers.
+        let saved = unsafe {
+            if libc::tcgetattr(libc::STDIN_FILENO, mode.as_mut_ptr()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            mode.assume_init()
+        };
+        let mut hidden = saved;
+        hidden.c_lflag &= !(libc::ECHO | libc::ICANON | libc::ISIG);
+        hidden.c_cc[libc::VMIN] = 1;
+        hidden.c_cc[libc::VTIME] = 0;
+        // Leaked (once per key asked for): a signal may read it at any moment.
+        let saved = Box::into_raw(Box::new(saved));
+        TERMINAL_MODE.store(saved, std::sync::atomic::Ordering::SeqCst);
+        let handler = end_with_terminal_restored as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        // SAFETY: the handler makes async-signal-safe calls only; `saved` is never freed.
+        let guard = unsafe { Self { saved: &*saved, on_sigterm: libc::signal(libc::SIGTERM, handler) } };
+        set_stdin_mode(&hidden)?;
         Ok(guard)
     }
 }
 
 impl Drop for HiddenInput {
     fn drop(&mut self) {
-        let _ = stty(&[self.saved.as_str()]);
+        let _ = set_stdin_mode(self.saved);
+        // SAFETY: puts back the disposition `begin` replaced.
+        unsafe { libc::signal(libc::SIGTERM, self.on_sigterm) };
     }
 }
 
-fn stty(args: &[&str]) -> std::io::Result<String> {
-    let out = Command::new("stty").args(args).stdin(Stdio::inherit()).output()?;
-    if !out.status.success() {
-        return Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_string()));
+fn set_stdin_mode(mode: &libc::termios) -> std::io::Result<()> {
+    // SAFETY: `mode` is a live termios for the call.
+    if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSADRAIN, mode) } != 0 {
+        return Err(std::io::Error::last_os_error());
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(())
 }
 
 pub(crate) fn activate_current_app() {}
@@ -1603,6 +1642,57 @@ mod tests {
     fn kill_is_found_without_path() {
         let bin = kill_bin();
         assert!(bin.starts_with('/') && Path::new(bin).exists(), "{bin}");
+    }
+
+    /// Not a test of its own: it asks for a hidden key until it is stopped, for
+    /// [`a_terminal_asked_for_a_hidden_key_gets_its_mode_back_when_the_process_is_ended`].
+    #[test]
+    fn hidden_key_stand_in() {
+        if std::env::args().any(|a| a.starts_with("--skip=stand-in:")) {
+            let _hidden = HiddenInput::begin().unwrap();
+            teamproxy_testkit::StandIn::print_and_wait("");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_terminal_asked_for_a_hidden_key_gets_its_mode_back_when_the_process_is_ended() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::process::ExitStatusExt;
+        use std::ptr::null_mut;
+        const EDITING: libc::tcflag_t = libc::ECHO | libc::ICANON | libc::ISIG;
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: both descriptors are written before they are read, and owned once from here on.
+        let (_master, terminal) = unsafe {
+            assert_eq!(libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), null_mut()), 0);
+            (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+        };
+        let mode = || {
+            let mut now = std::mem::MaybeUninit::<libc::termios>::zeroed();
+            // SAFETY: tcgetattr fills `now`, all of whose fields are plain integers.
+            unsafe {
+                assert_eq!(libc::tcgetattr(terminal.as_raw_fd(), now.as_mut_ptr()), 0);
+                now.assume_init().c_lflag
+            }
+        };
+        let before = mode();
+        assert_eq!(before & EDITING, EDITING);
+
+        let asking = teamproxy_testkit::StandIn::new("imp::tests::hidden_key_stand_in");
+        let child = Command::new(&asking.program)
+            .args(&asking.args)
+            .stdin(terminal.try_clone().unwrap())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        asking.has_printed().await;
+        let asked = mode();
+        // SAFETY: kill(2) takes two integers; the child is not reaped yet, so the pid is its own.
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+        let ended = teamproxy_testkit::wait_child(child).status;
+        assert_eq!(asked & EDITING, 0, "nothing typed is shown");
+        assert_eq!(ended.signal(), Some(libc::SIGTERM), "still ended by the signal: {ended}");
+        assert_eq!(mode(), before);
     }
 
     fn unit_config(env_value: &str) -> ServiceConfig {
