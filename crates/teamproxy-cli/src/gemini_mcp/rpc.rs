@@ -20,6 +20,8 @@ pub const MAX_WAIT_SECONDS: u64 = 25;
 pub const TOOL_NAMES: [&str; 5] =
     ["gemini_status", "gemini_models", "gemini_task_start", "gemini_task_status", "gemini_task_cancel"];
 const INSTRUCTIONS: &str = "Gemini 웹 에이전트에 사용자가 명시적으로 맡긴 일만 보냅니다. 긴 일은 gemini_task_start로 맡기고 하던 일을 계속하다가 gemini_task_status로 확인하세요. 상태가 needs_approval이면 사용자에게 Gemini 웹에서 직접 확인하라고 안내하고, 대신 승인하거나 다시 보내지 마세요.\nSends only jobs the user explicitly asked to hand to the Gemini web agent. Start long jobs with gemini_task_start, keep working, then poll gemini_task_status. On needs_approval, ask the user to confirm in Gemini web themselves; never approve or resend on their behalf.";
+/// How long a server told to stop by a signal still waits for its client to read the last answers.
+const STOP_FLUSH_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 const MAX_TASK_ID_CHARS: usize = 200;
 const MAX_ACCOUNT_CHARS: usize = 160;
 const MAX_CONVERSATION_KEY_CHARS: usize = 200;
@@ -582,7 +584,7 @@ pub async fn serve_until<R, W>(
 {
     let mut stop = std::pin::pin!(stop);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let writer_task = tokio::spawn(async move {
+    let mut writer_task = tokio::spawn(async move {
         let mut writer = writer;
         while let Some(line) = rx.recv().await {
             if writer.write_all(line.as_bytes()).await.is_err()
@@ -597,6 +599,7 @@ pub async fn serve_until<R, W>(
     // Kept across loop turns: a partly read line survives another branch winning the select.
     let mut buf = Vec::new();
     let mut calls = tokio::task::JoinSet::new();
+    let mut stopped = false;
     loop {
         tokio::select! {
             read = reader.read_until(b'\n', &mut buf) => {
@@ -618,7 +621,10 @@ pub async fn serve_until<R, W>(
                 });
             }
             Some(_) = calls.join_next(), if !calls.is_empty() => {}
-            _ = &mut stop => break,
+            _ = &mut stop => {
+                stopped = true;
+                break;
+            }
         }
     }
     // Input closed (or told to stop): the client is gone — stop the jobs (their web calls drop), then let the
@@ -626,5 +632,15 @@ pub async fn serve_until<R, W>(
     service.shutdown().await;
     while calls.join_next().await.is_some() {}
     drop(tx);
-    let _ = writer_task.await;
+    // After EOF every answer is written however slowly it is read; a signal, then or before, ends
+    // the wait for a client that does not read.
+    if !stopped {
+        tokio::select! {
+            _ = &mut writer_task => return,
+            _ = &mut stop => {}
+        }
+    }
+    if tokio::time::timeout(STOP_FLUSH_GRACE, &mut writer_task).await.is_err() {
+        writer_task.abort();
+    }
 }

@@ -1094,6 +1094,59 @@ fn fake_ego_browser_nodejs_entry() {
     }
 }
 
+/// `serve` in the middle of writing one answer line far larger than any pipe holds: its first byte
+/// was read, so the write is under way and stays blocked until somebody reads on.
+fn serve_blocked_on_its_output(home: &Path) -> std::process::Child {
+    use std::io::Read as _;
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+    let batch = Value::Array(vec![list; 200]);
+    let mut child = cli(home, &home.join("mcp_config.json"), &["agy", "gemini-mcp", "serve"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.as_mut().unwrap(), "{batch}").unwrap();
+    let mut first = [0u8; 1];
+    child.stdout.as_mut().unwrap().read_exact(&mut first).unwrap();
+    assert_eq!(&first, b"[");
+    child
+}
+
+#[test]
+fn a_signal_ends_a_server_whose_output_nobody_reads() {
+    for signal in ["-TERM", "-INT"] {
+        for stdin_closed in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let mut child = serve_blocked_on_its_output(home.path());
+            let stdin = child.stdin.take().filter(|_| !stdin_closed);
+            let sent = Command::new("kill").args([signal, &child.id().to_string()]).status();
+            if !sent.is_ok_and(|s| s.success()) {
+                // No signals on this OS.
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            // Its stdout stays open and unread until it has ended.
+            let out = wait_child(child);
+            assert_eq!(out.status.code(), Some(0), "{signal}, stdin closed: {stdin_closed}");
+            drop(stdin);
+        }
+    }
+}
+
+#[test]
+fn closing_stdin_still_writes_the_whole_answer_to_a_slow_reader() {
+    use std::io::Read as _;
+    let home = tempfile::tempdir().unwrap();
+    let mut child = serve_blocked_on_its_output(home.path());
+    drop(child.stdin.take());
+    let mut rest = String::from("[");
+    child.stdout.take().unwrap().read_to_string(&mut rest).unwrap();
+    assert!(rest.len() > 256 * 1024, "larger than a pipe: {}", rest.len());
+    let answers: Value = serde_json::from_str(rest.trim_end()).unwrap();
+    assert_eq!(answers.as_array().unwrap().len(), 200);
+    assert_eq!(wait_child(child).status.code(), Some(0));
+}
+
 #[test]
 fn a_signal_stops_the_running_ego_browser_too() {
     /// Ends the fake browser this test started even when the assertion fails.
