@@ -23,7 +23,7 @@ use teamproxy_core::byok::{
 };
 use teamproxy_core::config::{
     atomic_config_update, get_quota_cache_path,
-    load_config, load_or_create_config, now_ms, plan_oauth_import, pool_config_mismatch, pool_config_path,
+    load_config, load_or_create_config, now_ms, place_oauth_import, pool_config_mismatch, pool_config_path,
     read_server_state, redact_log_line, relative_shared_byok_config,
     shared_byok_location_for_configs, load_config_readonly, AccountConfig,
     OAuthImportInput, PoolKind, RemoteClientConfig, RemoteConfig, ServerStateFile,
@@ -5161,7 +5161,7 @@ async fn run_browser_login(
 }
 
 /// Write a fresh login to the pool config, then revoke the Codex refresh token it replaced — only
-/// the one `plan_oauth_import` proved to be the same account's. Returns the saved account name
+/// the one `place_oauth_import` proved to be the same account's. Returns the saved account name
 /// and the config as written.
 async fn save_browser_login(
     pool: PoolKind,
@@ -5337,7 +5337,7 @@ fn apply_oauth_import(
         }
         None => None,
     };
-    let planned = plan_oauth_import(accounts, input);
+    let planned = place_oauth_import(accounts, input)?;
     if let Some(target) = reauth_target {
         if planned.index != target_idx {
             return Err(anyhow!(

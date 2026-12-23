@@ -34,7 +34,7 @@ use teamproxy_core::cli_tools::{
 use teamproxy_core::codex_session::is_codex_session_id;
 use teamproxy_core::config::{
     atomic_config_update, clear_server_state, get_config_path, load_config, load_config_readonly, load_or_create_config, now_ms,
-    plan_oauth_import, pool_config_mismatch, pool_config_path, redact_log_line,
+    place_oauth_import, pool_config_mismatch, pool_config_path, redact_log_line,
     relative_shared_byok_config, validate_account_name, AccountConfig, OAuthImportInput, PoolKind,
     RemoteClientConfig,
     RemoteConfig, TeamProxyConfig,
@@ -95,8 +95,8 @@ use teamproxy_server::remote::{
     valid_remote_token, RelayTimeouts,
 };
 use teamproxy_server::upgrade_watcher::{
-    current_process_supervision, watcher_for_this_process, BinaryUpgradeWatcher, HandOver,
-    UpgradeHost, UPGRADE_DRAIN_TIMEOUT,
+    ask_binary_version, current_process_supervision, watcher_for_this_process, BinaryUpgradeWatcher,
+    HandOver, ProbeAnswer, UpgradeHost, UPGRADE_DRAIN_TIMEOUT,
 };
 use teamproxy_server::{start_proxy_server, TEAMPROXY_VERSION};
 
@@ -1122,7 +1122,7 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
                 let mut watcher = teamproxy_platform::SignalWatcher::new();
                 while !matches!(watcher.next().await, teamproxy_platform::ProcessSignal::Shutdown) {}
             },
-            teamproxy_server::upgrade_watcher::probe_binary_version,
+            ask_binary_version,
         )
         .await;
         let drained = drain_remote_relay(&shut_tx, &open_connections, UPGRADE_DRAIN_TIMEOUT).await;
@@ -1170,7 +1170,7 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
         &handle,
         launch_exe.as_deref(),
         wait_for_shutdown_signal(&handle),
-        teamproxy_server::upgrade_watcher::probe_binary_version,
+        ask_binary_version,
     )
     .await;
     if let Some(task) = auto_update {
@@ -1239,15 +1239,16 @@ async fn wait_upgrade_idle_ready(
 }
 
 /// Wait for either a shutdown signal or an idle upgrade whose replacement binary passes a
-/// pre-shutdown probe (`probe_binary_version`) **before** arming draining:
+/// pre-shutdown probe (`ask_binary_version`) **before** arming draining:
 /// 1. Wait for continuous idleness (`wait_until_idle_ready`, draining stays `false`).
 /// 2. Run `probe` via `spawn_blocking` while racing `shutdown` (so requests keep flowing and a
 ///    shutdown signal during the probe is never lost — audit #1 + low #21).
 /// 3. If the probe fails, never arm draining, keep `pendingUpgrade` intact, reject the broken
-///    fingerprint, log the error, and keep running (#52).
+///    fingerprint, log the error, and keep running (#52). A file that only gave no answer is asked
+///    again later by the watcher.
 /// 4. Only after the probe succeeds, call `host.try_begin_upgrade_drain()` atomically; if a
 ///    request raced in during the probe (`false`), loop back to idle waiting.
-async fn wait_for_verified_upgrade_with<H, S, P>(
+async fn wait_for_verified_upgrade_with<H, S, P, A>(
     pool: PoolKind,
     watcher: &mut Option<BinaryUpgradeWatcher>,
     host: &H,
@@ -1258,7 +1259,8 @@ async fn wait_for_verified_upgrade_with<H, S, P>(
 where
     H: UpgradeHost,
     S: std::future::Future<Output = ()>,
-    P: Fn(&Path) -> Option<String> + Send + Sync + Clone + 'static,
+    P: Fn(&Path) -> A + Send + Sync + Clone + 'static,
+    A: Into<ProbeAnswer> + Send + 'static,
 {
     tokio::pin!(shutdown);
     loop {
@@ -1274,26 +1276,26 @@ where
                 let probe_task = tokio::task::spawn_blocking(move || probe_fn(&exe_owned));
                 let reported = tokio::select! {
                     _ = &mut shutdown => return None,
-                    res = probe_task => res.ok().flatten(),
+                    res = probe_task => res.map_or(ProbeAnswer::NoAnswer, Into::into),
                 };
                 let current_version = watcher
                     .as_ref()
                     .map(|w| w.current_version())
                     .unwrap_or(teamproxy_server::TEAMPROXY_VERSION);
                 let ok = reported
-                    .as_deref()
+                    .version()
                     .is_some_and(|v| teamproxy_core::updater::is_newer_version(current_version, v));
                 if !ok {
                     host.set_pending_upgrade(Some(version.clone()));
-                    if let Some(w) = watcher.as_mut() {
-                        w.reject_current_verified();
-                    }
                     let msg = format!(
                         "[{}] 새 실행 파일({}) 사전 점검 실패(보고 판: {:?}) — 서버를 내리지 않고 계속 실행합니다 (대기 판: {version}).",
                         pool.display_title(),
                         exe.display(),
-                        reported,
+                        reported.version(),
                     );
+                    if let Some(w) = watcher.as_mut() {
+                        w.reject_current_verified(reported);
+                    }
                     tracing::error!("{msg}");
                     eprint_redacted(&msg);
                 }
@@ -1813,7 +1815,13 @@ fn permission_options(pool: PoolKind) -> Option<PermissionOptions> {
     let (skip_flag, options, short, config_keys): (_, &[&str], &[&str], &[&str]) = match pool {
         PoolKind::Anthropic => (
             "--dangerously-skip-permissions",
-            &["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--permission-mode"],
+            &[
+                "--dangerously-skip-permissions",
+                "--allow-dangerously-skip-permissions",
+                "--permission-mode",
+                "--permission-prompt-tool",
+                "--permission-prompts",
+            ],
             &[],
             &[],
         ),
@@ -2659,7 +2667,7 @@ async fn revoke_replaced_login_token(pool: PoolKind, saved: &SavedAccount, new_r
     }
 }
 
-/// Save a logged-in / imported OAuth account through `plan_oauth_import` (metadata merge,
+/// Save a logged-in / imported OAuth account through `place_oauth_import` (metadata merge,
 /// `subscriptionDisabled` reset) and tell a running server. Revoking a replaced token is the
 /// caller's decision (login / reauth do, import does not). With `must_replace = Some(name)`
 /// the plan has to land on that existing account (reauth) or nothing is written.
@@ -2672,7 +2680,7 @@ async fn save_oauth_account(
     let mut saved_name = String::new();
     let mut old_refresh: Option<String> = None;
     let updated_cfg = atomic_config_update(config_path, pool, |c| {
-        let planned = plan_oauth_import(&c.accounts, input.clone());
+        let planned = place_oauth_import(&c.accounts, input.clone())?;
         if let Some(want) = must_replace {
             let target_idx = c.accounts.iter().position(|a| a.name == want);
             if planned.index.is_none() || planned.index != target_idx {
@@ -7376,6 +7384,9 @@ mod tests {
             (PoolKind::Anthropic, &["--permission-mode", "plan", "-p", "x"]),
             (PoolKind::Anthropic, &["--permission-mode=plan"]),
             (PoolKind::Anthropic, &["--allow-dangerously-skip-permissions"]),
+            (PoolKind::Anthropic, &["-p", "--permission-prompts", "none", "x"]),
+            (PoolKind::Anthropic, &["-p", "--permission-prompt-tool", "mcp__auth__ask", "x"]),
+            (PoolKind::Anthropic, &["-p", "--permission-prompt-tool=mcp__auth__ask", "x"]),
             (PoolKind::Codex, &["-c", "sandbox_mode=\"read-only\"", "exec", "x"]),
             (PoolKind::Codex, &["-csandbox_mode=read-only", "exec", "x"]),
             (PoolKind::Codex, &["-c=approval_policy=on-request"]),

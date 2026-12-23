@@ -7,7 +7,7 @@ use super::anthropic::fetch_profile;
 use super::cursor::{fetch_cursor_me, fetch_cursor_usage};
 use super::grok::{fetch_grok_user, refresh_grok_access_token};
 use super::{LookupStatusError, RefreshedTokens};
-use crate::config::{now_ms, OAuthImportInput, PoolKind, TeamProxyConfig};
+use crate::config::{now_ms, OAuthImportInput, PoolKind, TeamProxyConfig, SETUP_TOKEN_SOURCE};
 use crate::lifecycle::token_user_id;
 use anyhow::{anyhow, Result};
 
@@ -138,6 +138,19 @@ pub async fn enrich_oauth_input(
                 ));
             }
             let profile = fetch_profile(&input.access_token, cfg.anthropic_profile_url.as_deref()).await;
+            // A long-lived `claude setup-token` token (nothing to refresh it with) is valid but may
+            // not read its profile: the user says whose it is by naming it on import. Where it may
+            // go is `place_oauth_import`'s to decide.
+            if profile.error_status == Some(403) && !has_refresh_token(input) {
+                let named = input.preferred_name.as_deref().is_some_and(|n| !n.trim().is_empty());
+                if !(named && input.source == "import") {
+                    return Err(anyhow!(
+                        "이 토큰에는 계정 정보를 볼 권한이 없어(HTTP 403) 어느 계정인지 확인할 수 없습니다. 저장하지 않았습니다. `claude setup-token`으로 만든 장기 토큰이면 이름을 정해 `teamclaude import --name <이름> --file <토큰 JSON 파일>`로 넣으세요(앱에서는 이름 칸을 채우고 가져오기)."
+                    ));
+                }
+                input.source = SETUP_TOKEN_SOURCE.to_string();
+                return Ok(outcome);
+            }
             if profile.account_uuid.as_deref().is_none_or(|u| u.trim().is_empty()) {
                 return Err(identity_unconfirmed(pool, profile.error_status));
             }
@@ -166,6 +179,10 @@ pub async fn enrich_oauth_input(
     Ok(outcome)
 }
 
+fn has_refresh_token(input: &OAuthImportInput) -> bool {
+    input.refresh_token.as_deref().is_some_and(|t| !t.trim().is_empty())
+}
+
 /// The HTTP status a failed account lookup got (`None`: no answer, or one without a user id).
 fn lookup_status<T>(lookup: &Result<T>) -> Option<u16> {
     lookup.as_ref().err()?.downcast_ref::<LookupStatusError>().map(|e| e.status)
@@ -176,11 +193,6 @@ fn lookup_status<T>(lookup: &Result<T>) -> Option<u16> {
 fn identity_unconfirmed(pool: PoolKind, status: Option<u16>) -> anyhow::Error {
     let title = pool.display_title();
     match status {
-        // A long-lived `claude setup-token` token works for requests but never has the
-        // `user:profile` scope, so logging in again would not help it.
-        Some(403) if pool == PoolKind::Anthropic => anyhow!(
-            "이 토큰에는 계정 정보를 볼 권한이 없어(HTTP 403) 어느 계정인지 확인할 수 없습니다. 저장하지 않았습니다. `claude setup-token`으로 만든 장기 토큰이 이렇습니다 — 장기 토큰 계정은 설정 파일의 accounts에 직접 넣어야 합니다."
-        ),
         Some(code @ (401 | 403)) => anyhow!(
             "{title} 로그인 토큰이 거부되어(HTTP {code}) 어느 계정인지 확인하지 못했습니다. 저장하지 않았습니다. `{} login`으로 다시 로그인하세요.",
             pool.cli_name()
@@ -316,10 +328,10 @@ mod tests {
                 };
                 let err = enrich_oauth_input(pool, &cfg, &mut i, None).await.unwrap_err().to_string();
                 assert!(err.contains("저장하지 않았습니다"), "{pool:?} {status}: {err}");
-                // A long-lived `claude setup-token` token is refused the profile for good: a new
-                // login is not what it lacks.
-                let long_lived = pool == PoolKind::Anthropic && status == 403;
-                assert_eq!(err.contains("setup-token"), long_lived, "{pool:?} {status}: {err}");
+                // A long-lived `claude setup-token` token is refused the profile for good: what it
+                // lacks is not a new login but a name.
+                let long_lived = pool == PoolKind::Anthropic && status == 403 && i.refresh_token.is_none();
+                assert_eq!(err.contains("import --name"), long_lived, "{pool:?} {status}: {err}");
                 let relogin = relogin && !long_lived;
                 assert_eq!(err.contains("로그인하세요"), relogin, "{pool:?} {status}: {err}");
                 assert_eq!(err.contains("잠시 뒤"), !relogin && !long_lived, "{pool:?} {status}: {err}");

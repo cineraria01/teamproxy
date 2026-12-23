@@ -1597,11 +1597,62 @@ fn non_empty_uuid(account: &AccountConfig) -> Option<&str> {
     account.account_uuid.as_deref().filter(|s| !s.is_empty())
 }
 
+/// `source` of a Claude account that holds a long-lived `claude setup-token` token: no refresh
+/// token, and no scope to read whose it is.
+pub const SETUP_TOKEN_SOURCE: &str = "setup-token";
+
+/// Where a login or import is saved — the one entry point of CLI and GUI. A long-lived token
+/// (`enrich_oauth_input` marks it [`SETUP_TOKEN_SOURCE`]) goes where the user named it, everything
+/// else where [`plan_oauth_import`] says.
+pub fn place_oauth_import(existing: &[AccountConfig], input: OAuthImportInput) -> Result<PlannedOAuthImport> {
+    if input.source == SETUP_TOKEN_SOURCE {
+        return plan_setup_token_import(existing, input);
+    }
+    Ok(plan_oauth_import(existing, input))
+}
+
+/// The user's name for a long-lived token is all that tells whose it is, so it replaces only an
+/// entry that is one too (keeping its place and routing settings), and is refused when another
+/// entry already holds the very token.
+fn plan_setup_token_import(existing: &[AccountConfig], mut input: OAuthImportInput) -> Result<PlannedOAuthImport> {
+    let blank = |v: &Option<String>| v.as_deref().is_none_or(|s| s.trim().is_empty());
+    let name = input.preferred_name.take().unwrap_or_default().trim().to_string();
+    if name.is_empty() {
+        return Err(anyhow!("장기 토큰을 저장할 계정 이름이 없습니다."));
+    }
+    let holds_token = |a: &AccountConfig| a.access_token.as_deref() == Some(input.access_token.as_str());
+    if let Some(other) = existing.iter().find(|a| a.name != name && holds_token(a)) {
+        return Err(anyhow!("이 토큰은 이미 계정 \"{}\"에 있습니다. 저장하지 않았습니다.", other.name));
+    }
+    let Some(index) = existing.iter().position(|a| a.name == name) else {
+        input.preferred_name = Some(name);
+        return Ok(plan_oauth_import(existing, input));
+    };
+    let old = &existing[index];
+    let long_lived = old.account_type == "oauth"
+        && blank(&old.refresh_token)
+        && (old.source.as_deref() == Some(SETUP_TOKEN_SOURCE) || (blank(&old.account_uuid) && blank(&old.email)));
+    if !long_lived {
+        return Err(anyhow!(
+            "계정 \"{name}\"은 장기 토큰 계정이 아니어서 덮어쓰지 않았습니다. 다른 이름을 주세요."
+        ));
+    }
+    let account = AccountConfig {
+        source: Some(input.source),
+        access_token: Some(input.access_token),
+        expires_at: normalize_expires_at(input.expires_at),
+        plan_type: input.plan_type.or_else(|| old.plan_type.clone()),
+        subscription_disabled: None,
+        ..old.clone()
+    };
+    Ok(PlannedOAuthImport { index: Some(index), account, previous_refresh_token: None })
+}
+
 /// Plan where an imported/logged-in OAuth credential goes: the entry with this account UUID that
 /// `check_reauth_identity` proves to be the same account -> same refresh/access token -> name,
 /// preserving manual routing settings (`enabled`, `priority`, `maxConcurrent`,
 /// `subscriptionCancellation`).
-pub fn plan_oauth_import(
+fn plan_oauth_import(
     existing: &[AccountConfig],
     input: OAuthImportInput,
 ) -> PlannedOAuthImport {

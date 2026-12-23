@@ -1936,6 +1936,94 @@ fn claude_import_without_a_confirmed_identity_changes_nothing() {
     assert_eq!(mock.seen().len(), 1, "an expired token is not even asked about");
 }
 
+/// A long-lived `claude setup-token` token may not read its own profile (403): it is saved under
+/// the name the user gives it, and only ever replaces another long-lived token.
+#[test]
+fn claude_setup_token_import_is_saved_only_under_a_name_that_is_free_or_a_setup_token() {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    let status = std::sync::Arc::new(AtomicU16::new(403));
+    let answer = status.clone();
+    let mock = MockServer::start(move |_, _| (answer.load(Ordering::SeqCst), json!({ "error": "who@example.com" })));
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("teamclaude.json");
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+    cfg.proxy.port = closed_port();
+    cfg.anthropic_profile_url = Some(format!("{}/profile", mock.url()));
+    let oauth = |name: &str| AccountConfig {
+        id: format!("id-{name}"),
+        name: name.into(),
+        account_type: "oauth".into(),
+        ..Default::default()
+    };
+    cfg.accounts = vec![
+        AccountConfig {
+            source: Some("setup-token".into()),
+            access_token: Some("secret-old".into()),
+            enabled: Some(false),
+            priority: Some(3),
+            max_concurrent: Some(7),
+            ..oauth("lt-1")
+        },
+        AccountConfig { access_token: Some("secret-at".into()), refresh_token: Some("rt-1".into()), ..oauth("mine") },
+        AccountConfig { account_type: "apikey".into(), api_key: Some("secret-key".into()), ..oauth("key") },
+    ];
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let creds = tmp.path().join("token.json");
+    let saved = || -> Value {
+        let cfg: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        cfg["accounts"].clone()
+    };
+    let import = |login: Value, name: Option<&str>| {
+        std::fs::write(&creds, login.to_string()).unwrap();
+        let mut args = vec!["claude", "import", "--file", creds.to_str().unwrap(), "--config", cfg_path.to_str().unwrap()];
+        args.extend(name.iter().flat_map(|n| ["--name", n]));
+        let out = run_in(tmp.path(), &cfg_path, &args);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!text.contains("secret") && !text.contains("who@"), "{text}");
+        (out.status.success(), text)
+    };
+    let token = |t: &str| json!({ "accessToken": t });
+
+    // A free name: a new account at the end.
+    let (ok, text) = import(token("secret-2"), Some("lt-2"));
+    assert!(ok, "{text}");
+    let accounts = saved();
+    assert_eq!(accounts.as_array().unwrap().len(), 4);
+    assert_eq!((&accounts[3]["name"], &accounts[3]["source"]), (&json!("lt-2"), &json!("setup-token")));
+    assert_eq!((&accounts[3]["type"], &accounts[3]["accessToken"]), (&json!("oauth"), &json!("secret-2")));
+    assert!(accounts[3].get("refreshToken").is_none_or(Value::is_null));
+
+    // The name of a long-lived token: only its token changes.
+    let (ok, text) = import(token("secret-new"), Some("lt-1"));
+    assert!(ok, "{text}");
+    let mut want = accounts.clone();
+    want[0]["accessToken"] = json!("secret-new");
+    assert_eq!(saved(), want);
+
+    // Refused, each saying why, and nothing changes: a login that refreshes, an API key, a token
+    // that is already there under another name, no name, a refreshing login without the scope.
+    let refreshing = json!({ "accessToken": "secret-3", "refreshToken": "secret-rt" });
+    for (login, name, why) in [
+        (token("secret-3"), Some("mine"), "장기 토큰 계정이 아니"),
+        (token("secret-3"), Some("key"), "장기 토큰 계정이 아니"),
+        (token("secret-2"), Some("lt-9"), "\"lt-2\""),
+        (token("secret-3"), None, "teamclaude import --name <이름> --file"),
+        (token("secret-3"), Some(" "), "teamclaude import --name <이름> --file"),
+        (refreshing, Some("lt-9"), "다시 로그인"),
+    ] {
+        let (ok, text) = import(login, name);
+        assert!(!ok && text.contains(why), "{name:?} {why}: {text}");
+        assert_eq!(saved(), want, "{name:?}");
+    }
+    // Only a 403 says "a valid token without the scope".
+    for (code, why) in [(401, "다시 로그인"), (500, "잠시 뒤")] {
+        status.store(code, Ordering::SeqCst);
+        let (ok, text) = import(token("secret-3"), Some("lt-9"));
+        assert!(!ok && text.contains(why), "{code}: {text}");
+        assert_eq!(saved(), want, "{code}");
+    }
+}
+
 #[test]
 fn codex_import_never_revokes_the_replaced_refresh_token() {
     // Any revoke call would land on this loopback mock (never on OpenAI).
