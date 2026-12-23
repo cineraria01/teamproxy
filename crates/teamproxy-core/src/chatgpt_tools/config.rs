@@ -302,3 +302,19 @@ pub fn clear_legacy_data(dir: &Path) -> Result<u64> {
     }
     Ok(freed)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_non_default_config_keeps_its_state_beside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let custom = tmp.path().join("test-codex.json");
+        assert_eq!(resolve_state_dir(None, Some(&custom)), tmp.path().join("test-codex.dot"));
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Codex);
+        let chosen = tmp.path().join("chosen").to_string_lossy().into_owned();
+        cfg.extra.insert("dotDir".into(), Value::String(chosen.clone()));
+        assert_eq!(resolve_state_dir(Some(&cfg), Some(&custom)), PathBuf::from(chosen));
+    }
+}
