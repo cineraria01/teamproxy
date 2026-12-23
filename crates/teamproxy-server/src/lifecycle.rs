@@ -1365,7 +1365,8 @@ pub struct ServiceInstallReport {
 /// server up, or when something unverifiable holds its port. A missing config is created. The
 /// verified server the service did not start is stopped first: the new service could never take
 /// its port. When that server cannot be stopped nothing is registered, and when the registration
-/// fails it is started again.
+/// fails, or the service's server does not come up in its place, it is started again (without the
+/// registration, which would fight it for the port).
 pub async fn install_pool_service(
     pool: PoolKind,
     program: &Path,
@@ -1429,7 +1430,22 @@ pub async fn install_pool_service_with(
         stop_outside_service(ops, pool, config_path, Some(server), &facts, timeouts).await?;
     }
     let config = service_config_for(pool, own.label.clone(), program.to_path_buf(), config_path);
-    match blocking(ops, move |o| o.service_install(&config)).await? {
+    let mut installed = blocking(ops, move |o| o.service_install(&config)).await?;
+    if let (Ok(_), Some(old)) = (&installed, &handed_over) {
+        let readiness = Readiness::of(cfg.client.is_some());
+        let timeout = timeouts.supervisor_ready_timeout();
+        let up =
+            wait_ready_replacement(ops, config_path, port, old.pid, old.start_token.as_deref(), readiness, timeout).await;
+        if let Err(e) = up {
+            let label = own.label.clone();
+            let undone = match blocking(ops, move |o| o.service_uninstall(&label)).await? {
+                Ok(()) => "등록을 지웠습니다".to_string(),
+                Err(e) => format!("등록도 지우지 못했습니다({e})"),
+            };
+            installed = Err(anyhow::anyhow!("서비스를 등록했지만 서버가 뜨지 않아 {undone}: {e}"));
+        }
+    }
+    match installed {
         Ok(status) => Ok(ServiceInstallReport { status, stopped_pid: handed_over.map(|s| s.pid), retired_legacy }),
         Err(e) => {
             let note = match handed_over {
@@ -1662,6 +1678,8 @@ mod tests {
         service_stop_fails: bool,
         /// Registering or restarting the service fails.
         service_start_fails: bool,
+        /// The service is registered, but the server it starts never comes up.
+        service_server_dies: bool,
         /// Signalled processes do not end.
         terminate_fails: bool,
         spawn_exits: bool,
@@ -1793,7 +1811,9 @@ mod tests {
             if self.service_start_fails {
                 anyhow::bail!("Unit not found");
             }
-            self.start_server();
+            if !self.service_server_dies {
+                self.start_server();
+            }
             Ok(service_status(true, true, true, None))
         }
         fn service_stop(&self, label: &str) -> anyhow::Result<()> {
@@ -2463,7 +2483,7 @@ mod tests {
     async fn service_install_takes_over_from_a_running_daemon() {
         for beside in [None, Some((false, None)), Some((true, Some(500)))] {
             let dir = tempfile::tempdir().unwrap();
-            let port = closed_port();
+            let port = reserved_port();
             let cfg = write_config(dir.path(), port, false);
             let fake = Fake { service_config: beside.map(|_| cfg.clone()), ..daemon_beside_service(&cfg, port, beside.unwrap_or_default()) };
             let (fake, ops) = fake_ops(if beside.is_some() {
@@ -2471,6 +2491,7 @@ mod tests {
             } else {
                 Fake { service: None.into(), default_config: dir.path().join("default.json"), ..fake }
             });
+            *fake.start_as.lock().unwrap() = Some((cfg.clone(), 32, port));
             let r = install(&ops, &cfg).await.unwrap();
             assert_eq!(r.stopped_pid, Some(31), "{beside:?}");
             let calls: Vec<String> = fake.calls().into_iter().filter(|c| c != "detect_legacy").collect();
@@ -2500,6 +2521,27 @@ mod tests {
         let err = install(&ops, &cfg).await.unwrap_err();
         assert!(err.to_string().contains("Unit not found") && err.to_string().contains("다시 띄웠습니다"), "{err}");
         assert_eq!(read_server_state(&cfg).map(|s| s.pid), Some(32));
+    }
+
+    /// Registered is not serving: a service whose server dies at once leaves the pool with the
+    /// daemon it had, and without a registration that would fight that daemon for the port.
+    #[tokio::test]
+    async fn service_install_brings_the_daemon_back_when_the_services_server_never_comes_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = reserved_port();
+        let path = write_config(dir.path(), port, false);
+        let mut hooked = load_config(&path).unwrap().unwrap();
+        hooked.lifecycle_wait_ms = Some(NEVER_HAPPENS.as_millis() as u64);
+        std::fs::write(&path, serde_json::to_string(&hooked).unwrap()).unwrap();
+        let (fake, ops) =
+            fake_ops(Fake { service_server_dies: true, ..daemon_beside_service(&path, port, (false, None)) });
+        *fake.start_as.lock().unwrap() = Some((path.clone(), 32, port));
+        let err = install(&ops, &path).await.unwrap_err().to_string();
+        assert!(err.contains("서버가 뜨지 않아") && err.contains("다시 띄웠습니다"), "{err}");
+        let calls: Vec<String> = fake.calls().into_iter().filter(|c| c != "detect_legacy").collect();
+        assert_eq!(calls[..3], ["terminate_graceful 31", INSTALL_CALL, "service_uninstall teamproxy.claude"]);
+        assert!(calls[3].starts_with("spawn "), "{calls:?}");
+        assert_eq!(read_server_state(&path).map(|s| s.pid), Some(32));
     }
 
     /// The server is the service's own, or a legacy service's (which the install retires): the
