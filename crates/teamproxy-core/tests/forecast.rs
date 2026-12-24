@@ -259,6 +259,50 @@ fn a_stop_still_going_on_is_not_told_again_after_a_night() {
     assert_eq!(told(&mut book, day(1, Standing::Full, 0.99, reset)), []);
 }
 
+/// A warning is about one stop. When that one does not come, the next one is told again.
+#[test]
+fn a_warning_that_did_not_come_true_never_silences_the_real_stop() {
+    let reset = T0 + 6 * DAY;
+    // `shape(hour)`: weekly share and its reset, looked at every five minutes for four days.
+    let run = |shape: &dyn Fn(f64) -> (f64, i64)| {
+        let looks = (0..4 * 24 * 12).map(|i| {
+            let (used, reset) = shape(i as f64 / 12.0);
+            let used = (used * 100.0).floor().min(99.0) / 100.0;
+            let standing = if used >= 0.99 { Standing::Full } else { Standing::Ready };
+            look(T0 + i * STEP_MS, vec![account("a", standing, [None, window(used, reset)])])
+        });
+        let told = told(&mut ForecastBook::default(), looks);
+        told.into_iter().map(|(at, n)| ((at - T0) as f64 / HOUR as f64, n)).collect::<Vec<_>>()
+    };
+    // The second stop is told ahead, or as it comes when it comes too fast to be foreseen.
+    let once_each = |all: &[(f64, Notice)], first: f64, second: std::ops::Range<f64>| {
+        let [(a, Notice::StopsSoon { .. }), (b, Notice::StopsSoon { .. } | Notice::Stopped { .. })] = all else {
+            panic!("{all:?}");
+        };
+        assert!(*a < first && second.contains(b), "{all:?}");
+    };
+
+    // Climbs to 97%, rests for two days, climbs on until it is really used up.
+    let climb = |h: f64| 0.78 + 0.05 * h;
+    let rested = run(&|h| (if h < 52.0 { climb(h).min(0.975) } else { 0.975 + 0.04 * (h - 52.0) }, reset));
+    once_each(&rested, 4.0, 52.0..53.0);
+
+    // Warned, then the week starts over early (a reset credit) and is used up again days later.
+    let renewed = run(&|h| if h < 4.0 { (climb(h), reset) } else { (0.015 * (h - 4.0), reset + 3 * DAY) });
+    once_each(&renewed, 4.0, 68.0..71.0);
+}
+
+#[test]
+fn a_login_without_a_5h_window_stays_known_through_an_old_reading() {
+    let history: Vec<PoolReading> = (0..=10 * 12)
+        .map(|i| {
+            let standing = if (110..114).contains(&i) { Standing::Unmeasured } else { Standing::Ready };
+            look(T0 - 10 * HOUR + i * STEP_MS, vec![account("a", standing, [None, window(0.1, T0 + 5 * DAY)])])
+        })
+        .collect();
+    assert_eq!(outlooks(&forecast(PoolKind::Anthropic, &history)), [Outlook::Available]);
+}
+
 /// The server drops a window at its reset until the provider reports the next one.
 #[test]
 fn a_window_that_just_started_over_is_not_a_login_without_one() {

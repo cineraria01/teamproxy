@@ -141,6 +141,14 @@ impl PoolReading {
         }
     }
 
+    /// What is left in the emptiest known account (0..=1). Use only lowers it; a window that starts
+    /// over or another account raises it.
+    fn room(&self) -> f64 {
+        let known = self.accounts.iter().filter(|a| matches!(a.standing, Standing::Ready | Standing::Full));
+        let fullest = known.map(|a| a.windows.iter().flatten().map(|w| w.used).fold(0.0, f64::max));
+        fullest.map(|used| 1.0 - used).fold(0.0, f64::max)
+    }
+
     /// The first reset later than the forecast reaches: where a stop ends that no reset within the
     /// day does.
     fn reset_after_the_day(&self) -> Option<i64> {
@@ -221,9 +229,9 @@ fn settle(pool: PoolKind, history: &[PoolReading]) -> (Vec<PoolReading>, HashSet
                     *seen = Seen { last: raw.windows[i], absent_since: None };
                     continue;
                 }
+                // An old reading says nothing new, neither for nor against a missing window.
                 let current = matches!(raw.standing, Standing::Ready | Standing::Full);
                 if window_length(pool, i).is_none() || !current {
-                    seen.absent_since = None;
                     continue;
                 }
                 let since = *seen.absent_since.get_or_insert(look.at);
@@ -528,49 +536,59 @@ pub enum Notice {
     Resumed,
 }
 
-/// What was already told about a pool, so the same stop is announced once — also across restarts.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Where the user stands with a pool: what was told last and is still true.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "is")]
+enum Told {
+    #[default]
+    Nothing,
+    /// It stops `at`; the stop would end at `ends`. The pool had `room` left when this was told.
+    Warned { at: i64, ends: i64, room: f64 },
+    /// It is stopped until then (told as such, or warned of before).
+    Stopped { until: i64 },
+}
+
+/// Remembers what was told about a pool, so the same stop is announced once — also across
+/// restarts — and the next one again.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub struct Told {
-    /// The stop that ends then was announced.
-    stop_until: Option<i64>,
-    stopped: bool,
+struct Teller {
+    told: Told,
     seen_at: i64,
 }
 
-impl Told {
+/// Readings come in whole percents: less than that is no new room.
+const ROOM_NOISE: f64 = 0.015;
+
+impl Teller {
     fn next(&mut self, look: &PoolReading, forecast: &Forecast) -> Option<Notice> {
         let now = look.at;
         let serving = look.serving()?;
-        // Nobody watched for long. A stop that has not reached its end yet is still the same one;
-        // otherwise what was true then is no news now.
         let long_ago = now - std::mem::replace(&mut self.seen_at, now) > PACE_SPAN_MS;
-        let over = self.stop_until.is_none_or(|end| end <= now) || (serving && self.stopped);
-        if long_ago && over {
-            *self = Self { seen_at: now, ..Self::default() };
-        }
         let stop = forecast.stop();
-        match serving {
-            false => {
-                let told = std::mem::replace(&mut self.stopped, true) || self.stop_until.is_some();
-                // Signed out or out of credit: it lasts until the pool serves again.
-                self.stop_until = Some(look.frees_at().unwrap_or(i64::MAX));
-                (!told).then_some(Notice::Stopped { resumes_at: stop.and_then(|(_, end)| end) })
+        // Signed out or out of credit names no end: it lasts until the pool serves again.
+        let stopped = Told::Stopped { until: look.frees_at().unwrap_or(i64::MAX) };
+        let (told, notice) = match self.told {
+            // Still the stop that was announced, unless its end passed while nobody watched.
+            Told::Stopped { until } if !serving && (!long_ago || until > now) => (stopped, None),
+            Told::Warned { ends, .. } if !serving && ends > now => (stopped, None),
+            _ if !serving => (stopped, Some(Notice::Stopped { resumes_at: stop.and_then(|(_, end)| end) })),
+            Told::Stopped { .. } => (Told::Nothing, (!long_ago).then_some(Notice::Resumed)),
+            // The warning stands while its stop may still come: not once the pool has served for
+            // a whole span past it, nor after a window started over or an account was added.
+            Told::Warned { at, room, .. } if now < at + PACE_SPAN_MS && look.room() < room + ROOM_NOISE => {
+                (self.told, None)
             }
-            true if std::mem::take(&mut self.stopped) => {
-                self.stop_until = None;
-                Some(Notice::Resumed)
-            }
-            true => {
-                self.stop_until = self.stop_until.filter(|end| *end > now);
-                let (at, resumes_at) = stop.filter(|(at, _)| at - now <= NOTICE_LEAD_MS)?;
-                if self.stop_until.is_some() {
-                    return None;
+            _ => match stop.filter(|(at, _)| at - now <= NOTICE_LEAD_MS) {
+                Some((at, resumes_at)) => {
+                    let ends = resumes_at.or(look.reset_after_the_day()).unwrap_or(i64::MAX);
+                    (Told::Warned { at, ends, room: look.room() }, Some(Notice::StopsSoon { at, resumes_at }))
                 }
-                self.stop_until = Some(resumes_at.or(look.reset_after_the_day()).unwrap_or(now + HORIZON_MS));
-                Some(Notice::StopsSoon { at, resumes_at })
-            }
-        }
+                None => (Told::Nothing, None),
+            },
+        };
+        self.told = told;
+        notice
     }
 }
 
@@ -580,7 +598,7 @@ impl Told {
 #[serde(default)]
 struct PoolBook {
     looks: Vec<PoolReading>,
-    told: Told,
+    teller: Teller,
 }
 
 /// The looks of the last week at every pool, and what was told about them.
@@ -623,7 +641,7 @@ impl ForecastBook {
         }
         book.looks.push(look);
         let forecast = forecast(pool, &book.looks);
-        let notice = book.told.next(&book.looks[book.looks.len() - 1], &forecast);
+        let notice = book.teller.next(&book.looks[book.looks.len() - 1], &forecast);
         (forecast, notice)
     }
 }
