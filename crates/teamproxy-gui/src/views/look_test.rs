@@ -297,6 +297,8 @@ fn screens() -> Vec<(&'static str, AppState)> {
     broken.overviews[1].config_error = why.clone();
     (broken.detail.running, broken.detail.config_error) = (false, why);
     broken.detail.accounts.clear();
+    (broken.detail.usable, broken.detail.total, broken.detail.total_active_requests) = (0, 0, 0);
+    broken.detail.active_account = None;
     broken.self_update.stage = teamproxy_core::updater::UpdateStage::Failed {
         version: None,
         kind: teamproxy_core::updater::UpdateFailureKind::Network,

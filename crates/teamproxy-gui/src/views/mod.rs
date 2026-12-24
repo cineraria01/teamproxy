@@ -1103,6 +1103,18 @@ mod tests {
             assert!(shown.iter().all(|(t, _)| *t != wrong), "{wrong}");
         }
         assert!(shown.iter().all(|(t, _)| t != "중지됨"), "side panel");
+        // Its accounts are unknown, not zero, and starting the server would not pick one.
+        (st.detail.usable, st.detail.total) = (0, 0);
+        for remote in [None, Some("https://host.example".to_string())] {
+            if remote.is_some() {
+                st.detail.config_error = None;
+            }
+            st.detail.remote.client_url = remote;
+            let shown = texts(&mut ui, &st);
+            let panel = |want: &str| shown.iter().any(|(t, b)| t == want && beside(main, b));
+            assert!(panel("알 수 없음") && !panel("0 / 0개"));
+            assert!(!panel("서버를 시작하면 계정을 자동으로 고릅니다"));
+        }
         assert_eq!(usage::pool_row_state(&st.overviews[2]), usage::PoolRowState::Unknown);
     }
 

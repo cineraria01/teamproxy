@@ -203,6 +203,8 @@ where
             match (manual, d.running) {
                 (true, _) => "직접 골라 고정했습니다",
                 (false, true) => "자동으로 골라 씁니다",
+                (false, false) if d.config_error.is_some() => "설정 파일을 고치면 저절로 다시 읽습니다",
+                (false, false) if remote => "원격 서버가 답하면 다시 보입니다",
                 (false, false) => "서버를 시작하면 계정을 자동으로 고릅니다",
             }
             .to_string(),
@@ -217,8 +219,11 @@ where
     let fact = |name: &'static str, value: String| {
         row![small(name.to_string(), p.text_muted), space::horizontal(), small(value, p.text)].spacing(12)
     };
+    // An unreadable config or a silent remote leaves the account list unknown, not empty.
+    let unseen = !d.running && d.total == 0 && (d.config_error.is_some() || remote);
+    let usable = if unseen { "알 수 없음".to_string() } else { format!("{} / {}개", d.usable, d.total) };
     let mut facts = column![
-        fact("쓸 수 있는 계정", format!("{} / {}개", d.usable, d.total)),
+        fact("쓸 수 있는 계정", usable),
         fact("처리 중인 요청", format!("{}건", d.total_active_requests)),
         fact("CPU", d.host.cpu_percent.map_or("—".to_string(), |c| format!("{c:.0}%"))),
         fact(
