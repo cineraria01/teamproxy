@@ -1026,6 +1026,34 @@ mod tests {
         assert_eq!(frame_request(&mut ui, &st, t0), iced::window::RedrawRequest::Wait);
     }
 
+    /// The panel's foot does not scroll: a long update failure is cut there (the install tab has
+    /// it whole) instead of pushing the chosen pool's server state out of view.
+    #[test]
+    fn a_long_update_failure_is_cut_in_the_side_panel() {
+        let mut st = agy_state();
+        let mut ui = RootUi::default();
+        st.self_update.stage = UpdateStage::Failed {
+            version: None,
+            kind: teamproxy_core::updater::UpdateFailureKind::Other,
+            message: "긴 실패 까닭 ".repeat(40),
+        };
+        let shown = texts(&mut ui, &st);
+        let (line, _) = shown.iter().find(|(t, _)| t.starts_with("실패: ")).expect("update line");
+        assert!(line.chars().count() <= 40 && line.ends_with('…'), "{line}");
+    }
+
+    /// A pool on another computer that does not answer is not called stopped in its row either.
+    #[test]
+    fn an_unreachable_remote_pool_row_says_so() {
+        let mut st = agy_state();
+        let ov = st.overviews.iter_mut().find(|o| o.pool == PoolKind::Agy).unwrap();
+        ov.usage.source = crate::backend::UsageSource::RemoteOffline;
+        let stopped = format!("중지됨 · 포트 {}", ov.port);
+        let shown = texts(&mut RootUi::default(), &st);
+        assert!(shown.iter().any(|(t, _)| t == "원격 연결 끊김"));
+        assert!(shown.iter().all(|(t, _)| *t != stopped));
+    }
+
     /// A confirmed action keeps showing after its confirm dialog closes.
     #[test]
     fn busy_strip_stays_after_the_confirm_dialog_closes() {

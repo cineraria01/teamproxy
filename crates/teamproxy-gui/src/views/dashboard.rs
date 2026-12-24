@@ -14,7 +14,7 @@ use crate::state::{
 use crate::theme::{self, AppThemeMode, UiRenderer};
 use crate::views::ime_input::ime_input;
 use crate::views::install::cli_install_controls;
-use crate::views::sidebar::{account_count_text, CONFIG_ERROR_LABEL};
+use crate::views::sidebar::{account_count_text, CONFIG_ERROR_LABEL, REMOTE_OFFLINE_LABEL};
 use crate::views::usage::{
     empty_accounts_message, fmt_compact, fmt_last_used, pool_row_state, source_label,
     tokens_unreported_total, PoolRowState,
@@ -105,35 +105,77 @@ fn headline(pools: &[PoolOverview]) -> Headline {
     let total: usize = pools.iter().map(|o| o.total).sum();
     let usable: usize = pools.iter().map(|o| o.usable).sum();
     let unknown = pools.iter().filter(|o| !known(o)).count();
-    let stopped: Vec<&str> =
-        pools.iter().filter(|o| !o.running).map(|o| pool_display_label(o.pool)).collect();
-    let running = pools.len() - stopped.len();
-
-    let (title, mut note) = if running == 0 && unknown == pools.len() {
-        ("풀 상태를 확인하고 있습니다".to_string(), String::new())
-    } else if running == 0 {
-        (
-            "실행 중인 풀이 없습니다".to_string(),
-            "아래에서 풀을 고르고 서버를 시작하세요.".to_string(),
-        )
-    } else if stopped.is_empty() {
-        (
-            format!("풀 {}개가 모두 실행 중입니다", pools.len()),
-            "자동 선택은 초기화가 가까운 계정부터 씁니다.".to_string(),
-        )
-    } else {
-        (
-            format!("풀 {}개 중 {running}개가 실행 중입니다", pools.len()),
-            format!("멈춘 풀: {}", stopped.join(", ")),
-        )
+    let named = |condition: PoolCondition| -> Vec<&str> {
+        pools
+            .iter()
+            .filter(|o| pool_condition(o) == condition)
+            .map(|o| pool_display_label(o.pool))
+            .collect()
     };
+    let running = named(PoolCondition::Running).len();
+    let stopped = named(PoolCondition::Stopped);
+
+    let title = if running == pools.len() {
+        format!("풀 {running}개가 모두 실행 중입니다")
+    } else if running > 0 {
+        format!("풀 {}개 중 {running}개가 실행 중입니다", pools.len())
+    } else if named(PoolCondition::Checking).len() == pools.len() {
+        "풀 상태를 확인하고 있습니다".to_string()
+    } else {
+        "실행 중인 풀이 없습니다".to_string()
+    };
+
+    let mut notes = Vec::new();
+    if running == pools.len() {
+        notes.push("자동 선택은 초기화가 가까운 계정부터 씁니다.".to_string());
+    } else if running == 0 && !stopped.is_empty() {
+        notes.push("아래에서 풀을 고르고 서버를 시작하세요.".to_string());
+    } else if !stopped.is_empty() {
+        notes.push(format!("멈춘 풀: {}.", stopped.join(", ")));
+    }
+    for (condition, label) in [
+        (PoolCondition::ConfigError, CONFIG_ERROR_LABEL),
+        (PoolCondition::RemoteOffline, REMOTE_OFFLINE_LABEL),
+    ] {
+        let pools = named(condition);
+        if !pools.is_empty() {
+            notes.push(format!("{label}: {}.", pools.join(", ")));
+        }
+    }
     if unknown > 0 && unknown < pools.len() {
-        note.push_str(&format!(" 계정 수를 모르는 풀 {unknown}개는 합계에서 뺐습니다."));
+        notes.push(format!("계정 수를 모르는 풀 {unknown}개는 합계에서 뺐습니다."));
     }
     Headline {
         title,
-        note: note.trim_start().to_string(),
+        note: notes.join(" "),
         accounts: if unknown == pools.len() { "—".to_string() } else { format!("{usable} / {total}") },
+    }
+}
+
+/// What a pool is doing: the one rule for the page's first line and the pool rows. Only a pool
+/// known to be off is `Stopped`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PoolCondition {
+    Running,
+    Stopped,
+    ConfigError,
+    /// Its accounts live on another computer that does not answer.
+    RemoteOffline,
+    /// Not asked yet (app start).
+    Checking,
+}
+
+fn pool_condition(ov: &PoolOverview) -> PoolCondition {
+    if ov.running {
+        PoolCondition::Running
+    } else if ov.config_error.is_some() {
+        PoolCondition::ConfigError
+    } else {
+        match ov.usage.source {
+            UsageSource::RemoteOffline => PoolCondition::RemoteOffline,
+            UsageSource::Pending => PoolCondition::Checking,
+            _ => PoolCondition::Stopped,
+        }
     }
 }
 
@@ -158,12 +200,12 @@ where
             (None, Some(a)) => a.clone(),
             (None, None) => "—".to_string(),
         };
-        let (status, color) = if ov.running {
-            ("실행 중".to_string(), p.success)
-        } else if ov.config_error.is_some() {
-            (CONFIG_ERROR_LABEL.to_string(), p.warning)
-        } else {
-            (format!("중지됨 · 포트 {}", ov.port), p.text_muted)
+        let (status, color) = match pool_condition(ov) {
+            PoolCondition::Running => ("실행 중".to_string(), p.success),
+            PoolCondition::ConfigError => (CONFIG_ERROR_LABEL.to_string(), p.warning),
+            PoolCondition::RemoteOffline => (REMOTE_OFFLINE_LABEL.to_string(), p.text_muted),
+            PoolCondition::Checking => ("확인 중".to_string(), p.text_muted),
+            PoolCondition::Stopped => (format!("중지됨 · 포트 {}", ov.port), p.text_muted),
         };
         let dot = container(space()).width(7).height(7).style(theme::dot_style(color));
         let mut state_col =
@@ -922,19 +964,41 @@ mod tests {
         let all = headline(&pools);
         assert_eq!((all.title.as_str(), all.accounts.as_str()), ("풀 6개가 모두 실행 중입니다", "12 / 18"));
 
-        // A stopped pool is named; one whose accounts cannot be seen is left out and said so.
+        // Only a stopped pool is called stopped: an unreadable config and a remote that does not
+        // answer say what they are, and accounts nobody can see are left out of the sum.
         pools[3].running = false;
-        (pools[4].running, pools[4].usable, pools[4].total) = (false, 0, 0);
-        pools[4].usage.source = UsageSource::RemoteOffline;
+        let unseen = |ov: &mut PoolOverview, source| {
+            (ov.running, ov.usable, ov.total) = (false, 0, 0);
+            ov.usage.source = source;
+        };
+        unseen(&mut pools[1], UsageSource::ConfigUnreadable);
+        pools[1].config_error = Some("line 3".to_string());
+        unseen(&mut pools[4], UsageSource::RemoteOffline);
         let some = headline(&pools);
-        assert_eq!(some.title, "풀 6개 중 4개가 실행 중입니다");
-        assert_eq!(some.accounts, "10 / 15");
-        assert!(some.note.contains("Grok, Cursor / Build") && some.note.contains("1개는 합계에서"), "{}", some.note);
+        assert_eq!(some.title, "풀 6개 중 3개가 실행 중입니다");
+        assert_eq!(some.accounts, "8 / 12");
+        assert_eq!(
+            some.note,
+            "멈춘 풀: Grok. 설정 파일 오류: Codex. 원격 연결 끊김: Cursor / Build. \
+             계정 수를 모르는 풀 2개는 합계에서 뺐습니다."
+        );
 
+        // Nothing runs: starting a server helps the stopped ones only.
         for ov in &mut pools {
             ov.running = false;
         }
-        assert_eq!(headline(&pools).title, "실행 중인 풀이 없습니다");
+        let none = headline(&pools);
+        assert_eq!(none.title, "실행 중인 풀이 없습니다");
+        assert!(none.note.starts_with("아래에서 풀을 고르고 서버를 시작하세요. 설정 파일 오류: Codex."), "{}", none.note);
+
+        // Every config unreadable is an answer, not a check still under way.
+        for ov in &mut pools {
+            unseen(ov, UsageSource::ConfigUnreadable);
+            ov.config_error = Some("line 3".to_string());
+        }
+        let broken = headline(&pools);
+        assert_eq!((broken.title.as_str(), broken.accounts.as_str()), ("실행 중인 풀이 없습니다", "—"));
+        assert!(!broken.note.contains("서버를 시작"), "{}", broken.note);
     }
 
     #[test]

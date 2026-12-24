@@ -5,7 +5,7 @@
 use crate::backend::{pool_display_label, PoolOverview, APP_VERSION};
 use crate::state::{pending_upgrade_notice, AppState, Message, NavTab};
 use crate::theme::{self, UiRenderer};
-use crate::views::usage::{pool_row_state, PoolRowState};
+use crate::views::usage::{pool_row_state, truncate_chars, PoolRowState};
 use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, row, rule, scrollable, space, stack, text, toggler};
 use iced::{Alignment, Color, Element, Length};
@@ -18,6 +18,11 @@ pub const SIDEBAR_SCROLL_ID: iced::widget::Id = iced::widget::Id::new("teamproxy
 
 /// State of a pool whose config file cannot be read and whose server does not answer.
 pub(crate) const CONFIG_ERROR_LABEL: &str = "설정 파일 오류";
+/// State of a pool used from another computer that does not answer.
+pub(crate) const REMOTE_OFFLINE_LABEL: &str = "원격 연결 끊김";
+/// The panel's update line keeps to two lines, so a long failure cannot push the chosen pool out
+/// of view; the install tab shows the whole text.
+const UPDATE_LINE_CHARS: usize = 40;
 
 const TABS: [(NavTab, &str); 5] = [
     (NavTab::Dashboard, "한눈에"),
@@ -92,7 +97,7 @@ fn server_state(state: &AppState) -> (&'static str, Color) {
         (true, true) => ("원격 연결됨", p.success),
         (true, false) => ("실행 중", p.success),
         (false, _) if d.config_error.is_some() => (CONFIG_ERROR_LABEL, p.warning),
-        (false, true) => ("원격 연결 끊김", p.text_muted),
+        (false, true) => (REMOTE_OFFLINE_LABEL, p.text_muted),
         (false, false) => ("중지됨", p.text_muted),
     }
 }
@@ -275,10 +280,11 @@ where
 
     // A check or install the user started spins next to its (real) status line; the scheduled
     // background one only updates the line.
+    let line = truncate_chars(&su.status_line(), UPDATE_LINE_CHARS);
     let status: Element<'a, Message, iced::Theme, R> = if su.pending_auto_update.is_some() {
         text("설정을 저장하는 중…").size(theme::SMALL).color(p.text_dim).into()
     } else if super::busy::user_update_running(su) {
-        super::busy::inline(mode, su.status_line(), theme::SMALL)
+        super::busy::inline(mode, line, theme::SMALL)
     } else if su.auto_update_error.is_some() {
         let now = if su.auto_update { "켜짐" } else { "꺼짐" };
         text(format!("저장 실패 · 현재 {now}")).size(theme::SMALL).color(p.danger).into()
@@ -288,7 +294,7 @@ where
             UpdateStage::Ready { .. } => p.success,
             _ => p.text_dim,
         };
-        text(su.status_line()).size(theme::SMALL).color(color).wrapping(Wrapping::WordOrGlyph).into()
+        text(line).size(theme::SMALL).color(color).wrapping(Wrapping::WordOrGlyph).into()
     };
     let update = column![
         row![

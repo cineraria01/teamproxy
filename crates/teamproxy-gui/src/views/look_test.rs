@@ -287,6 +287,22 @@ fn screens() -> Vec<(&'static str, AppState)> {
     empty.push_toast("저장했습니다", false);
     empty.self_update.stage = teamproxy_core::updater::UpdateStage::Ready { version: "9.9.9".to_string() };
     out.push(("empty-pool", empty));
+    let mut broken = on(NavTab::Dashboard);
+    for (i, source) in [(1, UsageSource::ConfigUnreadable), (4, UsageSource::RemoteOffline)] {
+        let ov = &mut broken.overviews[i];
+        (ov.running, ov.usable, ov.total) = (false, 0, 0);
+        ov.usage = crate::backend::PoolUsageSummary { source, ..Default::default() };
+    }
+    let why = Some("설정 파일을 읽지 못했습니다(/tmp/example/teamcodex.json): line 3".to_string());
+    broken.overviews[1].config_error = why.clone();
+    (broken.detail.running, broken.detail.config_error) = (false, why);
+    broken.detail.accounts.clear();
+    broken.self_update.stage = teamproxy_core::updater::UpdateStage::Failed {
+        version: None,
+        kind: teamproxy_core::updater::UpdateFailureKind::Network,
+        message: "긴 실패 까닭 ".repeat(40),
+    };
+    out.push(("unreadable-config", broken));
     let mut agy = on(NavTab::Dashboard);
     agy.selected_pool = PoolKind::Agy;
     agy.detail.pool = PoolKind::Agy;
@@ -336,8 +352,9 @@ fn every_screen_keeps_the_token_sizes_contrast_and_one_filled_button() {
                     wrong.push(format!("{name} {mode:?}: contrast {c:.2} at {:?}", t.at));
                 }
             }
-            // Sharing already on, or a removal to confirm: no filled button at all.
-            let expected = usize::from(!matches!(name, "remote-on" | "confirm"));
+            // Sharing already on, a removal to confirm, a config to repair: no filled button.
+            let none = matches!(name, "remote-on" | "confirm" | "unreadable-config");
+            let expected = usize::from(!none);
             let filled = filled_buttons(&r, mode);
             if filled != expected {
                 wrong.push(format!("{name} {mode:?}: {filled} filled buttons, not {expected}"));

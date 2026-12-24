@@ -452,7 +452,8 @@ mod tests {
     /// The values of `tokens.css` themselves; what they look like together (contrast, sizes, one
     /// filled button) is checked on the drawn screens in `views/look_test.rs`.
     #[test]
-    fn palette_is_the_shared_tokens() {
+    fn palette_and_sizes_are_the_shared_tokens() {
+        assert_eq!(TEXT_SIZES, [28, 17, 14, 13]);
         let hex = |c: Color| {
             let [r, g, b, _] = c.into_rgba8();
             format!("{r:02x}{g:02x}{b:02x}")
