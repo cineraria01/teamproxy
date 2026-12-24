@@ -5,8 +5,8 @@ use crate::state::{
     AddAccountModalState, AddAccountTab, AppState, ConfirmAction, LoginFlowState, LoginPreflight,
     Message, Toast, ACCOUNT_FIRST_FIELD, ACCOUNT_FORM_SCROLL,
 };
-use crate::theme::{self, AppThemeMode};
-use crate::views::busy;
+use crate::theme::{self, AppThemeMode, UiRenderer};
+use crate::views::{busy, heading, Ui};
 use crate::views::install::cli_install_controls;
 use teamproxy_core::cli_tools::{external_cli_for_pool, oauth_login_blocked_without_cli};
 use iced::widget::{button, checkbox, column, container, opaque, row, rule, scrollable, space, text, text_input};
@@ -19,14 +19,14 @@ pub fn toast_banner<'a, R>(
     toast: &'a Toast,
 ) -> Element<'a, Message, iced::Theme, R>
 where
-    R: iced::advanced::text::Renderer + 'a,
+    R: UiRenderer + 'a,
 {
     let p = theme::palette(mode);
     let fg = if toast.is_error { p.danger } else { p.success };
     container(
         row![
-            text(&toast.message).size(13).color(fg).wrapping(text::Wrapping::WordOrGlyph).width(Length::Fill),
-            button(text("닫기").size(11))
+            text(&toast.message).size(theme::SMALL).color(fg).wrapping(text::Wrapping::WordOrGlyph).width(Length::Fill),
+            button(text("닫기").size(theme::SMALL))
                 .padding([3, 8])
                 .style(theme::btn_secondary(mode))
                 .on_press(Message::DismissToast),
@@ -36,16 +36,15 @@ where
     )
     .padding([10, 14])
     .max_width(550)
-    .style(theme::toast_style(mode, toast.is_error))
+    .style(theme::alert_box_style(mode, fg))
     .into()
 }
 
-pub fn add_account_modal<'a>(
+pub fn add_account_modal<'a, R: UiRenderer + 'a>(
     state: &'a AppState,
     modal: &'a AddAccountModalState,
-) -> Element<'a, Message> {
+) -> Ui<'a, R> {
     let mode = state.theme_mode;
-    let p = theme::palette(mode);
     let busy = submit_busy_label(state);
     let is_waiting = matches!(modal.flow, LoginFlowState::Waiting { .. });
 
@@ -56,9 +55,9 @@ pub fn add_account_modal<'a>(
     };
 
     let header = row![
-        text(title).size(18).color(p.text),
+        heading(mode, title),
         space::horizontal(),
-        button(text("닫기").size(12))
+        button(text("닫기").size(theme::SMALL))
             .padding([5, 10])
             .style(theme::btn_secondary(mode))
             .on_press(Message::CloseAddAccountModal),
@@ -70,15 +69,15 @@ pub fn add_account_modal<'a>(
     } else {
         let can_switch_tab = can_switch_modal_tab(is_waiting, busy.is_some());
         let mut tabs = row![
-            button(text("① 브라우저 로그인").size(12))
+            button(text("① 브라우저 로그인").size(theme::SMALL))
                 .padding([7, 12])
-                .style(theme::btn_tab(mode, modal.tab == AddAccountTab::Browser))
+                .style(theme::btn_choice(mode, modal.tab == AddAccountTab::Browser))
                 .on_press_maybe(
                     can_switch_tab.then_some(Message::SetAddAccountTab(AddAccountTab::Browser)),
                 ),
-            button(text("② 기존 CLI 가져오기").size(12))
+            button(text("② 기존 CLI 가져오기").size(theme::SMALL))
                 .padding([7, 12])
-                .style(theme::btn_tab(mode, modal.tab == AddAccountTab::Import))
+                .style(theme::btn_choice(mode, modal.tab == AddAccountTab::Import))
                 .on_press_maybe(
                     can_switch_tab.then_some(Message::SetAddAccountTab(AddAccountTab::Import)),
                 ),
@@ -87,9 +86,9 @@ pub fn add_account_modal<'a>(
 
         if modal.api_key_tab_available() {
             tabs = tabs.push(
-                button(text("③ API 키 추가").size(12))
+                button(text("③ API 키 추가").size(theme::SMALL))
                     .padding([7, 12])
-                    .style(theme::btn_tab(mode, modal.tab == AddAccountTab::ApiKey))
+                    .style(theme::btn_choice(mode, modal.tab == AddAccountTab::ApiKey))
                     .on_press_maybe(
                         can_switch_tab.then_some(Message::SetAddAccountTab(AddAccountTab::ApiKey)),
                     ),
@@ -100,7 +99,7 @@ pub fn add_account_modal<'a>(
             .modal_login_preflight()
             .unwrap_or(LoginPreflight::NotNeeded);
         let login_allowed = preflight.login_allowed();
-        let body: Element<'a, Message> = match modal.tab {
+        let body: Ui<'a, R> = match modal.tab {
             AddAccountTab::Browser => browser_login_tab(mode, modal, login_allowed, busy.is_some()),
             AddAccountTab::Import => import_tab(mode, modal, busy),
             AddAccountTab::ApiKey if modal.api_key_tab_available() => {
@@ -147,31 +146,31 @@ fn submit_busy_label(state: &AppState) -> Option<&str> {
 }
 
 /// Bottom row of a modal tab: [ring + running action] … [submit button].
-fn submit_row<'a>(
+fn submit_row<'a, R: UiRenderer + 'a>(
     mode: AppThemeMode,
     busy: Option<&'a str>,
-    submit_button: impl Into<Element<'a, Message>>,
-) -> Element<'a, Message> {
+    submit_button: impl Into<Ui<'a, R>>,
+) -> Ui<'a, R> {
     let mut r = row![].spacing(10).align_y(Alignment::Center);
     if let Some(label) = busy {
-        r = r.push(busy::inline(mode, label, 12));
+        r = r.push(busy::inline(mode, label, theme::SMALL));
     }
     r.push(space::horizontal()).push(submit_button).into()
 }
 
-fn gateway_add_body<'a>(
+fn gateway_add_body<'a, R: UiRenderer + 'a>(
     mode: AppThemeMode,
     modal: &'a AddAccountModalState,
     busy: Option<&'a str>,
-) -> Element<'a, Message> {
+) -> Ui<'a, R> {
     let p = theme::palette(mode);
     let submit = busy.is_none().then_some(Message::SubmitGatewayAccount);
     let mut preset_row = row![].spacing(8);
     for preset in GatewayPreset::ALL {
         preset_row = preset_row.push(
-            button(text(preset.display_name()).size(12))
+            button(text(preset.display_name()).size(theme::SMALL))
                 .padding([8, 12])
-                .style(theme::btn_tab(mode, modal.gateway_preset == preset))
+                .style(theme::btn_choice(mode, modal.gateway_preset == preset))
                 .on_press(Message::SelectGatewayPreset(preset)),
         );
     }
@@ -184,23 +183,23 @@ fn gateway_add_body<'a>(
 
     let mut col = column![
         text("프리셋 선택 (OpenAI · Anthropic 호환 게이트웨이)")
-            .size(12)
+            .size(theme::SMALL)
             .color(p.text_muted),
         preset_row,
-        text("Base URL").size(12).color(p.text_muted),
+        text("Base URL").size(theme::SMALL).color(p.text_muted),
         text_input(url_placeholder, &modal.gateway_url)
             .id(ACCOUNT_FIRST_FIELD)
             .padding(10)
             .style(theme::input_style(mode))
             .on_input(Message::GatewayUrlChanged)
             .on_submit_maybe(submit.clone()),
-        text("계정 이름 (비워 두면 자동 부여)").size(12).color(p.text_muted),
+        text("계정 이름 (비워 두면 자동 부여)").size(theme::SMALL).color(p.text_muted),
         text_input("예: openrouter-1", &modal.account_name)
             .padding(10)
             .style(theme::input_style(mode))
             .on_input(Message::AddModalNameChanged)
             .on_submit_maybe(submit.clone()),
-        text("API 키").size(12).color(p.text_muted),
+        text("API 키").size(theme::SMALL).color(p.text_muted),
         row![
             text_input("sk-or-v1-... 또는 게이트웨이 키", &modal.api_key)
                 .secure(!modal.show_api_key)
@@ -208,14 +207,14 @@ fn gateway_add_body<'a>(
                 .style(theme::input_style(mode))
                 .on_input(Message::AddModalApiKeyChanged)
                 .on_submit_maybe(submit.clone()),
-            button(text(if modal.show_api_key { "숨기기" } else { "보기" }).size(12))
+            button(text(if modal.show_api_key { "숨기기" } else { "보기" }).size(theme::SMALL))
                 .padding([10, 12])
                 .style(theme::btn_secondary(mode))
                 .on_press(Message::AddModalToggleShowApiKey),
         ]
         .spacing(8)
         .align_y(Alignment::Center),
-        text("기본 모델 (선택 사항)").size(12).color(p.text_muted),
+        text("기본 모델 (선택 사항)").size(theme::SMALL).color(p.text_muted),
         text_input("예: anthropic/claude-sonnet-4", &modal.gateway_model)
             .padding(10)
             .style(theme::input_style(mode))
@@ -231,7 +230,7 @@ fn gateway_add_body<'a>(
     col = col.push(submit_row(
         mode,
         busy,
-        button(text("게이트웨이 키 추가").size(13))
+        button(text("게이트웨이 키 추가").size(theme::SMALL))
             .padding([9, 18])
             .style(theme::btn_primary(mode))
             .on_press_maybe(submit),
@@ -240,12 +239,12 @@ fn gateway_add_body<'a>(
 }
 
 /// Squared error notice inside a modal (multi-line messages must not be clipped by a pill).
-fn error_box<'a>(mode: AppThemeMode, message: String) -> Element<'a, Message> {
+fn error_box<'a, R: UiRenderer + 'a>(mode: AppThemeMode, message: String) -> Ui<'a, R> {
     let p = theme::palette(mode);
-    container(text(message).size(12).color(p.danger).wrapping(text::Wrapping::WordOrGlyph))
+    container(text(message).size(theme::SMALL).color(p.danger).wrapping(text::Wrapping::WordOrGlyph))
         .width(Length::Fill)
         .padding([8, 12])
-        .style(theme::alert_box_style(p.danger_soft, p.danger))
+        .style(theme::alert_box_style(mode, p.danger))
         .into()
 }
 
@@ -266,11 +265,11 @@ fn browser_login_submit(modal: &AddAccountModalState, busy: bool) -> Option<Mess
 
 /// Preflight card at the top of the add-account modal when the pool's CLI is missing (or was
 /// just installed from here). `None` when nothing needs saying.
-fn cli_preflight_card<'a>(
+fn cli_preflight_card<'a, R: UiRenderer + 'a>(
     state: &'a AppState,
     modal: &'a AddAccountModalState,
     preflight: LoginPreflight,
-) -> Option<Element<'a, Message>> {
+) -> Option<Ui<'a, R>> {
     let mode = state.theme_mode;
     let p = theme::palette(mode);
     let spec = external_cli_for_pool(modal.pool)?;
@@ -279,7 +278,7 @@ fn cli_preflight_card<'a>(
         preflight,
         LoginPreflight::Required | LoginPreflight::Installing { blocks_login: true }
     );
-    let card: Element<'a, Message> = match preflight {
+    let card: Ui<'a, R> = match preflight {
         LoginPreflight::NotNeeded => return None,
         LoginPreflight::JustInstalled { version } => {
             let label = match version {
@@ -287,11 +286,11 @@ fn cli_preflight_card<'a>(
                 None => "설치 완료".to_string(),
             };
             row![
-                container(text(label).size(12).color(p.success))
+                container(text(label).size(theme::SMALL).color(p.success))
                     .padding([4, 10])
-                    .style(theme::badge_style(p.success_soft, p.success)),
+                    .style(theme::badge_style(mode, p.success)),
                 text(format!("{} 준비됨 · 바로 로그인할 수 있습니다.", spec.display_name))
-                    .size(12)
+                    .size(theme::SMALL)
                     .color(p.text_muted),
             ]
             .spacing(10)
@@ -301,7 +300,8 @@ fn cli_preflight_card<'a>(
         LoginPreflight::Skipped => checkbox(true)
             .label("CLI 없이 계정만 먼저 등록하기 (설치 안내 숨김)")
             .on_toggle(Message::SetCliPreflightSkipped)
-            .text_size(12)
+            .style(theme::checkbox_style(mode))
+            .text_size(theme::BODY)
             .into(),
         LoginPreflight::Recommended { .. }
         | LoginPreflight::Required
@@ -323,8 +323,8 @@ fn cli_preflight_card<'a>(
                 ),
             };
             let mut col = column![
-                text(title).size(14).color(p.text),
-                text(body).size(12).color(p.text_muted),
+                text(title).size(theme::BODY).color(p.text),
+                text(body).size(theme::SMALL).color(p.text_muted),
             ]
             .spacing(8);
             col = col.push(cli_install_controls(mode, spec, progress, "CLI 먼저 원클릭 설치"));
@@ -333,7 +333,8 @@ fn cli_preflight_card<'a>(
                     checkbox(false)
                         .label("CLI 없이 계정만 먼저 등록하기")
                         .on_toggle(Message::SetCliPreflightSkipped)
-                        .text_size(12),
+                        .style(theme::checkbox_style(mode))
+                        .text_size(theme::BODY),
                 );
             }
             col.into()
@@ -348,12 +349,12 @@ fn cli_preflight_card<'a>(
     )
 }
 
-fn browser_login_tab<'a>(
+fn browser_login_tab<'a, R: UiRenderer + 'a>(
     mode: AppThemeMode,
     modal: &'a AddAccountModalState,
     login_allowed: bool,
     busy: bool,
-) -> Element<'a, Message> {
+) -> Ui<'a, R> {
     let p = theme::palette(mode);
     let can_start = can_start_browser_login(login_allowed, busy);
     let mut col = column![
@@ -372,7 +373,8 @@ fn browser_login_tab<'a>(
             checkbox(modal.device_auth)
                 .label("디바이스 코드 모드 (--device-auth · 원격/헤드리스 환경용)")
                 .on_toggle(Message::AddModalDeviceAuthToggled)
-                .text_size(13),
+                .style(theme::checkbox_style(mode))
+                .text_size(theme::BODY),
         );
     }
 
@@ -384,13 +386,13 @@ fn browser_login_tab<'a>(
                 } else {
                     "이 로그인은 CLI가 필요합니다. 위에서 CLI를 먼저 설치하면 버튼이 켜집니다 (② 기존 CLI 가져오기는 지금도 됩니다)."
                 })
-                .size(12)
+                .size(theme::SMALL)
                 .color(if login_allowed { p.text_muted } else { p.warning }),
             );
             col = col.push(
                 row![
                     space::horizontal(),
-                    button(text("브라우저로 로그인 시작").size(14))
+                    button(text("브라우저로 로그인 시작").size(theme::BODY))
                         .padding([10, 20])
                         .style(theme::btn_primary(mode))
                         .on_press_maybe(can_start.then_some(Message::StartBrowserLogin)),
@@ -405,21 +407,21 @@ fn browser_login_tab<'a>(
             status_text,
         } => {
             // The login is still running (browser, device code or pasted code pending).
-            col = col.push(busy::strip(mode, status_text.as_str(), 13));
+            col = col.push(busy::strip(mode, status_text.as_str(), theme::SMALL));
 
             if let Some(code) = user_code {
                 col = col.push(
                     container(
                         column![
                             text("인증 코드 (브라우저에 아래 코드를 입력하세요)")
-                                .size(12)
+                                .size(theme::SMALL)
                                 .color(p.text_muted),
                             row![
-                                text(code).size(26).color(p.text),
+                                text(code).size(theme::TITLE).color(p.text),
                                 space::horizontal(),
-                                button(text("코드 복사").size(13))
+                                button(text("코드 복사").size(theme::SMALL))
                                     .padding([8, 14])
-                                    .style(theme::btn_primary(mode))
+                                    .style(theme::btn_secondary(mode))
                                     .on_press(Message::CopyText(
                                         code.clone(),
                                         "인증 코드를".to_string(),
@@ -431,18 +433,18 @@ fn browser_login_tab<'a>(
                     )
                     .width(Length::Fill)
                     .padding(14)
-                    .style(theme::code_box_style(mode)),
+                    .style(theme::alert_box_style(mode, p.accent)),
                 );
             }
 
             if let Some(url) = auth_url {
                 col = col.push(
                     row![
-                        button(text("URL 다시 열기").size(12))
+                        button(text("URL 다시 열기").size(theme::SMALL))
                             .padding([7, 14])
                             .style(theme::btn_primary(mode))
                             .on_press(Message::OpenUrl(url.clone())),
-                        button(text("URL 복사").size(12))
+                        button(text("URL 복사").size(theme::SMALL))
                             .padding([7, 14])
                             .style(theme::btn_secondary(mode))
                             .on_press(Message::CopyText(
@@ -458,7 +460,7 @@ fn browser_login_tab<'a>(
                 col = col.push(rule::horizontal(1).style(theme::divider_style(mode)));
                 col = col.push(
                     text("콜백이 자동으로 돌아오지 않는 경우, 브라우저에 표시된 인증 코드(또는 콜백 URL)를 붙여넣으세요:")
-                        .size(12)
+                        .size(theme::SMALL)
                         .color(p.text_muted),
                 );
                 col = col.push(
@@ -468,9 +470,9 @@ fn browser_login_tab<'a>(
                             .style(theme::input_style(mode))
                             .on_input(Message::AddModalManualCodeChanged)
                             .on_submit(Message::SubmitManualAuthCode),
-                        button(text("제출").size(13))
+                        button(text("제출").size(theme::SMALL))
                             .padding([9, 16])
-                            .style(theme::btn_success(mode))
+                            .style(theme::btn_secondary(mode))
                             .on_press(Message::SubmitManualAuthCode),
                     ]
                     .spacing(8)
@@ -483,7 +485,7 @@ fn browser_login_tab<'a>(
             col = col.push(
                 row![
                     space::horizontal(),
-                    button(text("다시 시도").size(13))
+                    button(text("다시 시도").size(theme::SMALL))
                         .padding([9, 18])
                         .style(theme::btn_primary(mode))
                         .on_press_maybe(can_start.then_some(Message::StartBrowserLogin)),
@@ -495,27 +497,27 @@ fn browser_login_tab<'a>(
     col.into()
 }
 
-fn account_name_label<'a>(
+fn account_name_label<'a, R: UiRenderer + 'a>(
     modal: &AddAccountModalState,
     add_label: &'a str,
     color: iced::Color,
-) -> Element<'a, Message> {
+) -> Ui<'a, R> {
     let label = if modal.is_reauth {
         "재인증 대상 계정 (같은 계정으로 로그인해야 저장됩니다)"
     } else {
         add_label
     };
-    text(label).size(12).color(color).into()
+    text(label).size(theme::SMALL).color(color).into()
 }
 
 /// Account name field; locked (read-only) for a re-authentication, whose target is fixed.
 /// `submit`: what Enter in the field does (the tab's primary action).
-fn account_name_input<'a>(
+fn account_name_input<'a, R: UiRenderer + 'a>(
     mode: AppThemeMode,
     modal: &'a AddAccountModalState,
     placeholder: &'a str,
     submit: Option<Message>,
-) -> Element<'a, Message> {
+) -> Ui<'a, R> {
     let input = text_input(placeholder, &modal.account_name)
         .padding(10)
         .style(theme::input_style(mode))
@@ -527,23 +529,23 @@ fn account_name_input<'a>(
     }
 }
 
-fn import_tab<'a>(
+fn import_tab<'a, R: UiRenderer + 'a>(
     mode: AppThemeMode,
     modal: &'a AddAccountModalState,
     busy: Option<&'a str>,
-) -> Element<'a, Message> {
+) -> Ui<'a, R> {
     let p = theme::palette(mode);
     let hint = default_import_hint(modal.pool);
     let submit = busy.is_none().then_some(Message::SubmitImportAccount);
     let mut col = column![
         text(format!("기본 가져오기 경로  {hint}"))
             .wrapping(text::Wrapping::WordOrGlyph)
-            .size(12)
-            .color(p.accent),
+            .size(theme::SMALL)
+            .color(p.text_muted),
         account_name_label(modal, "계정 이름 (비워 두면 자동 부여)", p.text_muted),
         account_name_input(mode, modal, "예: claude-1", submit.clone()),
         text("직접 파일 경로 지정 (선택 사항 · --file)")
-            .size(12)
+            .size(theme::SMALL)
             .color(p.text_muted),
         text_input("비워 두면 위 기본 경로/키체인에서 자동으로 읽습니다", &modal.import_file)
             .padding(10)
@@ -560,7 +562,7 @@ fn import_tab<'a>(
     col = col.push(submit_row(
         mode,
         busy,
-        button(text("기존 CLI 로그인 가져오기").size(13))
+        button(text("기존 CLI 로그인 가져오기").size(theme::SMALL))
             .padding([9, 18])
             .style(theme::btn_primary(mode))
             .on_press_maybe(submit),
@@ -568,21 +570,21 @@ fn import_tab<'a>(
     col.into()
 }
 
-fn api_key_tab<'a>(
+fn api_key_tab<'a, R: UiRenderer + 'a>(
     mode: AppThemeMode,
     modal: &'a AddAccountModalState,
     busy: Option<&'a str>,
-) -> Element<'a, Message> {
+) -> Ui<'a, R> {
     let p = theme::palette(mode);
     let submit = busy.is_none().then_some(Message::SubmitApiKeyAccount);
     let mut col = column![
-        text("계정 이름").size(12).color(p.text_muted),
+        text("계정 이름").size(theme::SMALL).color(p.text_muted),
         text_input("예: claude-api-1", &modal.account_name)
             .padding(10)
             .style(theme::input_style(mode))
             .on_input(Message::AddModalNameChanged)
             .on_submit_maybe(submit.clone()),
-        text("API 키").size(12).color(p.text_muted),
+        text("API 키").size(theme::SMALL).color(p.text_muted),
         row![
             text_input("sk-ant-...", &modal.api_key)
                 .secure(!modal.show_api_key)
@@ -590,7 +592,7 @@ fn api_key_tab<'a>(
                 .style(theme::input_style(mode))
                 .on_input(Message::AddModalApiKeyChanged)
                 .on_submit_maybe(submit.clone()),
-            button(text(if modal.show_api_key { "숨기기" } else { "보기" }).size(12))
+            button(text(if modal.show_api_key { "숨기기" } else { "보기" }).size(theme::SMALL))
                 .padding([10, 12])
                 .style(theme::btn_secondary(mode))
                 .on_press(Message::AddModalToggleShowApiKey),
@@ -607,7 +609,7 @@ fn api_key_tab<'a>(
     col = col.push(submit_row(
         mode,
         busy,
-        button(text("API 키 계정 추가").size(13))
+        button(text("API 키 계정 추가").size(theme::SMALL))
             .padding([9, 18])
             .style(theme::btn_primary(mode))
             .on_press_maybe(submit),
@@ -615,10 +617,10 @@ fn api_key_tab<'a>(
     col.into()
 }
 
-pub fn confirm_modal<'a>(
+pub fn confirm_modal<'a, R: UiRenderer + 'a>(
     mode: AppThemeMode,
     action: &'a ConfirmAction,
-) -> Element<'a, Message> {
+) -> Ui<'a, R> {
     let p = theme::palette(mode);
     let (title, body, confirm_label) = match action {
         ConfirmAction::RemoveAccount { name, .. } => (
@@ -658,16 +660,16 @@ pub fn confirm_modal<'a>(
 
     let card = container(
         column![
-            text(title).size(17).color(p.text),
-            scrollable(text(body).size(13).color(p.text_muted).wrapping(text::Wrapping::WordOrGlyph))
+            heading(mode, title),
+            scrollable(text(body).size(theme::SMALL).color(p.text_muted).wrapping(text::Wrapping::WordOrGlyph))
                 .style(theme::scrollable_style(mode)),
             row![
                 space::horizontal(),
-                button(text("취소").size(13))
+                button(text("취소").size(theme::SMALL))
                     .padding([8, 16])
                     .style(theme::btn_secondary(mode))
                     .on_press(Message::ConfirmModalCancel),
-                button(text(confirm_label).size(13))
+                button(text(confirm_label).size(theme::SMALL))
                     .padding([8, 16])
                     .style(theme::btn_danger(mode))
                     .on_press(Message::ConfirmModalProceed),
@@ -737,7 +739,8 @@ mod tests {
     }
 
     fn modal_rings(st: &AppState) -> usize {
-        spinner_count(&add_account_modal(st, st.add_modal.as_ref().expect("modal open")))
+        let modal = st.add_modal.as_ref().expect("modal open");
+        spinner_count(&add_account_modal::<iced::Renderer>(st, modal))
     }
 
     fn finish_submission(st: &mut AppState, res: Result<String, String>) {
@@ -815,7 +818,7 @@ mod tests {
     fn confirm_modal_hands_its_wait_to_the_main_busy_strip() {
         let mut st = AppState::initial();
         let action = ConfirmAction::UninstallAll { purge: false };
-        assert_eq!(spinner_count(&confirm_modal(st.theme_mode, &action)), 0);
+        assert_eq!(spinner_count(&confirm_modal::<iced::Renderer>(st.theme_mode, &action)), 0);
         st.confirm_modal = Some(action);
         let _ = st.update(Message::ConfirmModalProceed);
         assert!(st.confirm_modal.is_none());

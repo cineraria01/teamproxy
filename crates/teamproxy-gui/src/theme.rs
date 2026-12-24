@@ -1,7 +1,59 @@
-//! Modern Korean-first Dark Slate & Light visual themes for TeamProxy GUI.
+//! TeamProxy's look: the shared Suya colours, text sizes and sizes, as iced values.
+//!
+//! Source: `cineraria01/suya-apps` `packages/suya-ui/src/tokens.css` @
+//! `a7afad9558c3438b0bdc90b76fb50c9924f1627d`, family `life` (연결·일상), and the part shapes of
+//! `components.css` beside it. This app is iced, not React, so the values are carried over by
+//! hand: change them there first, then here (with the new commit).
 
-use iced::widget::{button, container, progress_bar, rule, scrollable, text_input};
-use iced::{Background, Border, Color, Shadow, Theme, Vector};
+use iced::widget::{button, checkbox, container, progress_bar, rule, scrollable, text_input, toggler};
+use iced::{Background, Border, Color, Font, Shadow, Theme, Vector};
+use std::sync::OnceLock;
+
+/// `--suya-size-title` / `-heading` / `-body` / `-small`. Nothing is drawn in any other size.
+pub const TITLE: u32 = 28;
+pub const HEADING: u32 = 17;
+pub const BODY: u32 = 14;
+pub const SMALL: u32 = 13;
+#[cfg(test)]
+pub const TEXT_SIZES: [u32; 4] = [TITLE, HEADING, BODY, SMALL];
+
+/// `--suya-height-appbar`, and the side panel's width in `components.css`.
+pub const APPBAR_HEIGHT: f32 = 52.0;
+pub const PANEL_WIDTH: f32 = 300.0;
+/// `--suya-height-button-large`.
+pub const BUTTON_LARGE: f32 = 44.0;
+/// `--suya-radius-button` / `--suya-radius-panel`.
+const RADIUS_BUTTON: f32 = 8.0;
+const RADIUS_PANEL: f32 = 12.0;
+
+/// Any renderer the screens draw with: the real one, and the tests' own.
+pub trait UiRenderer: iced::advanced::text::Renderer<Font = Font> {}
+impl<T: iced::advanced::text::Renderer<Font = Font>> UiRenderer for T {}
+
+static STRONG: OnceLock<Font> = OnceLock::new();
+
+/// Finds the bold face of the app's font once, at start. A family without one keeps its regular
+/// face: asking for a missing weight would draw the headings in some other family.
+pub fn init_fonts(family: Option<&'static str>) {
+    let Some(family) = family else { return };
+    let mut system = iced::advanced::graphics::text::font_system()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    let regular = Font::with_name(family);
+    // Families name their bold differently: Nanum Gothic's says 600.
+    use iced::font::Weight::{Bold, ExtraBold, Semibold};
+    let strong = [(Bold, 700), (ExtraBold, 800), (Semibold, 600)].into_iter().find(|(_, weight)| {
+        system.raw().db().faces().any(|face| {
+            face.weight.0 == *weight && face.families.iter().any(|(name, _)| name == family)
+        })
+    });
+    let _ = STRONG.set(strong.map_or(regular, |(weight, _)| Font { weight, ..regular }));
+}
+
+/// Font of titles, headings and names.
+pub fn strong() -> Font {
+    STRONG.get().copied().unwrap_or(Font::DEFAULT)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppThemeMode {
@@ -24,93 +76,81 @@ impl AppThemeMode {
         }
     }
 
+    /// What the theme button switches to.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Dark => "라이트",
-            Self::Light => "다크",
+            Self::Dark => "밝은 화면",
+            Self::Light => "어두운 화면",
         }
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct PaletteColors {
+    /// `--suya-bg`
     pub app_bg: Color,
-    pub sidebar_bg: Color,
+    /// `--suya-panel`: window head, side panel, cards.
     pub card_bg: Color,
+    /// `--suya-raised`: buttons, badges, boxes inside a card.
     pub card_elevated: Color,
+    /// `--suya-line`
     pub border: Color,
-    pub border_strong: Color,
     pub text: Color,
+    /// `--suya-text-sub`
     pub text_muted: Color,
+    /// `--suya-text-faint`
     pub text_dim: Color,
+    /// `--suya-signal`: text, lines and switches that carry the family colour.
     pub accent: Color,
-    pub accent_hover: Color,
-    pub accent_soft: Color,
-    pub success: Color,
-    pub success_soft: Color,
-    pub warning: Color,
-    pub warning_soft: Color,
-    pub danger: Color,
-    pub danger_soft: Color,
-    pub track_bg: Color,
-    pub modal_backdrop: Color,
-    pub input_bg: Color,
     pub on_accent: Color,
+    /// `--suya-fill`: the one filled button of a screen.
+    pub fill: Color,
+    pub on_fill: Color,
+    pub success: Color,
+    pub warning: Color,
+    pub danger: Color,
+    pub modal_backdrop: Color,
 }
 
-/// Every text/status colour is chosen to read at WCAG AA body contrast (>= 4.5:1) on every
-/// surface it is drawn on, including its own `*_soft` badge tint (see the tests below).
-/// Filled buttons (`accent`, `success`, `danger` backgrounds) carry `on_accent` labels: dark
-/// labels on the light dark-mode fills, white labels on the deep light-mode fills.
-pub fn palette(mode: AppThemeMode) -> PaletteColors {
+pub const fn palette(mode: AppThemeMode) -> PaletteColors {
+    const YELLOW: Color = Color::from_rgb8(0xf2, 0xc0, 0x4e);
+    const INK: Color = Color::from_rgb8(0x17, 0x18, 0x1a);
+    // `.suya-palette-backdrop`
+    const BACKDROP: Color = Color::from_rgba8(0, 0, 0, 0.5);
     match mode {
         AppThemeMode::Dark => PaletteColors {
-            app_bg: Color::from_rgb8(15, 23, 42),        // slate-900
-            sidebar_bg: Color::from_rgb8(11, 17, 32),    // slate-950
-            card_bg: Color::from_rgb8(30, 41, 59),       // slate-800
-            card_elevated: Color::from_rgb8(38, 52, 74), // slate-750
-            border: Color::from_rgb8(51, 65, 85),        // slate-700
-            border_strong: Color::from_rgb8(71, 85, 105),
-            text: Color::from_rgb8(248, 250, 252),       // slate-50
-            text_muted: Color::from_rgb8(203, 213, 225), // slate-300
-            text_dim: Color::from_rgb8(148, 163, 184),   // slate-400
-            accent: Color::from_rgb8(96, 165, 250),      // blue-400
-            accent_hover: Color::from_rgb8(147, 197, 253), // blue-300
-            accent_soft: Color::from_rgba8(96, 165, 250, 0.12),
-            success: Color::from_rgb8(52, 211, 153),     // emerald-400
-            success_soft: Color::from_rgba8(52, 211, 153, 0.12),
-            warning: Color::from_rgb8(251, 191, 36),     // amber-400
-            warning_soft: Color::from_rgba8(251, 191, 36, 0.12),
-            danger: Color::from_rgb8(251, 113, 133),     // rose-400
-            danger_soft: Color::from_rgba8(251, 113, 133, 0.12),
-            track_bg: Color::from_rgb8(51, 65, 85),
-            modal_backdrop: Color::from_rgba8(2, 6, 23, 0.72),
-            input_bg: Color::from_rgb8(15, 23, 42),
-            on_accent: Color::from_rgb8(15, 23, 42),     // slate-900 on the light fills
+            app_bg: Color::from_rgb8(0x12, 0x13, 0x15),
+            card_bg: Color::from_rgb8(0x1a, 0x1b, 0x1e),
+            card_elevated: Color::from_rgb8(0x25, 0x27, 0x2b),
+            border: Color::from_rgb8(0x33, 0x36, 0x3b),
+            text: Color::from_rgb8(0xf2, 0xf2, 0xf0),
+            text_muted: Color::from_rgb8(0xb7, 0xb9, 0xbe),
+            text_dim: Color::from_rgb8(0x96, 0x9a, 0xa1),
+            accent: YELLOW,
+            on_accent: INK,
+            fill: YELLOW,
+            on_fill: INK,
+            success: Color::from_rgb8(0x7f, 0xd6, 0xa0),
+            warning: YELLOW,
+            danger: Color::from_rgb8(0xff, 0x6b, 0x6b),
+            modal_backdrop: BACKDROP,
         },
         AppThemeMode::Light => PaletteColors {
-            app_bg: Color::from_rgb8(241, 245, 249),     // slate-100
-            sidebar_bg: Color::from_rgb8(255, 255, 255), // white
-            card_bg: Color::from_rgb8(255, 255, 255),
-            card_elevated: Color::from_rgb8(248, 250, 252),
-            border: Color::from_rgb8(226, 232, 240),     // slate-200
-            border_strong: Color::from_rgb8(203, 213, 225),
-            text: Color::from_rgb8(15, 23, 42),          // slate-900
-            text_muted: Color::from_rgb8(51, 65, 85),    // slate-700
-            text_dim: Color::from_rgb8(90, 104, 125),    // between slate-500 and -600
-            accent: Color::from_rgb8(29, 78, 216),       // blue-700
-            accent_hover: Color::from_rgb8(30, 64, 175), // blue-800
-            accent_soft: Color::from_rgba8(29, 78, 216, 0.10),
-            success: Color::from_rgb8(6, 95, 70),        // emerald-800
-            success_soft: Color::from_rgba8(6, 95, 70, 0.10),
-            warning: Color::from_rgb8(146, 64, 14),      // amber-800
-            warning_soft: Color::from_rgba8(146, 64, 14, 0.10),
-            danger: Color::from_rgb8(190, 18, 60),       // rose-700
-            danger_soft: Color::from_rgba8(190, 18, 60, 0.10),
-            track_bg: Color::from_rgb8(226, 232, 240),
-            modal_backdrop: Color::from_rgba8(15, 23, 42, 0.50),
-            input_bg: Color::from_rgb8(248, 250, 252),
+            app_bg: Color::from_rgb8(0xf1, 0xf1, 0xee),
+            card_bg: Color::WHITE,
+            card_elevated: Color::from_rgb8(0xe9, 0xe9, 0xe5),
+            border: Color::from_rgb8(0xd6, 0xd6, 0xd1),
+            text: Color::from_rgb8(0x1a, 0x1b, 0x1d),
+            text_muted: Color::from_rgb8(0x4f, 0x52, 0x58),
+            text_dim: Color::from_rgb8(0x5f, 0x63, 0x6a),
+            accent: Color::from_rgb8(0x7d, 0x52, 0x00),
             on_accent: Color::WHITE,
+            fill: YELLOW,
+            on_fill: INK,
+            success: Color::from_rgb8(0x1b, 0x78, 0x44),
+            warning: Color::from_rgb8(0x7d, 0x52, 0x00),
+            danger: Color::from_rgb8(0xb3, 0x26, 0x1e),
+            modal_backdrop: BACKDROP,
         },
     }
 }
@@ -126,46 +166,38 @@ pub fn gauge_color(mode: AppThemeMode, pct: f32) -> Color {
     }
 }
 
-pub fn app_bg_style(mode: AppThemeMode) -> impl Fn(&Theme) -> container::Style {
-    let p = palette(mode);
-    move |_| container::Style {
-        background: Some(Background::Color(p.app_bg)),
-        text_color: Some(p.text),
+const fn edge(color: Color, width: f32, radius: f32) -> Border {
+    Border {
+        color,
+        width,
+        radius: iced::border::Radius { top_left: radius, top_right: radius, bottom_right: radius, bottom_left: radius },
+    }
+}
+
+fn surface(bg: Color, fg: Color, border: Border) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(bg)),
+        text_color: Some(fg),
+        border,
         ..Default::default()
     }
 }
 
-pub fn sidebar_style(mode: AppThemeMode) -> impl Fn(&Theme) -> container::Style {
+const NO_EDGE: Border = edge(Color::TRANSPARENT, 0.0, 0.0);
+
+pub fn app_bg_style(mode: AppThemeMode) -> impl Fn(&Theme) -> container::Style {
     let p = palette(mode);
-    move |_| container::Style {
-        background: Some(Background::Color(p.sidebar_bg)),
-        text_color: Some(p.text),
-        border: Border {
-            color: p.border,
-            width: 1.0,
-            radius: 0.0.into(),
-        },
-        ..Default::default()
-    }
+    move |_| surface(p.app_bg, p.text, NO_EDGE)
+}
+
+/// Window head and side panel: flat panels, told apart from the page by a line beside them.
+pub fn panel_style(mode: AppThemeMode) -> impl Fn(&Theme) -> container::Style {
+    let p = palette(mode);
+    move |_| surface(p.card_bg, p.text, NO_EDGE)
 }
 
 pub fn card_style(mode: AppThemeMode) -> impl Fn(&Theme) -> container::Style {
-    let p = palette(mode);
-    move |_| container::Style {
-        background: Some(Background::Color(p.card_bg)),
-        text_color: Some(p.text),
-        border: Border {
-            color: p.border,
-            width: 1.0,
-            radius: 12.0.into(),
-        },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, if mode == AppThemeMode::Dark { 0.18 } else { 0.05 }),
-            offset: Vector::new(0.0, 2.0),
-            blur_radius: 8.0,
-        },
-        ..Default::default()
-    }
+    account_card_style(mode, false)
 }
 
 pub fn account_card_style(
@@ -173,147 +205,49 @@ pub fn account_card_style(
     highlighted: bool,
 ) -> impl Fn(&Theme) -> container::Style {
     let p = palette(mode);
-    move |_| container::Style {
-        background: Some(Background::Color(p.card_bg)),
-        text_color: Some(p.text),
-        border: Border {
-            color: if highlighted { p.accent } else { p.border },
-            width: if highlighted { 1.5 } else { 1.0 },
-            radius: 12.0.into(),
-        },
-        shadow: Shadow {
-            color: Color::from_rgba(
-                0.0,
-                0.0,
-                0.0,
-                if mode == AppThemeMode::Dark {
-                    if highlighted { 0.22 } else { 0.18 }
-                } else if highlighted {
-                    0.07
-                } else {
-                    0.05
-                },
-            ),
-            offset: Vector::new(0.0, if highlighted { 3.0 } else { 2.0 }),
-            blur_radius: if highlighted { 10.0 } else { 8.0 },
-        },
-        ..Default::default()
-    }
+    let line = if highlighted { p.accent } else { p.border };
+    move |_| surface(p.card_bg, p.text, edge(line, 1.0, RADIUS_PANEL))
 }
 
 pub fn subtle_box_style(mode: AppThemeMode) -> impl Fn(&Theme) -> container::Style {
     let p = palette(mode);
-    move |_| container::Style {
-        background: Some(Background::Color(p.card_elevated)),
-        text_color: Some(p.text),
-        border: Border {
-            color: p.border,
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        ..Default::default()
-    }
+    move |_| surface(p.card_elevated, p.text, edge(p.border, 1.0, RADIUS_BUTTON))
 }
 
-pub fn badge_style(bg: Color, fg: Color) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        background: Some(Background::Color(bg)),
-        text_color: Some(fg),
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: 999.0.into(),
-        },
-        ..Default::default()
-    }
+/// Badge: the raised surface with the state's own colour as text, which the tokens keep readable.
+pub fn badge_style(mode: AppThemeMode, fg: Color) -> impl Fn(&Theme) -> container::Style {
+    let p = palette(mode);
+    move |_| surface(p.card_elevated, fg, edge(Color::TRANSPARENT, 0.0, RADIUS_BUTTON))
 }
 
-/// Full-width notice box (error banner, warnings): a squared box, not a pill — a pill radius on
-/// a multi-line message clips its corners.
-pub const ALERT_BOX_RADIUS: f32 = 8.0;
-
-pub fn alert_box_style(bg: Color, fg: Color) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        background: Some(Background::Color(bg)),
-        text_color: Some(fg),
-        border: Border {
-            color: Color { a: 0.45, ..fg },
-            width: 1.0,
-            radius: ALERT_BOX_RADIUS.into(),
-        },
-        ..Default::default()
-    }
+/// Full-width notice (error, warning, update ready): the badge surface with the state's line.
+pub fn alert_box_style(mode: AppThemeMode, fg: Color) -> impl Fn(&Theme) -> container::Style {
+    let p = palette(mode);
+    move |_| surface(p.card_elevated, fg, edge(fg, 1.0, RADIUS_BUTTON))
 }
 
 pub fn dot_style(color: Color) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(Background::Color(color)),
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: 999.0.into(),
-        },
+        border: edge(Color::TRANSPARENT, 0.0, 999.0),
         ..Default::default()
     }
 }
 
 pub fn modal_backdrop_style(mode: AppThemeMode) -> impl Fn(&Theme) -> container::Style {
     let p = palette(mode);
-    move |_| container::Style {
-        background: Some(Background::Color(p.modal_backdrop)),
-        ..Default::default()
-    }
+    move |_| surface(p.modal_backdrop, p.text, NO_EDGE)
 }
 
 pub fn modal_card_style(mode: AppThemeMode) -> impl Fn(&Theme) -> container::Style {
     let p = palette(mode);
     move |_| container::Style {
-        background: Some(Background::Color(p.card_bg)),
-        text_color: Some(p.text),
-        border: Border {
-            color: p.border_strong,
-            width: 1.0,
-            radius: 14.0.into(),
-        },
         shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
-            offset: Vector::new(0.0, 10.0),
-            blur_radius: 28.0,
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
+            offset: Vector::new(0.0, 24.0),
+            blur_radius: 64.0,
         },
-        ..Default::default()
-    }
-}
-
-pub fn toast_style(mode: AppThemeMode, is_error: bool) -> impl Fn(&Theme) -> container::Style {
-    let p = palette(mode);
-    let (bg, border, fg) = if is_error {
-        (p.danger_soft, p.danger, p.danger)
-    } else {
-        (p.success_soft, p.success, p.success)
-    };
-    move |_| container::Style {
-        background: Some(Background::Color(bg)),
-        text_color: Some(fg),
-        border: Border {
-            color: border,
-            width: 1.0,
-            radius: 10.0.into(),
-        },
-        ..Default::default()
-    }
-}
-
-pub fn code_box_style(mode: AppThemeMode) -> impl Fn(&Theme) -> container::Style {
-    let p = palette(mode);
-    move |_| container::Style {
-        background: Some(Background::Color(p.accent_soft)),
-        text_color: Some(p.text),
-        border: Border {
-            color: p.accent,
-            width: 1.5,
-            radius: 10.0.into(),
-        },
-        ..Default::default()
+        ..surface(p.card_bg, p.text, edge(p.border, 1.0, RADIUS_PANEL))
     }
 }
 
@@ -331,157 +265,134 @@ pub fn gauge_bar_style(mode: AppThemeMode, pct: f32) -> impl Fn(&Theme) -> progr
     let p = palette(mode);
     let bar = gauge_color(mode, pct);
     move |_| progress_bar::Style {
-        background: Background::Color(p.track_bg),
+        background: Background::Color(p.card_elevated),
         bar: Background::Color(bar),
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: 4.0.into(),
-        },
+        border: edge(Color::TRANSPARENT, 0.0, 4.0),
     }
 }
 
+fn button_look(bg: Color, fg: Color, border: Border) -> button::Style {
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: fg,
+        border,
+        ..Default::default()
+    }
+}
+
+/// A normal button in `fg`. Hovering lights its line; a disabled one loses its surface and keeps
+/// a readable label.
+fn normal_button(p: PaletteColors, fg: Color, status: button::Status) -> button::Style {
+    match status {
+        button::Status::Disabled => {
+            button_look(Color::TRANSPARENT, p.text_dim, edge(p.border, 1.0, RADIUS_BUTTON))
+        }
+        button::Status::Hovered | button::Status::Pressed => {
+            button_look(p.card_elevated, fg, edge(p.text_dim, 1.0, RADIUS_BUTTON))
+        }
+        button::Status::Active => button_look(p.card_elevated, fg, edge(p.border, 1.0, RADIUS_BUTTON)),
+    }
+}
+
+/// The filled button. A screen has at most one (`views/look_test.rs` counts them).
 pub fn btn_primary(mode: AppThemeMode) -> impl Fn(&Theme, button::Status) -> button::Style {
     let p = palette(mode);
-    move |_, status| {
-        let bg = match status {
-            button::Status::Hovered | button::Status::Pressed => p.accent_hover,
-            button::Status::Disabled => p.border,
-            button::Status::Active => p.accent,
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: if matches!(status, button::Status::Disabled) {
-                p.text_dim
-            } else {
-                p.on_accent
-            },
-            border: Border {
-                color: Color::TRANSPARENT,
-                width: 0.0,
-                radius: 8.0.into(),
-            },
-            ..Default::default()
+    move |_, status| match status {
+        button::Status::Disabled => normal_button(p, p.text_dim, status),
+        button::Status::Hovered | button::Status::Pressed => {
+            button_look(p.fill, p.on_fill, edge(p.text, 1.0, RADIUS_BUTTON))
         }
-    }
-}
-
-pub fn btn_success(mode: AppThemeMode) -> impl Fn(&Theme, button::Status) -> button::Style {
-    let p = palette(mode);
-    move |_, status| {
-        let bg = match status {
-            button::Status::Disabled => p.border,
-            button::Status::Hovered | button::Status::Pressed => Color { a: 0.88, ..p.success },
-            button::Status::Active => p.success,
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: if matches!(status, button::Status::Disabled) {
-                p.text_dim
-            } else {
-                p.on_accent
-            },
-            border: Border {
-                color: Color::TRANSPARENT,
-                width: 0.0,
-                radius: 8.0.into(),
-            },
-            ..Default::default()
-        }
+        button::Status::Active => button_look(p.fill, p.on_fill, edge(p.fill, 1.0, RADIUS_BUTTON)),
     }
 }
 
 pub fn btn_danger(mode: AppThemeMode) -> impl Fn(&Theme, button::Status) -> button::Style {
     let p = palette(mode);
-    move |_, status| {
-        let (bg, fg, border_c) = match status {
-            button::Status::Hovered | button::Status::Pressed => (p.danger, p.on_accent, p.danger),
-            button::Status::Disabled => (p.track_bg, p.text_dim, p.border),
-            button::Status::Active => (p.danger_soft, p.danger, p.danger),
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: fg,
-            border: Border {
-                color: border_c,
-                width: 1.0,
-                radius: 8.0.into(),
-            },
-            ..Default::default()
-        }
-    }
+    move |_, status| normal_button(p, p.danger, status)
 }
 
 pub fn btn_secondary(mode: AppThemeMode) -> impl Fn(&Theme, button::Status) -> button::Style {
     let p = palette(mode);
+    move |_, status| normal_button(p, p.text, status)
+}
+
+/// A normal button the keyboard is on, or the chosen one of a set.
+pub fn btn_choice(mode: AppThemeMode, chosen: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    let p = palette(mode);
     move |_, status| {
-        let bg = match status {
-            button::Status::Hovered | button::Status::Pressed => p.border,
-            button::Status::Disabled => p.app_bg,
-            button::Status::Active => p.card_elevated,
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: if matches!(status, button::Status::Disabled) {
-                p.text_dim
-            } else {
-                p.text
-            },
-            border: Border {
-                color: p.border,
-                width: 1.0,
-                radius: 8.0.into(),
-            },
-            ..Default::default()
+        if chosen {
+            button_look(p.card_elevated, p.text, edge(p.accent, 2.0, RADIUS_BUTTON))
+        } else {
+            normal_button(p, p.text_muted, status)
         }
     }
 }
 
-pub fn btn_sidebar_item(
-    mode: AppThemeMode,
-    selected: bool,
-) -> impl Fn(&Theme, button::Status) -> button::Style {
+/// Window-head tabs and head buttons: no surface of their own.
+pub fn btn_ghost(mode: AppThemeMode, current: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     let p = palette(mode);
     move |_, status| {
-        let (bg, border_c) = if selected {
-            (p.accent_soft, p.accent)
+        let fg = match status {
+            button::Status::Disabled => p.text_dim,
+            button::Status::Hovered | button::Status::Pressed => p.text,
+            button::Status::Active if current => p.text,
+            button::Status::Active => p.text_muted,
+        };
+        button_look(Color::TRANSPARENT, fg, NO_EDGE)
+    }
+}
+
+/// A whole list line that can be chosen.
+pub fn btn_row(mode: AppThemeMode, selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    let p = palette(mode);
+    move |_, status| {
+        let bg = if selected {
+            p.card_elevated
         } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-            (p.card_elevated, p.border)
+            p.card_bg
         } else {
-            (Color::TRANSPARENT, Color::TRANSPARENT)
+            Color::TRANSPARENT
         };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: if selected { p.text } else { p.text_muted },
-            border: Border {
-                color: border_c,
-                width: 1.0,
-                radius: 10.0.into(),
-            },
-            ..Default::default()
+        // On the light page the raised surface alone is too close to the page's own colour.
+        let line = if selected { p.text_dim } else { Color::TRANSPARENT };
+        button_look(bg, p.text, edge(line, 1.0, RADIUS_BUTTON))
+    }
+}
+
+pub fn switch_style(mode: AppThemeMode) -> impl Fn(&Theme, toggler::Status) -> toggler::Style {
+    let p = palette(mode);
+    move |_, status| {
+        let (on, off) = match status {
+            toggler::Status::Active { is_toggled } | toggler::Status::Hovered { is_toggled } => {
+                (is_toggled, p.text_dim)
+            }
+            toggler::Status::Disabled { is_toggled } => (is_toggled, p.border),
+        };
+        toggler::Style {
+            background: Background::Color(if on { p.accent } else { off }),
+            background_border_width: 0.0,
+            background_border_color: Color::TRANSPARENT,
+            foreground: Background::Color(if on { p.on_accent } else { p.card_bg }),
+            foreground_border_width: 0.0,
+            foreground_border_color: Color::TRANSPARENT,
+            text_color: Some(p.text),
+            border_radius: None,
+            padding_ratio: 0.1,
         }
     }
 }
 
-pub fn btn_tab(mode: AppThemeMode, active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+pub fn checkbox_style(mode: AppThemeMode) -> impl Fn(&Theme, checkbox::Status) -> checkbox::Style {
     let p = palette(mode);
     move |_, status| {
-        let (bg, fg, border_c) = if active {
-            (p.accent, p.on_accent, p.accent)
-        } else if matches!(status, button::Status::Hovered) {
-            (p.card_elevated, p.text, p.border_strong)
-        } else {
-            (Color::TRANSPARENT, p.text_muted, p.border)
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: fg,
-            border: Border {
-                color: border_c,
-                width: 1.0,
-                radius: 8.0.into(),
-            },
-            ..Default::default()
+        let (checkbox::Status::Active { is_checked }
+        | checkbox::Status::Hovered { is_checked }
+        | checkbox::Status::Disabled { is_checked }) = status;
+        checkbox::Style {
+            background: Background::Color(if is_checked { p.accent } else { p.app_bg }),
+            icon_color: p.on_accent,
+            border: edge(if is_checked { p.accent } else { p.text_dim }, 1.0, 4.0),
+            text_color: Some(p.text),
         }
     }
 }
@@ -489,22 +400,18 @@ pub fn btn_tab(mode: AppThemeMode, active: bool) -> impl Fn(&Theme, button::Stat
 pub fn input_style(mode: AppThemeMode) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
     let p = palette(mode);
     move |_, status| {
-        let border_c = match status {
-            text_input::Status::Focused { .. } => p.accent,
-            text_input::Status::Hovered => p.border_strong,
-            _ => p.border,
+        let border = match status {
+            text_input::Status::Focused { .. } => edge(p.accent, 2.0, RADIUS_BUTTON),
+            text_input::Status::Hovered => edge(p.text_dim, 1.0, RADIUS_BUTTON),
+            _ => edge(p.border, 1.0, RADIUS_BUTTON),
         };
         text_input::Style {
-            background: Background::Color(p.input_bg),
-            border: Border {
-                color: border_c,
-                width: 1.0,
-                radius: 8.0.into(),
-            },
+            background: Background::Color(p.app_bg),
+            border,
             icon: p.text_muted,
             placeholder: p.text_dim,
             value: p.text,
-            selection: p.accent_soft,
+            selection: p.border,
         }
     }
 }
@@ -520,7 +427,7 @@ pub fn scrollable_style(
             scrollable::Status::Hovered {
                 is_vertical_scrollbar_hovered: true,
                 ..
-            } => p.border_strong,
+            } => p.text_dim,
             _ => p.border,
         };
         let rail = scrollable::Rail {
@@ -528,11 +435,7 @@ pub fn scrollable_style(
             border: Border::default(),
             scroller: scrollable::Scroller {
                 background: Background::Color(scroller_color),
-                border: Border {
-                    color: Color::TRANSPARENT,
-                    width: 0.0,
-                    radius: 4.0.into(),
-                },
+                border: edge(Color::TRANSPARENT, 0.0, 4.0),
             },
         };
         base.vertical_rail = rail;
@@ -546,103 +449,45 @@ pub fn scrollable_style(
 mod tests {
     use super::*;
 
-    const MODES: [AppThemeMode; 2] = [AppThemeMode::Dark, AppThemeMode::Light];
-    const AA_BODY: f32 = 4.5;
-
-    /// WCAG 2.x relative luminance of an opaque colour.
-    fn luminance(c: Color) -> f32 {
-        let lin = |v: f32| {
-            if v <= 0.040_45 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
+    /// The values of `tokens.css` themselves; what they look like together (contrast, sizes, one
+    /// filled button) is checked on the drawn screens in `views/look_test.rs`.
+    #[test]
+    fn palette_is_the_shared_tokens() {
+        let hex = |c: Color| {
+            let [r, g, b, _] = c.into_rgba8();
+            format!("{r:02x}{g:02x}{b:02x}")
         };
-        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
-    }
-
-    /// A translucent colour painted over an opaque one.
-    fn over(top: Color, below: Color) -> Color {
-        let mix = |t: f32, b: f32| t * top.a + b * (1.0 - top.a);
-        Color::from_rgb(mix(top.r, below.r), mix(top.g, below.g), mix(top.b, below.b))
-    }
-
-    fn contrast(fg: Color, bg: Color) -> f32 {
-        let (a, b) = (luminance(fg), luminance(bg));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
-    }
-
-    fn button_colors(style: button::Style) -> (Color, Color) {
-        match style.background {
-            Some(Background::Color(bg)) => (style.text_color, bg),
-            other => panic!("filled button without a colour background: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn contrast_helper_matches_known_wcag_values() {
-        assert!((contrast(Color::BLACK, Color::WHITE) - 21.0).abs() < 0.01);
-        assert!((contrast(Color::WHITE, Color::WHITE) - 1.0).abs() < 0.001);
-    }
-
-    #[test]
-    fn body_text_reads_at_aa_on_every_surface() {
-        for mode in MODES {
+        let of = |mode| {
             let p = palette(mode);
-            for (fg_name, fg) in [("text", p.text), ("text_muted", p.text_muted), ("text_dim", p.text_dim)] {
-                for (bg_name, bg) in [
-                    ("app_bg", p.app_bg),
-                    ("sidebar_bg", p.sidebar_bg),
-                    ("card_bg", p.card_bg),
-                    ("card_elevated", p.card_elevated),
-                    ("input_bg", p.input_bg),
-                ] {
-                    let c = contrast(fg, bg);
-                    assert!(c >= AA_BODY, "{mode:?} {fg_name} on {bg_name}: {c:.2}");
-                }
-            }
-        }
+            [
+                p.app_bg, p.card_bg, p.card_elevated, p.border, p.text, p.text_muted, p.text_dim,
+                p.success, p.danger, p.warning, p.accent, p.on_accent, p.fill, p.on_fill,
+            ]
+            .map(hex)
+            .join(" ")
+        };
+        assert_eq!(
+            of(AppThemeMode::Dark),
+            "121315 1a1b1e 25272b 33363b f2f2f0 b7b9be 969aa1 7fd6a0 ff6b6b f2c04e f2c04e 17181a f2c04e 17181a"
+        );
+        assert_eq!(
+            of(AppThemeMode::Light),
+            "f1f1ee ffffff e9e9e5 d6d6d1 1a1b1d 4f5258 5f636a 1b7844 b3261e 7d5200 7d5200 ffffff f2c04e 17181a"
+        );
     }
 
+    /// States the drawn screens never show by themselves: the pointer over a button.
     #[test]
-    fn status_colours_read_at_aa_on_cards_and_their_own_badge_tint() {
-        for mode in MODES {
-            let p = palette(mode);
-            for (name, fg, soft) in [
-                ("accent", p.accent, p.accent_soft),
-                ("success", p.success, p.success_soft),
-                ("warning", p.warning, p.warning_soft),
-                ("danger", p.danger, p.danger_soft),
-            ] {
-                for (bg_name, bg) in [
-                    ("app_bg", p.app_bg),
-                    ("card_bg", p.card_bg),
-                    ("card_elevated", p.card_elevated),
-                    ("soft over card_bg", over(soft, p.card_bg)),
-                    ("soft over app_bg", over(soft, p.app_bg)),
-                ] {
-                    let c = contrast(fg, bg);
-                    assert!(c >= AA_BODY, "{mode:?} {name} on {bg_name}: {c:.2}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn filled_button_labels_read_at_aa() {
-        for mode in MODES {
+    fn a_hovered_button_keeps_its_label_colours() {
+        for mode in [AppThemeMode::Dark, AppThemeMode::Light] {
             let theme = mode.to_iced_theme();
-            for (name, style) in [
-                ("primary", btn_primary(mode)(&theme, button::Status::Active)),
-                ("primary hover", btn_primary(mode)(&theme, button::Status::Hovered)),
-                ("success", btn_success(mode)(&theme, button::Status::Active)),
-                ("danger hover", btn_danger(mode)(&theme, button::Status::Hovered)),
-                ("tab active", btn_tab(mode, true)(&theme, button::Status::Active)),
-            ] {
-                let (fg, bg) = button_colors(style);
-                let c = contrast(fg, bg);
-                assert!(c >= AA_BODY, "{mode:?} {name} button label: {c:.2}");
-            }
+            let same = |a: button::Style, b: button::Style| {
+                a.background == b.background && a.text_color == b.text_color
+            };
+            let (rest, over) = (button::Status::Active, button::Status::Hovered);
+            assert!(same(btn_primary(mode)(&theme, rest), btn_primary(mode)(&theme, over)));
+            assert!(same(btn_danger(mode)(&theme, rest), btn_danger(mode)(&theme, over)));
+            assert!(same(btn_secondary(mode)(&theme, rest), btn_secondary(mode)(&theme, over)));
         }
     }
 }

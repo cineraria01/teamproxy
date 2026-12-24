@@ -845,7 +845,7 @@ fn readme_release_txt() -> String {
         "TeamProxy v{VERSION} (100% Pure Rust)\r\n\
          ========================================\r\n\
          1. Run `teamproxy-gui` to open the desktop dashboard.\r\n\
-         2. Enable '항상 켜두기 (자동 실행)' in the sidebar to register login autostart,\r\n\
+         2. Turn on '로그인 자동 시작' in the right panel to register login autostart,\r\n\
             install all 6 CLI aliases (teamclaude, teamcodex, teamagy, teamgrok, teambuild, teamgateway),\r\n\
             and keep active pool proxies running in the system tray.\r\n\
          3. Or use the CLI directly: `teamproxy --help`, `teamproxy install`.\r\n"

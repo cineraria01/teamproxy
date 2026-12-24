@@ -5,38 +5,35 @@ use crate::state::{
     plain_version, AppState, CliInstallProgress, Message, CLI_LOG_PREVIEW_LINES,
     CLI_LOG_VIEWER_LINES,
 };
-use crate::theme::{self, AppThemeMode};
-use crate::views::busy;
+use crate::theme::{self, AppThemeMode, UiRenderer};
+use crate::views::{busy, heading, page_head, Ui};
 use teamproxy_core::cli_tools::{ExternalCliSpec, ALL_EXTERNAL_CLIS};
 use teamproxy_core::updater::{UpdateFailureKind, UpdateStage};
 use iced::widget::{button, checkbox, column, container, row, rule, space, text};
 use iced::widget::text::Wrapping;
 use iced::{Alignment, Element, Length};
 
-pub fn view(state: &AppState) -> Element<'_, Message> {
+pub fn view<'a, R: UiRenderer + 'a>(state: &'a AppState) -> Ui<'a, R> {
     let mode = state.theme_mode;
     let p = theme::palette(mode);
     let inst = &state.install;
     let busy = state.busy_action.is_some();
 
-    let header = column![
-        text("설치 · CLI 도구").size(22).color(p.text),
-        text("이 컴퓨터의 터미널에서 6개 풀의 명령을 쓸 수 있도록 연결합니다.")
-            .size(13).color(p.text_muted),
-    ].spacing(4);
+    let header = page_head(mode, "설치", "이 컴퓨터의 터미널에서 여섯 풀의 명령을 쓸 수 있게 연결합니다.");
 
     let mut setup = column![
-        text("터미널 명령 설치").size(16).color(p.text),
+        heading(mode, "터미널 명령 설치"),
         checkbox(state.install_with_service)
             .label("로그인할 때 각 풀의 백그라운드 서비스도 자동 시작")
+            .style(theme::checkbox_style(mode))
             .on_toggle_maybe((!busy).then_some(Message::ToggleInstallWithService))
-            .text_size(13),
+            .text_size(theme::BODY),
         row![
-            button(text("설치 / 갱신").size(13))
+            button(text("설치 / 갱신").size(theme::SMALL))
                 .padding([9, 18])
                 .style(theme::btn_primary(mode))
                 .on_press_maybe((!busy).then_some(Message::RunInstall)),
-            button(text("링크 · 서비스 제거").size(13))
+            button(text("링크 · 서비스 제거").size(theme::SMALL))
                 .padding([9, 16])
                 .style(theme::btn_danger(mode))
                 .on_press_maybe((!busy).then_some(Message::RequestUninstall(false))),
@@ -60,77 +57,77 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         summary
     };
     setup = setup.push(row![
-        text(status).size(13).width(Length::Fill).wrapping(Wrapping::WordOrGlyph)
+        text(status).size(theme::SMALL).width(Length::Fill).wrapping(Wrapping::WordOrGlyph)
             .color(if retry && !state.install_loading { p.danger } else { p.text }),
         status_refresh(mode, state.install_loading, retry),
     ].spacing(8).align_y(Alignment::Center));
 
     if !inst.bin_dir.is_empty() {
         if state.install_error.is_some() {
-            setup = setup.push(text("아래 경로와 풀별 상태는 마지막으로 확인한 결과입니다.").size(12).color(p.warning));
+            setup = setup.push(text("아래 경로와 풀별 상태는 마지막으로 확인한 결과입니다.").size(theme::SMALL).color(p.warning));
         }
         let binary = inst.teamproxy_bin.as_deref().unwrap_or("찾을 수 없음 · 앱과 같은 폴더 또는 PATH에 teamproxy를 두세요.");
         for (label, path) in [("CLI 실행 파일", binary), ("명령 설치 폴더", &inst.bin_dir), ("설정 폴더", &inst.config_dir)] {
-            setup = setup.push(text(format!("{label}  {path}")).size(12)
+            setup = setup.push(text(format!("{label}  {path}")).size(theme::SMALL)
                 .wrapping(Wrapping::WordOrGlyph).color(p.text_muted));
         }
     }
     let action_card = container(setup).width(Length::Fill).padding(20).style(theme::card_style(mode));
 
     let mut status_list = column![row![
-        text("풀별 설치 · 서비스 상태").size(15).color(p.text).width(Length::Fill),
+        heading(mode, "풀별 설치 · 서비스 상태").width(Length::Fill),
         status_refresh(mode, state.install_loading, retry),
     ].spacing(8).align_y(Alignment::Center)].spacing(8);
     if let Some(err) = &state.install_error {
-        status_list = status_list.push(text(format!("조회 실패 · {err}")).size(12).color(p.danger)
+        status_list = status_list.push(text(format!("조회 실패 · {err}")).size(theme::SMALL).color(p.danger)
             .wrapping(Wrapping::WordOrGlyph));
     }
     for ps in &inst.pools {
         let link_badge = if ps.link_installed {
-            container(text(format!("{} 설치됨", ps.cli_name)).size(11).color(p.success))
+            container(text(format!("{} 설치됨", ps.cli_name)).size(theme::SMALL).color(p.success))
                 .padding([3, 8])
-                .style(theme::badge_style(p.success_soft, p.success))
+                .style(theme::badge_style(mode, p.success))
         } else {
-            container(text(format!("{} 미설치", ps.cli_name)).size(11).color(p.text_dim))
+            container(text(format!("{} 미설치", ps.cli_name)).size(theme::SMALL).color(p.text_dim))
                 .padding([3, 8])
-                .style(theme::badge_style(p.card_elevated, p.text_dim))
+                .style(theme::badge_style(mode, p.text_dim))
         };
 
         let svc_badge = if ps.service_error.is_some() {
-            container(text("서비스 확인 실패").size(11).color(p.danger))
+            container(text("서비스 확인 실패").size(theme::SMALL).color(p.danger))
                 .padding([3, 8])
-                .style(theme::badge_style(p.danger_soft, p.danger))
+                .style(theme::badge_style(mode, p.danger))
         } else if ps.service_running {
-            container(text("서비스 실행 중").size(11).color(p.success))
+            container(text("서비스 실행 중").size(theme::SMALL).color(p.success))
                 .padding([3, 8])
-                .style(theme::badge_style(p.success_soft, p.success))
+                .style(theme::badge_style(mode, p.success))
         } else if ps.service_installed {
-            container(text("서비스 등록됨").size(11).color(p.accent))
+            container(text("서비스 등록됨").size(theme::SMALL).color(p.text))
                 .padding([3, 8])
-                .style(theme::badge_style(p.accent_soft, p.accent))
+                .style(theme::badge_style(mode, p.text))
         } else {
-            container(text("서비스 미등록").size(11).color(p.text_dim))
+            container(text("서비스 미등록").size(theme::SMALL).color(p.text_dim))
                 .padding([3, 8])
-                .style(theme::badge_style(p.card_elevated, p.text_dim))
+                .style(theme::badge_style(mode, p.text_dim))
         };
 
         let cfg_badge = if ps.config_exists {
-            container(text("설정 있음").size(11).color(p.text_muted))
+            container(text("설정 있음").size(theme::SMALL).color(p.text_muted))
                 .padding([3, 8])
-                .style(theme::badge_style(p.card_elevated, p.text_muted))
+                .style(theme::badge_style(mode, p.text_muted))
         } else {
-            container(text("설정 없음").size(11).color(p.text_dim))
+            container(text("설정 없음").size(theme::SMALL).color(p.text_dim))
                 .padding([3, 8])
-                .style(theme::badge_style(p.card_elevated, p.text_dim))
+                .style(theme::badge_style(mode, p.text_dim))
         };
 
         let mut name_col = column![
-            text(pool_display_label(ps.pool)).size(13).color(p.text),
-            text(&ps.service_label).size(11).color(p.text_dim),
+            text(pool_display_label(ps.pool)).size(theme::BODY).font(theme::strong()).color(p.text),
+            text(&ps.service_label).size(theme::SMALL).color(p.text_dim),
             row![
-                text(format!("서버 로그  {}", ps.log_path)).size(11).color(p.text_muted)
+                text(format!("서버 로그  {}", ps.log_path)).size(theme::SMALL).color(p.text_muted)
                     .width(Length::Fill).wrapping(Wrapping::WordOrGlyph),
-                button(text("로그 경로 복사").size(11))
+                button(text("로그 경로 복사").size(theme::SMALL))
                     .padding([2, 8])
                     .style(theme::btn_secondary(mode))
                     .on_press(Message::CopyText(
@@ -143,7 +140,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         ]
         .spacing(2);
         if let Some(err) = &ps.service_error {
-            name_col = name_col.push(text(err).size(12).color(p.danger).wrapping(Wrapping::WordOrGlyph));
+            name_col = name_col.push(text(err).size(theme::SMALL).color(p.danger).wrapping(Wrapping::WordOrGlyph));
         }
         // Legacy `com.hyeongsu.team*` services serve the same port as the new service; install
         // (with service) retires them first, so the user sees what will be cleaned up.
@@ -163,7 +160,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                     "레거시 서비스 {} ({state}) — 서비스 설치 시 정리(백업)됩니다",
                     legacy.label
                 ))
-                .size(11)
+                .size(theme::SMALL)
                 .color(p.warning),
             );
         }
@@ -193,18 +190,18 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         ("BYOK 원클릭 켜기", "teamclaude byok on"),
         ("GUI 앱 실행", "teamproxy gui"),
     ];
-    let mut cmd_col = column![text("자주 쓰는 외부 CLI 명령 복사").size(15).color(p.text)].spacing(8);
+    let mut cmd_col = column![heading(mode, "자주 쓰는 명령 복사")].spacing(8);
     for (desc, cmd) in quick_cmds {
         cmd_col = cmd_col.push(
             container(
                 row![
                     column![
-                        text(desc).size(12).color(p.text_muted),
-                        text(cmd).size(13).color(p.text),
+                        text(desc).size(theme::SMALL).color(p.text_muted),
+                        text(cmd).size(theme::BODY).color(p.text),
                     ]
                     .spacing(2),
                     space::horizontal(),
-                    button(text("복사").size(12))
+                    button(text("복사").size(theme::SMALL))
                         .padding([5, 12])
                         .style(theme::btn_secondary(mode))
                         .on_press(Message::CopyText(cmd.to_string(), format!("명령({cmd})을"))),
@@ -222,7 +219,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             cmd_col,
             rule::horizontal(1).style(theme::divider_style(mode)),
             text("GUI와 CLI는 동일한 설정 파일 및 로컬 제어 API를 공유하므로 어디서 바꿔도 2초 안에 반영됩니다.")
-                .size(11)
+                .size(theme::SMALL)
                 .color(p.text_dim),
         ]
         .spacing(12),
@@ -237,9 +234,9 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .into()
 }
 
-fn status_refresh(mode: AppThemeMode, loading: bool, retry: bool) -> Element<'static, Message> {
+fn status_refresh<'a, R: UiRenderer + 'a>(mode: AppThemeMode, loading: bool, retry: bool) -> Ui<'a, R> {
     let label = if loading { "확인 중…" } else if retry { "다시 확인" } else { "상태 새로고침" };
-    button(text(label).size(12))
+    button(text(label).size(theme::SMALL))
         .padding([6, 12])
         .style(theme::btn_secondary(mode))
         .on_press_maybe((!loading).then_some(Message::RefreshInstallStatus))
@@ -254,16 +251,7 @@ fn update_ready_banner_subtitle(current_version: &str) -> String {
 }
 
 /// Top-pinned "새 버전이 준비되었습니다" banner (`None` unless an update is ready and not deferred).
-pub fn update_banner(state: &AppState) -> Option<Element<'_, Message>> {
-    update_banner_with_renderer(state)
-}
-
-pub(crate) fn update_banner_with_renderer<'a, R>(
-    state: &'a AppState,
-) -> Option<Element<'a, Message, iced::Theme, R>>
-where
-    R: iced::advanced::text::Renderer + 'a,
-{
+pub fn update_banner<'a, R: UiRenderer + 'a>(state: &'a AppState) -> Option<Ui<'a, R>> {
     let version = state.self_update.banner_version()?;
     let mode = state.theme_mode;
     let p = theme::palette(mode);
@@ -275,13 +263,13 @@ where
         .spacing(10)
         .align_y(Alignment::Center)
         .push(
-            button(text(if restarting { "재시작하는 중..." } else { "지금 재시작하여 적용" }).size(13))
+            button(text(if restarting { "재시작하는 중..." } else { "지금 재시작하여 적용" }).size(theme::SMALL))
                 .padding([7, 16])
-                .style(theme::btn_primary(mode))
+                .style(theme::btn_choice(mode, can_restart))
                 .on_press_maybe(can_restart.then_some(Message::RestartForUpdate)),
         )
         .push(
-            button(text("나중에").size(13))
+            button(text("나중에").size(theme::SMALL))
                 .padding([7, 14])
                 .style(theme::btn_secondary(mode))
                 .on_press_maybe((!restarting).then_some(Message::DeferUpdate)),
@@ -290,10 +278,10 @@ where
         row![
             column![
                 text(format!("새 버전 v{}가 준비되었습니다", plain_version(version)))
-                    .size(14)
+                    .size(theme::BODY)
                     .color(p.text),
                 text(update_ready_banner_subtitle(APP_VERSION))
-                    .size(11)
+                    .size(theme::SMALL)
                     .color(p.text_muted)
                     .wrapping(Wrapping::WordOrGlyph),
             ]
@@ -306,17 +294,21 @@ where
     )
     .width(Length::Fill)
     .padding([10, 18])
-    .style(theme::alert_box_style(p.accent_soft, p.accent));
+    .style(theme::alert_box_style(mode, p.accent));
     Some(banner.into())
 }
 
-/// Both entry points use the same pending write, saved state and retry action.
-pub(super) fn auto_update_toggle<'a, R>(state: &'a AppState, compact: bool) -> Element<'a, Message, iced::Theme, R>
-where
-    R: iced::advanced::text::Renderer + 'a,
-{
+/// What switching auto-update does now, for both places that offer it (the side panel's switch and
+/// this tab's button): `None` while a change is still being saved. After a failed save it is the
+/// retry, since the shown state is the saved one.
+pub(super) fn auto_update_message(state: &AppState) -> Option<Message> {
     let su = &state.self_update;
-    let mode = state.theme_mode;
+    (su.pending_auto_update.is_none() && !state.quitting)
+        .then_some(Message::ToggleAutoUpdate(!su.auto_update))
+}
+
+fn auto_update_button<'a, R: UiRenderer + 'a>(state: &'a AppState) -> Ui<'a, R> {
+    let su = &state.self_update;
     let label = match (su.pending_auto_update, su.auto_update_error.is_some(), su.auto_update) {
         (Some(_), _, _) => "저장 중…",
         (_, true, true) => "다시 끄기",
@@ -324,41 +316,36 @@ where
         (_, _, true) => "켜짐",
         (_, _, false) => "꺼짐",
     };
-    let label = if compact { label.to_string() } else { format!("자동 업데이트 {label}") };
-    let btn = button(text(label).size(if compact { 10 } else { 12 }))
-        .padding(if compact { [3, 9] } else { [6, 12] })
-        .on_press_maybe((su.pending_auto_update.is_none() && !state.quitting)
-            .then_some(Message::ToggleAutoUpdate(!su.auto_update)));
-    if su.auto_update {
-        btn.style(theme::btn_success(mode)).into()
-    } else {
-        btn.style(theme::btn_secondary(mode)).into()
-    }
+    button(text(format!("자동 업데이트 {label}")).size(theme::SMALL))
+        .padding([6, 12])
+        .style(theme::btn_secondary(state.theme_mode))
+        .on_press_maybe(auto_update_message(state))
+        .into()
 }
 
 /// "TeamProxy 업데이트" card: version, auto-update switch, manual check, progress and errors.
-fn self_update_card(state: &AppState) -> Element<'_, Message> {
+fn self_update_card<'a, R: UiRenderer + 'a>(state: &'a AppState) -> Ui<'a, R> {
     let mode = state.theme_mode;
     let p = theme::palette(mode);
     let su = &state.self_update;
 
-    let auto_btn = auto_update_toggle(state, false);
-    let action: Element<'_, Message> = if su.is_installing() {
-        button(text("취소").size(12))
+    let auto_btn = auto_update_button(state);
+    let action: Ui<'a, R> = if su.is_installing() {
+        button(text("취소").size(theme::SMALL))
             .padding([6, 12])
             .style(theme::btn_danger(mode))
             .on_press(Message::CancelUpdate)
             .into()
     } else {
-        button(text(if su.is_busy() { "확인 중..." } else { "업데이트 확인" }).size(12))
+        button(text(if su.is_busy() { "확인 중..." } else { "업데이트 확인" }).size(theme::SMALL))
             .padding([6, 12])
-            .style(theme::btn_primary(mode))
+            .style(theme::btn_secondary(mode))
             .on_press_maybe((!su.is_busy() && !su.restarting).then_some(Message::CheckForUpdate))
             .into()
     };
 
     let header = column![
-        text(format!("TeamProxy 업데이트 · 현재 v{}", plain_version(APP_VERSION))).size(16).color(p.text),
+        heading(mode, format!("TeamProxy 업데이트 · 현재 v{}", plain_version(APP_VERSION))),
         row![auto_btn, action].spacing(8).align_y(Alignment::Center).wrap().vertical_spacing(6),
     ].spacing(10);
 
@@ -367,11 +354,11 @@ fn self_update_card(state: &AppState) -> Element<'_, Message> {
         UpdateStage::Ready { .. } => p.success,
         _ => p.text_muted,
     };
-    let status = text(format!("상태: {}", su.status_line())).size(12).color(status_color);
+    let status = text(format!("상태: {}", su.status_line())).size(theme::SMALL).color(status_color);
     // The status line already names the step (확인 중 / 다운로드 n% / 검증 중 / 적용 중): a ring
     // in front of it while a step the user started runs (the 6-hourly background check/install
     // only updates the line), nothing new invented.
-    let status: Element<'_, Message> = if busy::user_update_running(su) {
+    let status: Ui<'a, R> = if busy::user_update_running(su) {
         row![busy::spinner(12.0, p.accent), status]
             .spacing(6)
             .align_y(Alignment::Center)
@@ -381,14 +368,14 @@ fn self_update_card(state: &AppState) -> Element<'_, Message> {
     };
     let mut col = column![header, status].spacing(8);
     if let Some(error) = &su.auto_update_error {
-        col = col.push(text(error).size(12).color(p.danger).wrapping(Wrapping::WordOrGlyph));
+        col = col.push(text(error).size(theme::SMALL).color(p.danger).wrapping(Wrapping::WordOrGlyph));
     }
     if let UpdateStage::Failed { kind, .. } = &su.stage {
         col = col.push(
-            container(text(update_failure_hint(*kind)).size(12).color(p.danger))
+            container(text(update_failure_hint(*kind)).size(theme::SMALL).color(p.danger))
                 .width(Length::Fill)
                 .padding([8, 12])
-                .style(theme::alert_box_style(p.danger_soft, p.danger)),
+                .style(theme::alert_box_style(mode, p.danger)),
         );
     }
     col = col.push(
@@ -399,7 +386,7 @@ fn self_update_card(state: &AppState) -> Element<'_, Message> {
             None if su.auto_update => "자동 업데이트가 켜져 있습니다. 시작 5초 뒤와 6시간마다 새 버전을 확인하고 재시작할 때 적용합니다.",
             None => "자동 업데이트가 꺼져 있습니다. 직접 업데이트를 확인할 수 있습니다.",
         })
-        .size(11)
+        .size(theme::SMALL)
         .color(p.text_dim),
     );
 
@@ -431,16 +418,16 @@ fn update_failure_hint(kind: UpdateFailureKind) -> &'static str {
 }
 
 /// "외부 AI CLI 도구" card: the five pool CLIs with their detected state and one-click install.
-fn external_cli_card(state: &AppState) -> Element<'_, Message> {
+fn external_cli_card<'a, R: UiRenderer + 'a>(state: &'a AppState) -> Ui<'a, R> {
     let mode = state.theme_mode;
     let p = theme::palette(mode);
 
     let scanning = state.external_cli_scan_in_flight;
     let mut header = row![
         column![
-            text("외부 AI CLI 도구 (필요한 프로그램만 원클릭 설치)").size(16).color(p.text),
+            heading(mode, "외부 AI CLI 도구"),
             text("각 풀이 실행하는 공식 CLI를 공식 설치 스크립트로 설치합니다. 쓰는 풀의 CLI만 설치하면 됩니다.")
-                .size(12)
+                .size(theme::SMALL)
                 .color(p.text_muted),
         ]
         .spacing(3)
@@ -452,7 +439,7 @@ fn external_cli_card(state: &AppState) -> Element<'_, Message> {
         header = header.push(busy::spinner(12.0, p.accent));
     }
     header = header.push(
-        button(text(if scanning { "확인 중..." } else { "상태 새로고침" }).size(12))
+        button(text(if scanning { "확인 중..." } else { "상태 새로고침" }).size(theme::SMALL))
             .padding([6, 12])
             .style(theme::btn_secondary(mode))
             .on_press_maybe((!scanning).then_some(Message::RefreshExternalClis)),
@@ -464,7 +451,7 @@ fn external_cli_card(state: &AppState) -> Element<'_, Message> {
         col = col.push(external_cli_row(mode, spec, state.external_clis.get(&spec.pool), progress));
     }
     if state.external_clis.is_empty() && scanning {
-        col = col.push(busy::inline(mode, "CLI 설치 상태를 확인하는 중...", 12));
+        col = col.push(busy::inline(mode, "CLI 설치 상태를 확인하는 중...", theme::SMALL));
     }
 
     container(col)
@@ -474,35 +461,35 @@ fn external_cli_card(state: &AppState) -> Element<'_, Message> {
         .into()
 }
 
-fn external_cli_row<'a>(
+fn external_cli_row<'a, R: UiRenderer + 'a>(
     mode: AppThemeMode,
     spec: &'static ExternalCliSpec,
     vm: Option<&'a ExternalCliStatusVm>,
     progress: &'a CliInstallProgress,
-) -> Element<'a, Message> {
+) -> Ui<'a, R> {
     let p = theme::palette(mode);
     let installed = vm.is_some_and(|v| v.installed);
 
     let badge = if progress.is_running() {
-        container(busy::inline(mode, "설치 중...", 11))
+        container(busy::inline(mode, "설치 중...", theme::SMALL))
             .padding([3, 8])
-            .style(theme::badge_style(p.accent_soft, p.accent))
+            .style(theme::badge_style(mode, p.accent))
     } else if installed {
         let label = match vm.and_then(|v| v.version.as_deref()) {
             Some(v) => format!("설치됨 · {v}"),
             None => "설치됨".to_string(),
         };
-        container(text(label).size(11).color(p.success))
+        container(text(label).size(theme::SMALL).color(p.success))
             .padding([3, 8])
-            .style(theme::badge_style(p.success_soft, p.success))
+            .style(theme::badge_style(mode, p.success))
     } else if vm.is_some() {
-        container(text("미설치").size(11).color(p.warning))
+        container(text("미설치").size(theme::SMALL).color(p.warning))
             .padding([3, 8])
-            .style(theme::badge_style(p.warning_soft, p.warning))
+            .style(theme::badge_style(mode, p.warning))
     } else {
-        container(text("확인 전").size(11).color(p.text_dim))
+        container(text("확인 전").size(theme::SMALL).color(p.text_dim))
             .padding([3, 8])
-            .style(theme::badge_style(p.card_elevated, p.text_dim))
+            .style(theme::badge_style(mode, p.text_dim))
     };
 
     let detail_line = match vm.and_then(|v| v.bin_path.as_deref()).filter(|_| installed) {
@@ -510,13 +497,13 @@ fn external_cli_row<'a>(
         None => format!("공식 출처: {}", spec.installer_url()),
     };
     let mut name_col = column![
-        text(spec.display_name).size(13).color(p.text),
-        text(detail_line).size(11).color(p.text_muted).wrapping(Wrapping::WordOrGlyph),
+        text(spec.display_name).size(theme::BODY).font(theme::strong()).color(p.text),
+        text(detail_line).size(theme::SMALL).color(p.text_muted).wrapping(Wrapping::WordOrGlyph),
     ]
     .spacing(2);
     if spec.required_for_login() {
         name_col = name_col.push(
-            text("이 풀의 로그인에 필요합니다").size(11).color(p.text_muted),
+            text("이 풀의 로그인에 필요합니다").size(theme::SMALL).color(p.text_muted),
         );
     }
     if let CliInstallProgress::Succeeded {
@@ -524,26 +511,26 @@ fn external_cli_row<'a>(
         ..
     } = progress
     {
-        name_col = name_col.push(text(hint.as_str()).size(11).color(p.warning));
+        name_col = name_col.push(text(hint.as_str()).size(theme::SMALL).color(p.warning));
     }
 
-    let action: Element<'a, Message> = if progress.is_running() {
-        button(text("취소").size(12))
+    let action: Ui<'a, R> = if progress.is_running() {
+        button(text("취소").size(theme::SMALL))
             .padding([6, 12])
             .style(theme::btn_danger(mode))
             .on_press(Message::CancelCliInstall(spec.pool))
             .into()
     } else if installed {
-        button(text("재설치/업데이트").size(12))
+        button(text("재설치/업데이트").size(theme::SMALL))
             .padding([6, 12])
             .style(theme::btn_secondary(mode))
             .on_press(Message::StartCliInstall(spec.pool))
             .into()
     } else {
         // Not detected yet: an install might clobber a CLI that is already there.
-        button(text("원클릭 설치").size(12))
+        button(text("원클릭 설치").size(theme::SMALL))
             .padding([6, 12])
-            .style(theme::btn_primary(mode))
+            .style(theme::btn_secondary(mode))
             .on_press_maybe(vm.is_some().then_some(Message::StartCliInstall(spec.pool)))
             .into()
     };
@@ -582,7 +569,7 @@ pub fn log_viewer<'a, R>(
     max_lines: usize,
 ) -> Element<'a, Message, iced::Theme, R>
 where
-    R: iced::advanced::text::Renderer + 'a,
+    R: UiRenderer + 'a,
 {
     let p = theme::palette(mode);
     let tail = log_tail(logs, max_lines);
@@ -593,19 +580,19 @@ where
         col = col.push(
             row![
                 busy::spinner(11.0, p.text_dim),
-                text("설치 프로그램 출력을 기다리는 중...").size(11).color(p.text_dim),
+                text("설치 프로그램 출력을 기다리는 중...").size(theme::SMALL).color(p.text_dim),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
         );
     }
     for line in tail {
-        col = col.push(text(line.as_str()).size(11).color(p.text_muted));
+        col = col.push(text(line.as_str()).size(theme::SMALL).color(p.text_muted));
     }
     container(col)
         .width(Length::Fill)
         .padding([8, 12])
-        .style(theme::code_box_style(mode))
+        .style(theme::alert_box_style(mode, p.border))
         .into()
 }
 
@@ -616,21 +603,21 @@ pub fn failure_actions<'a, R>(
     error: &'a str,
 ) -> Element<'a, Message, iced::Theme, R>
 where
-    R: iced::advanced::text::Renderer + 'a,
+    R: UiRenderer + 'a,
 {
     let p = theme::palette(mode);
     let cmd = spec.manual_install_command();
     column![
-        container(text(format!("설치 오류 · {error}")).size(12).color(p.danger).wrapping(Wrapping::WordOrGlyph))
+        container(text(format!("설치 오류 · {error}")).size(theme::SMALL).color(p.danger).wrapping(Wrapping::WordOrGlyph))
             .width(Length::Fill)
             .padding([8, 12])
-            .style(theme::alert_box_style(p.danger_soft, p.danger)),
+            .style(theme::alert_box_style(mode, p.danger)),
         row![
-            button(text("다시 시도").size(12))
+            button(text("다시 시도").size(theme::SMALL))
                 .padding([6, 12])
-                .style(theme::btn_primary(mode))
+                .style(theme::btn_secondary(mode))
                 .on_press(Message::StartCliInstall(spec.pool)),
-            button(text("수동 명령 복사").size(12))
+            button(text("수동 명령 복사").size(theme::SMALL))
                 .padding([6, 12])
                 .style(theme::btn_secondary(mode))
                 .on_press(Message::CopyText(cmd, format!("{} 설치 명령을", spec.display_name))),
@@ -638,14 +625,14 @@ where
         .spacing(8)
         .wrap()
         .vertical_spacing(6),
-        text(spec.manual_fallback_hint()).size(11).color(p.text_muted).wrapping(Wrapping::WordOrGlyph),
+        text(spec.manual_fallback_hint()).size(theme::SMALL).color(p.text_muted).wrapping(Wrapping::WordOrGlyph),
     ]
     .spacing(8)
     .into()
 }
 
-/// One-click install controls shared by the dashboard card and the login modal: the primary
-/// install button, or progress + log preview + cancel while running, or the failure actions.
+/// One-click install controls shared by the dashboard card and the login modal: the install
+/// button (not a filled one: both places have their own main button), or progress + log preview + cancel while running, or the failure actions.
 pub fn cli_install_controls<'a, R>(
     mode: AppThemeMode,
     spec: &'static ExternalCliSpec,
@@ -653,17 +640,17 @@ pub fn cli_install_controls<'a, R>(
     install_label: &'a str,
 ) -> Element<'a, Message, iced::Theme, R>
 where
-    R: iced::advanced::text::Renderer + 'a,
+    R: UiRenderer + 'a,
 {
     let p = theme::palette(mode);
     match progress {
         CliInstallProgress::Running { logs, .. } => column![
             row![
-                container(busy::inline(mode, "설치 중...", 12))
+                container(busy::inline(mode, "설치 중...", theme::SMALL))
                     .padding([4, 10])
-                    .style(theme::badge_style(p.accent_soft, p.accent)),
+                    .style(theme::badge_style(mode, p.accent)),
                 space::horizontal(),
-                button(text("취소").size(12))
+                button(text("취소").size(theme::SMALL))
                     .padding([6, 12])
                     .style(theme::btn_danger(mode))
                     .on_press(Message::CancelCliInstall(spec.pool)),
@@ -675,9 +662,9 @@ where
         .into(),
         CliInstallProgress::Failed { error, .. } => failure_actions(mode, spec, error),
         CliInstallProgress::Idle | CliInstallProgress::Succeeded { .. } => row![
-            button(text(install_label).size(13))
+            button(text(install_label).size(theme::SMALL))
                 .padding([9, 18])
-                .style(theme::btn_primary(mode))
+                .style(theme::btn_secondary(mode))
                 .on_press(Message::StartCliInstall(spec.pool)),
         ]
         .into(),
@@ -734,7 +721,7 @@ pub(crate) mod tests {
             UpdateStage::Verifying { version: v() },
             UpdateStage::Applying { version: v() },
         ];
-        let card_rings = |st: &AppState| spinner_count(&self_update_card(st));
+        let card_rings = |st: &AppState| spinner_count(&self_update_card::<iced::Renderer>(st));
         for stage in running {
             st.self_update.stage = stage.clone();
             // Started by the user: ring on the status line.
@@ -769,7 +756,7 @@ pub(crate) mod tests {
         let mut st = AppState::initial();
         st.self_update.stage = UpdateStage::Ready { version: "2.0.99".to_string() };
         let banner = |st: &AppState| {
-            let el = update_banner_with_renderer::<()>(st).expect("ready banner");
+            let el = update_banner::<iced::Renderer>(st).expect("ready banner");
             spinner_count(&el)
         };
         assert_eq!(banner(&st), 0);
@@ -782,18 +769,18 @@ pub(crate) mod tests {
     fn cli_scan_ring_beside_the_button_and_on_the_empty_list_line() {
         let mut st = AppState::initial();
         st.external_cli_scan_in_flight = false;
-        assert_eq!(spinner_count(&external_cli_card(&st)), 0);
+        assert_eq!(spinner_count(&external_cli_card::<iced::Renderer>(&st)), 0);
         // First scan, nothing listed yet: ring by the button + "확인하는 중..." line.
         st.external_cli_scan_in_flight = true;
-        assert_eq!(spinner_count(&external_cli_card(&st)), 2);
+        assert_eq!(spinner_count(&external_cli_card::<iced::Renderer>(&st)), 2);
         // Scan finished: both gone.
         let clis = ALL_EXTERNAL_CLIS.iter().map(|s| vm(s.pool, true)).collect();
         st.apply_external_cli_scan(1, ExternalCliScan { clis, agy_custom_oauth: false });
         assert!(!st.external_cli_scan_in_flight);
-        assert_eq!(spinner_count(&external_cli_card(&st)), 0);
+        assert_eq!(spinner_count(&external_cli_card::<iced::Renderer>(&st)), 0);
         // A later refresh with the list shown: only the ring by the button.
         st.external_cli_scan_in_flight = true;
-        assert_eq!(spinner_count(&external_cli_card(&st)), 1);
+        assert_eq!(spinner_count(&external_cli_card::<iced::Renderer>(&st)), 1);
     }
 
     #[test]
@@ -802,7 +789,7 @@ pub(crate) mod tests {
         let mode = AppThemeMode::Dark;
         let missing = vm(PoolKind::Codex, false);
         let row_rings = |p: &CliInstallProgress| {
-            spinner_count(&external_cli_row(mode, spec, Some(&missing), p))
+            spinner_count(&external_cli_row::<iced::Renderer>(mode, spec, Some(&missing), p))
         };
         let controls_rings = |p: &CliInstallProgress| {
             spinner_count(&cli_install_controls::<()>(mode, spec, p, "원클릭 설치"))
@@ -839,7 +826,7 @@ pub(crate) mod tests {
         st.self_update.stage = UpdateStage::Checking;
         st.external_cli_scan_in_flight = true;
         st.busy_action = Some("CLI 명령 및 서비스 설치 중...".to_string());
-        let el = view(&st);
+        let el = view::<iced::Renderer>(&st);
         // Update status + scan button + scan line; the busy_action strip is the root's job.
         assert_eq!(spinner_count(&el), 3);
     }

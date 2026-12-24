@@ -116,7 +116,7 @@ fn take_boot_guard<T>(slot: &std::sync::Mutex<Option<T>>) -> Option<T> {
 
 fn main_window_settings() -> window::Settings {
     window::Settings {
-        size: Size::new(1180.0, 780.0),
+        size: Size::new(1280.0, 800.0),
         min_size: Some(Size::new(920.0, 620.0)),
         position: window::Position::Centered,
         icon: tray::decode_window_icon(),
@@ -156,6 +156,7 @@ pub fn main() -> iced::Result {
         .as_ref()
         .map(|f| Font::with_name(f.family))
         .unwrap_or(Font::DEFAULT);
+    theme::init_fonts(cjk_font.as_ref().map(|f| f.family));
     let font_bytes = cjk_font.map(|f| f.bytes);
 
     // The guard moves into the state (boot runs once): the state must be its only owner, so the
@@ -169,8 +170,13 @@ pub fn main() -> iced::Result {
     .title(title)
     .theme(app_theme)
     .subscription(subscription)
-    .default_font(default_font)
-    .antialiasing(true)
+    .settings(iced::Settings {
+        default_font,
+        // Text fields and switch labels take the default size.
+        default_text_size: iced::Pixels(theme::BODY as f32),
+        antialiasing: true,
+        ..Default::default()
+    })
     .window(main_window_settings())
     .exit_on_close_request(false);
     if let Some(bytes) = font_bytes {

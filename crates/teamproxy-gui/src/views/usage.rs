@@ -5,30 +5,24 @@ use crate::backend::{
     UsageVm,
 };
 use crate::state::{all_pool_usage, AllPoolUsage, AppState, Message};
-use crate::theme::{self, AppThemeMode, PaletteColors};
+use crate::theme::{self, AppThemeMode, PaletteColors, UiRenderer};
+use crate::views::{heading, page_head, Ui};
 use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, row, rule, space, text};
-use iced::{Alignment, Color, Element, Length};
+use iced::{Alignment, Color, Length};
 
-const SCOPE_NOTE: &str = "현재 등록된 계정의 프록시 기록 · 토큰은 공급자가 보고한 값";
+const SCOPE_NOTE: &str =
+    "지금 등록된 계정이 이 프록시로 쓴 기록입니다. 토큰은 공급자가 보고한 값입니다.";
 const CUMULATIVE_NOTE: &str =
-    "누적 기록입니다. 지금 진행 중인 요청과 한도(%)는 대시보드에서 따로 봅니다.";
+    "누적 기록입니다. 지금 진행 중인 요청과 한도(%)는 「한눈에」에서 따로 봅니다.";
 /// Account names longer than this are cut with "…" (the name column is the narrowest at 920px).
 const NAME_MAX_CHARS: usize = 22;
 
-pub fn view(state: &AppState) -> Element<'_, Message> {
+pub fn view<'a, R: UiRenderer + 'a>(state: &'a AppState) -> Ui<'a, R> {
     let mode = state.theme_mode;
     let p = theme::palette(mode);
     let all = all_pool_usage(&state.overviews);
-
-    let header = column![
-        text("AI 사용량").size(22).color(p.text),
-        text(SCOPE_NOTE)
-            .size(12)
-            .color(p.text_muted)
-            .wrapping(Wrapping::WordOrGlyph),
-    ]
-    .spacing(4);
+    let header = page_head(mode, "AI 사용량", SCOPE_NOTE);
 
     let known = all.pools_reported > 0;
     let unreported = tokens_unreported_total(all.requests, all.total_tokens());
@@ -40,7 +34,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     ]
     .spacing(10);
     let coverage = text(coverage_note(&all))
-        .size(11)
+        .size(theme::SMALL)
         .color(p.text_dim)
         .wrapping(Wrapping::WordOrGlyph);
 
@@ -55,17 +49,18 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     .into()
 }
 
-fn stat_tile(mode: AppThemeMode, label: &str, (big, exact): (String, String)) -> Element<'_, Message> {
+fn stat_tile<'a, R: UiRenderer + 'a>(
+    mode: AppThemeMode,
+    label: &'a str,
+    (big, exact): (String, String),
+) -> Ui<'a, R> {
     let p = theme::palette(mode);
     container(
         column![
-            text(label).size(11).color(p.text_muted),
-            text(big)
-                .size(22)
-                .color(p.text)
-                .wrapping(Wrapping::WordOrGlyph),
+            text(label).size(theme::SMALL).color(p.text_muted),
+            super::page_title(mode, big),
             text(exact)
-                .size(11)
+                .size(theme::SMALL)
                 .color(p.text_dim)
                 .wrapping(Wrapping::WordOrGlyph),
         ]
@@ -77,15 +72,15 @@ fn stat_tile(mode: AppThemeMode, label: &str, (big, exact): (String, String)) ->
     .into()
 }
 
-fn pools_card<'a>(state: &'a AppState, all: &AllPoolUsage) -> Element<'a, Message> {
+fn pools_card<'a, R: UiRenderer + 'a>(state: &'a AppState, all: &AllPoolUsage) -> Ui<'a, R> {
     let mode = state.theme_mode;
     let p = theme::palette(mode);
     let mut rows = column![
         row![
-            text("풀별 비교").size(15).color(p.text),
+            heading(mode, "풀별 비교"),
             space::horizontal(),
-            text("막대: 6개 풀 합계 대비 비중")
-                .size(11)
+            text("막대는 여섯 풀 합계에서 차지하는 비중입니다")
+                .size(theme::SMALL)
                 .color(p.text_dim),
         ]
         .align_y(Alignment::Center),
@@ -107,13 +102,13 @@ fn pools_card<'a>(state: &'a AppState, all: &AllPoolUsage) -> Element<'a, Messag
         .into()
 }
 
-fn pool_row<'a>(
+fn pool_row<'a, R: UiRenderer + 'a>(
     mode: AppThemeMode,
     ov: &'a PoolOverview,
     selected: bool,
     all_tokens: u64,
     all_requests: u64,
-) -> Element<'a, Message> {
+) -> Ui<'a, R> {
     let p = theme::palette(mode);
     let u = &ov.usage;
     let state = pool_row_state(ov);
@@ -123,21 +118,21 @@ fn pool_row<'a>(
         _ => String::new(),
     };
     let title = row![
-        text(pool_display_label(ov.pool)).size(13).color(p.text),
-        text(source_label(u)).size(10).color(p.text_dim),
+        text(pool_display_label(ov.pool)).size(theme::BODY).font(theme::strong()).color(p.text),
+        text(source_label(u)).size(theme::SMALL).color(p.text_dim),
         space::horizontal(),
-        text(headline).size(13).color(p.text),
+        text(headline).size(theme::BODY).color(p.text),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
 
-    let body: Element<'a, Message> = match state {
+    let body: Ui<'a, R> = match state {
         PoolRowState::Loading => muted_line(p, "불러오는 중…"),
         PoolRowState::NoAccounts => muted_line(p, "등록된 계정 없음"),
         PoolRowState::Unknown => muted_line(p, "미확인 · 이 풀의 숫자는 합계에 들어가지 않습니다"),
         PoolRowState::NoUse => muted_line(p, "사용 없음"),
         PoolRowState::Bars => {
-            let token_line: Element<'a, Message> =
+            let token_line: Ui<'a, R> =
                 if tokens_unreported_total(u.requests, u.total_tokens()) {
                     muted_line(p, "토큰 미보고 · 요청 수만 기록됨")
                 } else {
@@ -148,7 +143,7 @@ fn pool_row<'a>(
                 token_line,
                 share_line(p, "요청", u.requests, all_requests, p.text_muted, 4.0),
                 text(detail)
-                    .size(11)
+                    .size(theme::SMALL)
                     .color(p.text_muted)
                     .wrapping(Wrapping::WordOrGlyph),
             ]
@@ -160,7 +155,7 @@ fn pool_row<'a>(
     button(column![title, body].spacing(6))
         .width(Length::Fill)
         .padding([8, 12])
-        .style(theme::btn_sidebar_item(mode, selected))
+        .style(theme::btn_row(mode, selected))
         .on_press(Message::SelectPool(ov.pool))
         .into()
 }
@@ -183,9 +178,9 @@ fn pool_row_detail(u: &PoolUsageSummary) -> String {
     detail
 }
 
-fn muted_line<'a>(p: PaletteColors, s: &'a str) -> Element<'a, Message> {
+fn muted_line<'a, R: UiRenderer + 'a>(p: PaletteColors, s: &'a str) -> Ui<'a, R> {
     text(s)
-        .size(11)
+        .size(theme::SMALL)
         .color(p.text_dim)
         .wrapping(Wrapping::WordOrGlyph)
         .into()
@@ -193,14 +188,14 @@ fn muted_line<'a>(p: PaletteColors, s: &'a str) -> Element<'a, Message> {
 
 /// `label  [=====-----]  12.3%` — a bar of `part / total` drawn with FillPortion, no fixed widths
 /// except the short label and percentage columns.
-fn share_line<'a>(
+fn share_line<'a, R: UiRenderer + 'a>(
     p: PaletteColors,
     label: &'a str,
     part: u64,
     total: u64,
     fill: Color,
     height: f32,
-) -> Element<'a, Message> {
+) -> Ui<'a, R> {
     let permille = share_permille(part, total);
     let mut bar = row![];
     if permille > 0 {
@@ -215,13 +210,13 @@ fn share_line<'a>(
         bar = bar.push(space().width(Length::FillPortion(1000 - permille)));
     }
     row![
-        text(label).size(10).color(p.text_dim).width(28),
+        text(label).size(theme::SMALL).color(p.text_dim).width(28),
         container(bar)
             .width(Length::Fill)
             .height(height)
-            .style(theme::dot_style(p.track_bg)),
+            .style(theme::dot_style(p.border)),
         text(fmt_share(part, total))
-            .size(11)
+            .size(theme::SMALL)
             .color(p.text_muted)
             .width(52)
             .align_x(Alignment::End),
@@ -231,22 +226,17 @@ fn share_line<'a>(
     .into()
 }
 
-fn accounts_card(state: &AppState) -> Element<'_, Message> {
+fn accounts_card<'a, R: UiRenderer + 'a>(state: &'a AppState) -> Ui<'a, R> {
     let mode = state.theme_mode;
     let p = theme::palette(mode);
     let d = &state.detail;
-    let title = text(format!(
-        "{} · 계정별 사용량",
-        pool_display_label(state.selected_pool)
-    ))
-    .size(15)
-    .color(p.text);
+    let title = heading(mode, format!("{} · 계정별 사용량", pool_display_label(state.selected_pool)));
     let note = text(CUMULATIVE_NOTE)
-        .size(11)
+        .size(theme::SMALL)
         .color(p.text_dim)
         .wrapping(Wrapping::WordOrGlyph);
 
-    let body: Element<'_, Message> = if d.pool != state.selected_pool {
+    let body: Ui<'a, R> = if d.pool != state.selected_pool {
         muted_line(p, "불러오는 중…")
     } else if d.accounts.is_empty() {
         let source = state
@@ -260,7 +250,7 @@ fn accounts_card(state: &AppState) -> Element<'_, Message> {
         } else {
             let remote = state.is_remote_client() || source == Some(UsageSource::RemoteOffline);
             let (_, label, action) = super::dashboard::empty_pool_action(d.pool, remote);
-            column![empty, button(text(label).size(13))
+            column![empty, button(text(label).size(theme::SMALL))
                 .padding([7, 12])
                 .style(theme::btn_secondary(mode))
                 .on_press(action)]
@@ -269,9 +259,8 @@ fn accounts_card(state: &AppState) -> Element<'_, Message> {
     } else {
         let mut table = column![table_row(
             p.text_dim,
-            text("계정").size(11).color(p.text_dim).into(),
+            text("계정").size(theme::SMALL).color(p.text_dim).into(),
             ["요청", "입력", "출력", "최근 사용"].map(String::from),
-            11,
         )]
         .spacing(8);
         for acct in &d.accounts {
@@ -289,44 +278,38 @@ fn accounts_card(state: &AppState) -> Element<'_, Message> {
         .into()
 }
 
-fn account_row(mode: AppThemeMode, acct: &AccountCardVm) -> Element<'_, Message> {
+fn account_row<'a, R: UiRenderer + 'a>(mode: AppThemeMode, acct: &'a AccountCardVm) -> Ui<'a, R> {
     let p = theme::palette(mode);
     let mut tags = row![].spacing(4);
     for tag in account_usage_tags(acct.usage.as_ref()) {
-        let (bg, fg) = match tag {
-            UsageTag::TokensUnreported => (p.warning_soft, p.warning),
-            UsageTag::Saved | UsageTag::LegacyStatus => (p.accent_soft, p.accent),
-            UsageTag::Unknown | UsageTag::NoUse => (p.card_elevated, p.text_muted),
+        let fg = match tag {
+            UsageTag::TokensUnreported => p.warning,
+            _ => p.text_muted,
         };
         tags = tags.push(
-            container(text(tag.label()).size(10).color(fg))
+            container(text(tag.label()).size(theme::SMALL).color(fg))
                 .padding([1, 6])
-                .style(theme::badge_style(bg, fg)),
+                .style(theme::badge_style(mode, fg)),
         );
     }
     let name = column![
         text(truncate_chars(&acct.name, NAME_MAX_CHARS))
-            .size(13)
+            .size(theme::BODY)
             .color(p.text)
             .wrapping(Wrapping::WordOrGlyph),
         tags.wrap().vertical_spacing(4),
     ]
     .spacing(3)
     .into();
-    table_row(p.text, name, account_cells(acct.usage.as_ref()), 12)
+    table_row(p.text, name, account_cells(acct.usage.as_ref()))
 }
 
 /// One table line: the name column takes the slack, numbers sit right-aligned in equal columns.
-fn table_row<'a>(
-    color: Color,
-    name: Element<'a, Message>,
-    cells: [String; 4],
-    size: u32,
-) -> Element<'a, Message> {
+fn table_row<'a, R: UiRenderer + 'a>(color: Color, name: Ui<'a, R>, cells: [String; 4]) -> Ui<'a, R> {
     let [requests, input, output, last] = cells;
     let num = |s: String, portion: u16| {
         text(s)
-            .size(size)
+            .size(theme::SMALL)
             .color(color)
             .width(Length::FillPortion(portion))
             .align_x(Alignment::End)
@@ -882,6 +865,9 @@ mod tests {
     fn usage_view_builds_for_empty_loading_and_populated_states_in_both_themes() {
         let mut st = AppState::initial();
         st.nav_tab = NavTab::Usage;
+        let view = |st: &AppState| {
+            iced::advanced::widget::Tree::new(super::view::<iced::Renderer>(st).as_widget())
+        };
         // App start: nothing fetched yet.
         let _ = view(&st);
         let _ = crate::views::view(&st);
@@ -912,7 +898,7 @@ mod tests {
         st.detail.pool = PoolKind::Agy;
         st.detail.accounts.clear();
         let _ = view(&st);
-        let _ = crate::views::sidebar::view(&st);
+        let _ = crate::views::view(&st);
     }
 
     #[test]

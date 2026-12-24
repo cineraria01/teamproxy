@@ -6,14 +6,17 @@ pub mod dashboard;
 pub mod gemini_mcp;
 pub mod ime_input;
 pub mod install;
+#[cfg(all(test, debug_assertions))]
+mod look_test;
 pub mod modals;
 pub mod remote;
 pub mod sidebar;
 pub mod usage;
 
 use crate::state::{AppState, Message, NavTab};
-use crate::theme::{self, AppThemeMode};
-use iced::widget::{column, container, row, scrollable, stack, text};
+use crate::theme::{self, AppThemeMode, UiRenderer};
+use iced::widget::text::{IntoFragment, Wrapping};
+use iced::widget::{column, container, row, scrollable, stack, text, Text};
 use iced::{Alignment, Element, Length};
 
 /// Stable identifier for targeting the main content `Scrollable` in tests and
@@ -22,8 +25,15 @@ use iced::{Alignment, Element, Length};
 pub const MAIN_SCROLL_ID: iced::widget::Id = iced::widget::Id::new("teamproxy-main-scroll");
 
 pub fn view(state: &AppState) -> Element<'_, Message> {
-    let main_content: Element<'_, Message> = match state.nav_tab {
-        NavTab::Dashboard => dashboard::view(state),
+    view_with_renderer(state)
+}
+
+fn view_with_renderer<'a, R>(state: &'a AppState) -> Element<'a, Message, iced::Theme, R>
+where
+    R: UiRenderer + 'a,
+{
+    let main_content = match state.nav_tab {
+        NavTab::Dashboard => dashboard::view_with_renderer(state),
         NavTab::Usage => usage::view(state),
         NavTab::Byok => byok::view(state),
         NavTab::Remote => remote::view(state),
@@ -32,12 +42,47 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
 
     compose_root(
         state,
-        sidebar::view(state),
         install::update_banner(state),
         main_content,
         state.add_modal.as_ref().map(|m| modals::add_account_modal(state, m)),
         state.confirm_modal.as_ref().map(|c| modals::confirm_modal(state.theme_mode, c)),
     )
+}
+
+/// A piece of a screen, drawn by the app's renderer or by a test's.
+type Ui<'a, R> = Element<'a, Message, iced::Theme, R>;
+
+/// The one large line at the top of a page.
+fn page_title<'a, R>(mode: AppThemeMode, title: impl IntoFragment<'a>) -> Text<'a, iced::Theme, R>
+where
+    R: UiRenderer + 'a,
+{
+    text(title)
+        .size(theme::TITLE)
+        .font(theme::strong())
+        .color(theme::palette(mode).text)
+        .wrapping(Wrapping::WordOrGlyph)
+}
+
+/// Page title with the line that explains the page.
+fn page_head<'a, R>(mode: AppThemeMode, title: &'a str, note: &'a str) -> Element<'a, Message, iced::Theme, R>
+where
+    R: UiRenderer + 'a,
+{
+    let note = text(note).size(theme::BODY).color(theme::palette(mode).text_muted);
+    column![page_title(mode, title), note.wrapping(Wrapping::WordOrGlyph)].spacing(4).into()
+}
+
+/// Heading of a card or a section.
+fn heading<'a, R>(mode: AppThemeMode, title: impl IntoFragment<'a>) -> Text<'a, iced::Theme, R>
+where
+    R: UiRenderer + 'a,
+{
+    text(title)
+        .size(theme::HEADING)
+        .font(theme::strong())
+        .color(theme::palette(mode).text)
+        .wrapping(Wrapping::WordOrGlyph)
 }
 
 /// Zero-sized placeholder whose `size_hint` is `(Shrink, Shrink)` — never `is_void()` — so
@@ -46,7 +91,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
 /// while taking 0px of layout space and intercepting no pointer events.
 fn empty_slot<'a, R>() -> Element<'a, Message, iced::Theme, R>
 where
-    R: iced::advanced::text::Renderer + 'a,
+    R: UiRenderer + 'a,
 {
     column![].into()
 }
@@ -57,37 +102,42 @@ where
 /// button it blocks is disabled while it shows; it disappears when the action finishes.
 fn busy_strip_slot<'a, R>(state: &'a AppState) -> Element<'a, Message, iced::Theme, R>
 where
-    R: iced::advanced::text::Renderer + 'a,
+    R: UiRenderer + 'a,
 {
     match state.busy_action.as_deref() {
-        Some(label) => container(busy::strip(state.theme_mode, label, 13))
-            .padding(iced::Padding { top: 12.0, right: 24.0, bottom: 0.0, left: 24.0 })
+        Some(label) => container(busy::strip(state.theme_mode, label, theme::SMALL))
+            .padding(PINNED_PADDING)
             .width(Length::Fill)
             .into(),
         None => empty_slot(),
     }
 }
 
+/// Page padding, and the padding of what is pinned above the page.
+const PAGE_PADDING: [u16; 2] = [24, 28];
+const PINNED_PADDING: iced::Padding = iced::Padding { top: 12.0, right: 28.0, bottom: 0.0, left: 28.0 };
+
 /// Why the selected pool's config file cannot be read, pinned like the busy strip: every tab shows
 /// that pool, and none of what it then shows comes from its file.
 fn config_error_slot<'a, R>(state: &'a AppState) -> Element<'a, Message, iced::Theme, R>
 where
-    R: iced::advanced::text::Renderer + 'a,
+    R: UiRenderer + 'a,
 {
-    let p = theme::palette(state.theme_mode);
+    let mode = state.theme_mode;
+    let p = theme::palette(mode);
     match state.detail.config_error.as_deref() {
         Some(why) => container(
             container(
                 text(format!("{} · {why}", crate::backend::pool_display_label(state.detail.pool)))
-                    .size(12)
+                    .size(theme::SMALL)
                     .color(p.warning)
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                    .wrapping(Wrapping::WordOrGlyph),
             )
             .width(Length::Fill)
             .padding([10, 12])
-            .style(theme::alert_box_style(p.warning_soft, p.warning)),
+            .style(theme::alert_box_style(mode, p.warning)),
         )
-        .padding(iced::Padding { top: 12.0, right: 24.0, bottom: 0.0, left: 24.0 })
+        .padding(PINNED_PADDING)
         .width(Length::Fill)
         .into(),
         None => empty_slot(),
@@ -96,18 +146,17 @@ where
 
 fn compose_root<'a, R>(
     state: &'a AppState,
-    sidebar_view: Element<'a, Message, iced::Theme, R>,
     update_banner: Option<Element<'a, Message, iced::Theme, R>>,
     main_content: Element<'a, Message, iced::Theme, R>,
     add_modal: Option<Element<'a, Message, iced::Theme, R>>,
     confirm_modal: Option<Element<'a, Message, iced::Theme, R>>,
 ) -> Element<'a, Message, iced::Theme, R>
 where
-    R: iced::advanced::text::Renderer + 'a,
+    R: UiRenderer + 'a,
 {
     let mode: AppThemeMode = state.theme_mode;
 
-    let main_scroll = scrollable(container(main_content).padding(24).width(Length::Fill))
+    let main_scroll = scrollable(container(main_content).padding(PAGE_PADDING).width(Length::Fill))
         .id(MAIN_SCROLL_ID)
         .direction(scrollable::Direction::Vertical(
             scrollable::Scrollbar::new()
@@ -121,7 +170,9 @@ where
     // "새 버전이 준비되었습니다" banner pinned at the top of the main area (does not scroll).
     // Always keep `[banner_slot, busy_slot, config_slot, main_scroll]` in fixed slots so
     // showing/hiding the banner, the busy strip or the config error never shifts `main_scroll` in iced's positional `Tree::diff`.
-    let banner_slot = update_banner.unwrap_or_else(empty_slot);
+    let banner_slot = update_banner
+        .map(|banner| container(banner).padding(PINNED_PADDING).into())
+        .unwrap_or_else(empty_slot);
     let busy_slot = busy_strip_slot(state);
     let config_slot = config_error_slot(state);
     let main_column = column![banner_slot, busy_slot, config_slot, main_scroll]
@@ -132,16 +183,20 @@ where
         .height(Length::Fill)
         .style(theme::app_bg_style(mode));
 
-    let base_layout: Element<'a, Message, iced::Theme, R> = row![sidebar_view, main_pane]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into();
+    let base_layout: Element<'a, Message, iced::Theme, R> = column![
+        sidebar::window_head(state),
+        row![main_pane, sidebar::side_panel(state)].height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into();
 
     let toast_slot: Element<'a, Message, iced::Theme, R> = match state.toast {
         Some(ref toast) => container(modals::toast_banner(mode, toast))
             .width(Length::Fill)
             .height(Length::Fill)
-            .padding(20)
+            // Over the page, clear of the side panel and its button.
+            .padding(iced::Padding::new(20.0).right(theme::PANEL_WIDTH + 20.0))
             .align_x(Alignment::End)
             .align_y(Alignment::End)
             .into(),
@@ -474,12 +529,11 @@ mod tests {
         st: &'a AppState,
         add_modal: Option<Element<'a, Message, Theme, ()>>,
     ) -> Element<'a, Message, Theme, ()> {
-        // Real production dashboard (KPI cards, cumulative card, account cards, bottom Gemini 웹
-        // MCP card, paths box) inside the real root shell under iced's `()` null renderer.
+        // Real production dashboard (pool list, account cards, cumulative card, Gemini 웹 MCP
+        // card, paths) inside the real root shell under iced's `()` null renderer.
         compose_root(
             st,
-            sidebar::view_with_renderer(st),
-            install::update_banner_with_renderer(st),
+            install::update_banner(st),
             dashboard::view_with_renderer(st),
             add_modal,
             None,
@@ -497,6 +551,14 @@ mod tests {
             })
     }
 
+    /// Window head and the line under it.
+    const HEAD: f32 = theme::APPBAR_HEIGHT + 1.0;
+
+    /// Whether something laid out at `b` is in the side panel rather than on the page.
+    fn beside(main: Rectangle, b: &Rectangle) -> bool {
+        b.x >= main.x + main.width
+    }
+
     #[test]
     fn main_scroll_has_fixed_id_and_survives_update_banner_toggle() {
         let mut st = agy_state();
@@ -505,7 +567,8 @@ mod tests {
         let initial = ui.probe_scrollables(agy_root(&st, None));
         let main = find_main_scroll(&initial);
         assert!(
-            main.bounds.y.abs() <= 0.5 && (main.bounds.height - WINDOW.height).abs() <= 0.5,
+            (main.bounds.y - HEAD).abs() <= 0.5
+                && (main.bounds.height + HEAD - WINDOW.height).abs() <= 0.5,
             "empty banner slot must take 0px height, got bounds={:?}",
             main.bounds
         );
@@ -530,7 +593,7 @@ mod tests {
         let with_banner = ui.probe_scrollables(agy_root(&st, None));
         let main_with_banner = find_main_scroll(&with_banner);
         assert!(
-            main_with_banner.bounds.y > 0.0,
+            main_with_banner.bounds.y > HEAD,
             "visible update banner must sit above the main scrollable"
         );
         let y_with_banner = main_with_banner.translation.y;
@@ -544,7 +607,7 @@ mod tests {
         let without_banner = ui.probe_scrollables(agy_root(&st, None));
         let main_after_hide = find_main_scroll(&without_banner);
         assert!(
-            main_after_hide.bounds.y.abs() <= 0.5,
+            (main_after_hide.bounds.y - HEAD).abs() <= 0.5,
             "hidden banner slot must collapse back to 0px"
         );
         let y_after_hide = main_after_hide.translation.y;
@@ -711,9 +774,10 @@ mod tests {
     fn sidebar_scroll_has_fixed_id_and_survives_busy_action_and_refresh() {
         let mut st = agy_state();
         let mut ui = RootUi::default();
-        // Compact window height so the sidebar scrollable overflows even under the `()` null
-        // text renderer (which measures text height as 0, leaving only padding/spacing/rules).
-        let compact = Size::new(960.0, 200.0);
+        // Compact window height so the panel's scrollable (between the window head and the panel's
+        // fixed foot) overflows even under the `()` null text renderer, which measures text
+        // height as 0, leaving only padding/spacing/rules.
+        let compact = Size::new(960.0, 280.0);
 
         let initial = ui.probe_scrollables_sized(agy_root(&st, None), compact);
         let sidebar = initial
@@ -724,7 +788,7 @@ mod tests {
             sidebar.content_bounds.height > sidebar.bounds.height,
             "sidebar content must overflow compact viewport"
         );
-        let pt = Point::new(sidebar.bounds.x + 40.0, sidebar.bounds.y + 60.0);
+        let pt = Point::new(sidebar.bounds.x + 40.0, sidebar.bounds.y + 10.0);
         ui.wheel_scroll_sized(agy_root(&st, None), compact, pt, -100.0);
 
         let read_sidebar_y = |ui: &mut RootUi, st: &AppState| -> f32 {
@@ -758,15 +822,15 @@ mod tests {
         let make_root = || {
             compose_root(
                 &st,
-                sidebar::view_with_renderer(&st),
                 None,
                 btn_content_tree(&st),
                 None,
                 None,
             )
         };
-        // Sidebar width is 244px, main_content has 24px padding -> button sits at (268..448, 24..64).
-        let click_at = Point::new(320.0, 44.0);
+        // The 180x40 button sits at the page's top left corner, inside its padding.
+        let [top, left] = PAGE_PADDING.map(f32::from);
+        let click_at = Point::new(left + 90.0, HEAD + top + 20.0);
         let pressed = ui.send_event_sized(
             make_root(),
             WINDOW,
@@ -899,8 +963,8 @@ mod tests {
 
     /// Pressing a button that waits (here 「서버 시작」 through the real `update`) shows a spinning
     /// strip naming the job right away, pinned above the main scroll area (so it is in view however
-    /// far the page is scrolled) and mirrored in the sidebar; it keeps itself animating, and goes
-    /// away on success and on failure alike.
+    /// far the page is scrolled); it keeps itself animating, and goes away on success and on
+    /// failure alike.
     #[test]
     fn busy_strip_shows_the_running_action_above_the_page_and_clears_when_it_ends() {
         let mut st = agy_state();
@@ -916,14 +980,10 @@ mod tests {
                 .filter(|(t, _)| t == label)
                 .map(|(_, b)| b)
                 .collect();
-            assert_eq!(shown.len(), 2, "strip on the page + sidebar badge, got {shown:?}");
             let main = find_main_scroll(&ui.probe_scrollables(agy_root(&st, None))).bounds;
-            let strip = shown
-                .iter()
-                .find(|b| b.x >= main.x)
-                .expect("a strip over the main area");
+            let [strip] = shown[..] else { panic!("one strip, got {shown:?}") };
             assert!(
-                strip.y < main.y,
+                strip.y < main.y && !beside(main, &strip),
                 "strip must sit above (outside) the main scroll area: strip {strip:?}, main {main:?}"
             );
             let t0 = std::time::Instant::now();
@@ -941,7 +1001,7 @@ mod tests {
         }
     }
 
-    /// The sidebar's update line spins only while a check the user started runs; the scheduled
+    /// The side panel's update line spins only while a check the user started runs; the scheduled
     /// background check changes the line without animating anything, and an idle window asks
     /// for no frames at all.
     #[test]
@@ -1008,25 +1068,26 @@ mod tests {
         st.nav_tab = NavTab::Dashboard;
         let main = find_main_scroll(&ui.probe_scrollables(agy_root(&st, None))).bounds;
         let shown = texts(&mut ui, &st);
-        assert!(shown.iter().any(|(t, b)| t == "설정 파일 오류" && b.x < main.x), "sidebar row");
-        assert!(shown.iter().any(|(t, b)| t == "설정 파일 오류" && b.x >= main.x), "status badge");
+        for (place, side) in [("pool row", false), ("side panel", true)] {
+            assert!(shown.iter().any(|(t, b)| t == "설정 파일 오류" && beside(main, b) == side), "{place}");
+        }
         for wrong in [format!("중지됨 · 포트 {port}"), "첫 계정을 연결하세요".to_string()] {
             assert!(shown.iter().all(|(t, _)| *t != wrong), "{wrong}");
         }
-        assert!(shown.iter().all(|(t, b)| t != "중지됨" || b.x < main.x), "status badge");
+        assert!(shown.iter().all(|(t, _)| t != "중지됨"), "side panel");
         assert_eq!(usage::pool_row_state(&st.overviews[2]), usage::PoolRowState::Unknown);
     }
 
     #[test]
-    fn pending_upgrade_notice_shows_on_running_pool_card_and_dashboard_only() {
+    fn pending_upgrade_notice_shows_on_a_running_pool_row_and_the_side_panel_only() {
         let mut st = agy_state();
         let mut ui = RootUi::default();
         let expected = "새 판 v2.0.41 대기 · 재시작 필요";
 
-        // Initially `pending_upgrade` is None: neither sidebar pool card nor dashboard shows it.
+        // Initially `pending_upgrade` is None: neither the pool row nor the side panel shows it.
         assert!(texts(&mut ui, &st).iter().all(|(t, _)| !t.contains("재시작 필요")));
 
-        // Running pool with pendingUpgrade: shown on both sidebar pool card and dashboard header.
+        // Running pool with pendingUpgrade: shown on both.
         if let Some(ov) = st.overviews.iter_mut().find(|o| o.pool == PoolKind::Agy) {
             ov.running = true;
             ov.pending_upgrade = Some("2.0.41".to_string());
@@ -1039,14 +1100,12 @@ mod tests {
             .into_iter()
             .filter(|(t, _)| t.contains("2.0.41") && t.contains("대기") && t.contains("재시작 필요"))
             .collect();
-        assert!(
-            found.iter().any(|(t, b)| t == expected && b.x < main.x),
-            "sidebar pool card must show '{expected}': {found:?}"
-        );
-        assert!(
-            found.iter().any(|(t, b)| t == expected && b.x >= main.x),
-            "dashboard header must show '{expected}': {found:?}"
-        );
+        for (place, side) in [("pool row", false), ("side panel", true)] {
+            assert!(
+                found.iter().any(|(t, b)| t == expected && beside(main, b) == side),
+                "{place} must show '{expected}': {found:?}"
+            );
+        }
 
         // Stopped pool must never show the notice even if a stale string were present.
         if let Some(ov) = st.overviews.iter_mut().find(|o| o.pool == PoolKind::Agy) {

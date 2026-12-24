@@ -501,7 +501,7 @@ impl SelfUpdateUi {
         };
     }
 
-    /// One-line status for the sidebar / install-tab cards.
+    /// One-line status for the side panel and the install tab's card.
     pub fn status_line(&self) -> String {
         match &self.stage {
             UpdateStage::Idle => "확인 전".to_string(),
@@ -555,7 +555,7 @@ fn same_version(a: &str, b: &str) -> bool {
     plain_version(a) == plain_version(b)
 }
 
-/// Notice shown on a running pool's sidebar card and dashboard header when `/teamproxy/status`
+/// Notice shown on a running pool's row and in the side panel when `/teamproxy/status`
 /// reports a newer binary waiting on disk (`pendingUpgrade`). Hidden when stopped or absent.
 pub fn pending_upgrade_notice(running: bool, pending_upgrade: Option<&str>) -> Option<String> {
     if !running {
@@ -1405,7 +1405,7 @@ pub struct AppState {
     pub exit_sent: bool,
     /// The login autostart of the pools (`--minimized`) is still starting them.
     pub autostart_running: bool,
-    /// TeamProxy's own updater (banner, sidebar card, install-tab card).
+    /// TeamProxy's own updater (banner, side panel, install-tab card).
     pub self_update: SelfUpdateUi,
     /// Google screen "Gemini 웹 MCP" card.
     pub gemini_mcp: GeminiMcpUi,

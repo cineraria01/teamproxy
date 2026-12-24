@@ -8,7 +8,7 @@
 //! (bytes, installer output) stays in the views that already show it.
 
 use crate::state::SelfUpdateUi;
-use crate::theme::{self, AppThemeMode};
+use crate::theme::{self, AppThemeMode, UiRenderer};
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer;
 use iced::advanced::widget::{tree, Tree, Widget};
@@ -159,12 +159,12 @@ where
 /// Ring + label in one line, muted text: for a status line inside a card.
 pub fn inline<'a, M: 'a, R>(mode: AppThemeMode, label: impl text::IntoFragment<'a>, size: u32) -> Element<'a, M, iced::Theme, R>
 where
-    R: iced::advanced::text::Renderer + 'a,
+    R: UiRenderer + 'a,
 {
     let p = theme::palette(mode);
     row![
         spinner(size as f32, p.accent),
-        text(label).size(size).color(p.accent).wrapping(Wrapping::WordOrGlyph),
+        text(label).size(size).color(p.text).wrapping(Wrapping::WordOrGlyph),
     ]
     .spacing(6)
     .align_y(Alignment::Center)
@@ -174,13 +174,13 @@ where
 /// Ring + label in the accent badge: the "지금 이 작업 중" strip.
 pub fn strip<'a, M: 'a, R>(mode: AppThemeMode, label: impl text::IntoFragment<'a>, size: u32) -> Element<'a, M, iced::Theme, R>
 where
-    R: iced::advanced::text::Renderer + 'a,
+    R: UiRenderer + 'a,
 {
     let p = theme::palette(mode);
     container(inline(mode, label, size))
         .width(Length::Fill)
         .padding([6, 12])
-        .style(theme::badge_style(p.accent_soft, p.accent))
+        .style(theme::badge_style(mode, p.accent))
         .into()
 }
 

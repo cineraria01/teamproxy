@@ -15,7 +15,7 @@ use crate::state::{
     EgoCheckState, GeminiAccountsScanState, GeminiMcpUi, GeminiRegAction, GeminiRelayAction,
     GeminiUsageRefreshState, Message,
 };
-use crate::theme::{self, AppThemeMode};
+use crate::theme::{self, AppThemeMode, UiRenderer};
 use crate::views::busy;
 use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, row, text};
@@ -555,7 +555,8 @@ fn tone_color(mode: AppThemeMode, tone: Tone) -> Color {
         Tone::Good => p.success,
         Tone::Attention => p.warning,
         Tone::Bad => p.danger,
-        Tone::Busy => p.accent,
+        // The tokens' warning is the accent itself; a busy line has its ring to tell it apart.
+        Tone::Busy => p.text,
     }
 }
 
@@ -563,7 +564,7 @@ fn tone_color(mode: AppThemeMode, tone: Tone) -> Color {
 /// plain colored text.
 fn status_line<'a, R>(mode: AppThemeMode, line: String, tone: Tone, size: u32) -> Element<'a, Message, iced::Theme, R>
 where
-    R: iced::advanced::text::Renderer + 'a,
+    R: UiRenderer + 'a,
 {
     if tone == Tone::Busy {
         busy::inline(mode, line, size)
@@ -579,46 +580,46 @@ where
 /// The card. Generic over the renderer so tests can lay it out headlessly.
 pub fn card<'a, R>(mode: AppThemeMode, ui: &GeminiMcpUi) -> Element<'a, Message, iced::Theme, R>
 where
-    R: iced::advanced::text::Renderer + 'a,
+    R: UiRenderer + 'a,
 {
     render_card(mode, card_model(ui))
 }
 
 fn render_card<'a, R>(mode: AppThemeMode, m: CardModel) -> Element<'a, Message, iced::Theme, R>
 where
-    R: iced::advanced::text::Renderer + 'a,
+    R: UiRenderer + 'a,
 {
     let p = theme::palette(mode);
-    let status = |(line, tone): (String, Tone)| status_line::<R>(mode, line, tone, 13);
+    let status = |(line, tone): (String, Tone)| status_line::<R>(mode, line, tone, theme::SMALL);
 
     // While a re-read runs the button says so, with the ring before 「확인 중…」.
     let recheck_content: Element<'a, Message, iced::Theme, R> = if m.recheck_busy {
-        row![busy::spinner(12.0, p.accent), text("확인 중…").size(12)]
+        row![busy::spinner(12.0, p.accent), text("확인 중…").size(theme::SMALL)]
             .spacing(6)
             .align_y(Alignment::Center)
             .into()
     } else {
-        text("등록 새로고침").size(12).into()
+        text("등록 새로고침").size(theme::SMALL).into()
     };
 
     let mut buttons = row![
-        button(text("EGO에서 계정 찾기").size(12))
+        button(text("EGO에서 계정 찾기").size(theme::SMALL))
             .padding([5, 10])
             .style(theme::btn_secondary(mode))
             .on_press_maybe(m.scan_enabled.then_some(Message::GeminiAccountsScan)),
-        button(text("사용량 새로고침").size(12))
+        button(text("사용량 새로고침").size(theme::SMALL))
             .padding([5, 10])
             .style(theme::btn_secondary(mode))
             .on_press_maybe(m.usage_refresh_enabled.then_some(Message::GeminiUsageRefresh)),
-        button(text("EGO 연결 확인").size(12))
+        button(text("EGO 연결 확인").size(theme::SMALL))
             .padding([5, 10])
             .style(theme::btn_secondary(mode))
             .on_press_maybe(m.check_enabled.then_some(Message::GeminiEgoCheck)),
-        button(text(m.register_label).size(12))
+        button(text(m.register_label).size(theme::SMALL))
             .padding([5, 10])
-            .style(theme::btn_primary(mode))
+            .style(theme::btn_secondary(mode))
             .on_press_maybe(m.register_enabled.then_some(Message::GeminiMcpRegister)),
-        button(text("해제").size(12))
+        button(text("해제").size(theme::SMALL))
             .padding([5, 10])
             .style(theme::btn_danger(mode))
             .on_press_maybe(m.unregister_enabled.then_some(Message::GeminiMcpUnregister)),
@@ -631,7 +632,7 @@ where
     .align_y(Alignment::Center);
     if m.show_install {
         buttons = buttons.push(
-            button(text("설치 페이지 열기").size(12))
+            button(text("설치 페이지 열기").size(theme::SMALL))
                 .padding([5, 10])
                 .style(theme::btn_secondary(mode))
                 .on_press(Message::GeminiOpenEgoInstall),
@@ -639,17 +640,17 @@ where
     }
 
     let mut body = column![
-        text("Gemini 웹 MCP").size(15).color(p.text),
+        crate::views::heading(mode, "Gemini 웹 MCP"),
         text(INTRO)
-            .size(12)
+            .size(theme::SMALL)
             .color(p.text_muted)
             .wrapping(Wrapping::WordOrGlyph),
         text(NO_SERVER_NOTE)
-            .size(12)
+            .size(theme::SMALL)
             .color(p.text_dim)
             .wrapping(Wrapping::WordOrGlyph),
         text(SCAN_AUTO_SETUP_NOTE)
-            .size(12)
+            .size(theme::SMALL)
             .color(p.text_dim)
             .wrapping(Wrapping::WordOrGlyph),
         status(m.registration),
@@ -659,7 +660,7 @@ where
     if let Some(hint) = m.hint {
         body = body.push(
             text(hint)
-                .size(12)
+                .size(theme::SMALL)
                 .color(p.text_muted)
                 .wrapping(Wrapping::WordOrGlyph),
         );
@@ -667,26 +668,26 @@ where
     body = body.push(buttons.wrap().vertical_spacing(6));
 
     if let Some((scan_text, scan_tone)) = m.scan {
-        body = body.push(status_line(mode, scan_text, scan_tone, 12));
+        body = body.push(status_line(mode, scan_text, scan_tone, theme::SMALL));
     }
     if let Some((refresh_text, refresh_tone)) = m.usage_refresh {
-        body = body.push(status_line(mode, refresh_text, refresh_tone, 12));
+        body = body.push(status_line(mode, refresh_text, refresh_tone, theme::SMALL));
     }
 
     if let Some(saving) = m.accounts_busy {
-        body = body.push(busy::inline(mode, saving, 12));
+        body = body.push(busy::inline(mode, saving, theme::SMALL));
     }
     if let Some(err) = m.accounts_error {
         body = body.push(
             text(err)
-                .size(12)
+                .size(theme::SMALL)
                 .color(tone_color(mode, Tone::Bad))
                 .wrapping(Wrapping::WordOrGlyph),
         );
     } else if let Some(empty) = m.accounts_empty_note {
         body = body.push(
             text(empty)
-                .size(12)
+                .size(theme::SMALL)
                 .color(p.text_muted)
                 .wrapping(Wrapping::WordOrGlyph),
         );
@@ -706,22 +707,22 @@ where
 
             let line = row![
                 text(acc.summary)
-                    .size(12)
+                    .size(theme::SMALL)
                     .color(if acc.enabled { p.text } else { p.text_muted })
                     .wrapping(Wrapping::WordOrGlyph),
                 text(acc.status_label)
-                    .size(12)
+                    .size(theme::SMALL)
                     .color(tone_color(mode, acc.status_tone))
                     .wrapping(Wrapping::WordOrGlyph),
-                button(text(acc.toggle_label).size(11))
+                button(text(acc.toggle_label).size(theme::SMALL))
                     .padding([3, 8])
                     .style(theme::btn_secondary(mode))
                     .on_press_maybe(toggle_msg),
-                button(text("↑").size(11))
+                button(text("↑").size(theme::SMALL))
                     .padding([3, 7])
                     .style(theme::btn_secondary(mode))
                     .on_press_maybe(up_msg),
-                button(text("↓").size(11))
+                button(text("↓").size(theme::SMALL))
                     .padding([3, 7])
                     .style(theme::btn_secondary(mode))
                     .on_press_maybe(down_msg),
@@ -758,7 +759,7 @@ where
                 };
                 acc_col = acc_col.push(
                     text(meta_parts.join(" · "))
-                        .size(11)
+                        .size(theme::SMALL)
                         .color(meta_color)
                         .wrapping(Wrapping::WordOrGlyph),
                 );
@@ -766,7 +767,7 @@ where
             if let Some(err) = acc.usage_error {
                 acc_col = acc_col.push(
                     text(err)
-                        .size(11)
+                        .size(theme::SMALL)
                         .color(tone_color(mode, Tone::Attention))
                         .wrapping(Wrapping::WordOrGlyph),
                 );
@@ -786,18 +787,18 @@ where
     let relay_default_content: Element<'a, Message, iced::Theme, R> = if m.relay_default_busy {
         row![
             busy::spinner(12.0, p.accent),
-            text(m.relay_default_label).size(12)
+            text(m.relay_default_label).size(theme::SMALL)
         ]
         .spacing(6)
         .align_y(Alignment::Center)
         .into()
     } else {
-        text(m.relay_default_label).size(12).into()
+        text(m.relay_default_label).size(theme::SMALL).into()
     };
     let relay_default_btn = if m.relay_default_on {
         button(relay_default_content)
             .padding([4, 10])
-            .style(theme::btn_success(mode))
+            .style(theme::btn_choice(mode, true))
             .on_press_maybe(
                 m.relay_default_enabled
                     .then_some(Message::GeminiRelayDefaultToggle(false)),
@@ -813,11 +814,11 @@ where
     };
     let relay_row = row![
         status(m.relay),
-        button(text("중계 설치").size(12))
+        button(text("중계 설치").size(theme::SMALL))
             .padding([4, 10])
             .style(theme::btn_secondary(mode))
             .on_press_maybe(m.relay_install_enabled.then_some(Message::GeminiRelayInstall)),
-        button(text("중계 해제").size(12))
+        button(text("중계 해제").size(theme::SMALL))
             .padding([4, 10])
             .style(theme::btn_danger(mode))
             .on_press_maybe(
@@ -834,7 +835,7 @@ where
     if let Some(relay_hint) = m.relay_hint {
         body = body.push(
             text(relay_hint)
-                .size(12)
+                .size(theme::SMALL)
                 .color(p.text_muted)
                 .wrapping(Wrapping::WordOrGlyph),
         );
@@ -842,7 +843,7 @@ where
     if let Some(cmds) = m.relay_model_commands {
         body = body.push(
             text(cmds)
-                .size(12)
+                .size(theme::SMALL)
                 .color(p.text_muted)
                 .wrapping(Wrapping::WordOrGlyph),
         );

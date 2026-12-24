@@ -177,7 +177,7 @@ ChatGPT가 허용한 git 저장소의 파일을 찾고 읽습니다. 고치거�
 **Gemini 웹 MCP 쓰는 법**
 
 1. [EGO 브라우저](https://lite.ego.app/)를 설치하고, EGO의 각 프로필에서 Gemini(gemini.google.com)에 직접 로그인합니다.
-2. TeamProxy 앱 사이드바 「Antigravity」 화면의 「Gemini 웹 MCP」 카드에서 「EGO에서 계정 찾기」를 누릅니다(TeamProxy 서버는 켜지 않아도 됩니다). 정상 계정이 1개 이상 확인되면 빠진 MCP 등록(`teamproxy-gemini`)과 Antigravity 중계 플러그인 설치(이미 설치·활성화된 경우 모델 명령 갱신)까지 한 번에 처리합니다.
+2. TeamProxy 앱 「한눈에」 화면의 풀 목록에서 「Antigravity」를 고르고, 아래쪽 「Gemini 웹 MCP」 카드에서 「EGO에서 계정 찾기」를 누릅니다(TeamProxy 서버는 켜지 않아도 됩니다). 정상 계정이 1개 이상 확인되면 빠진 MCP 등록(`teamproxy-gemini`)과 Antigravity 중계 플러그인 설치(이미 설치·활성화된 경우 모델 명령 갱신)까지 한 번에 처리합니다.
    해제해 둔 상태라도 빠진 단계는 다시 채우고 결과 줄에 무엇을 켰는지 표시하며, `agy` CLI가 없으면 MCP 등록만 마치고 중계 설치는 건너뛴다고 안내합니다. 앞 단계가 실패하면 뒤 단계는 진행하지 않고, 「항상 중계」 전역 기본값(`gemini-relay-default.json`)은 건드리지 않습니다(끄려면 카드의 「해제」·「중계 해제」 버튼 사용).
    CLI는 기존과 같이 `teamagy gemini-mcp accounts scan`이 계정 스캔과 이미 설치된 중계 플러그인의 모델 명령 갱신만 수행하므로, 등록과 중계 설치는 `teamagy gemini-mcp install`·`teamagy gemini-mcp relay install`을 따로 실행합니다.
 3. Antigravity를 다시 열고 `/mcp`에서 `teamproxy-gemini` 도구 5개가 보이면 이렇게 맡깁니다(도구 사용은 Antigravity가 물을 때 직접 허용):
