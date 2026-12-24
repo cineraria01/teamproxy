@@ -650,6 +650,19 @@ pub fn open_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn show_notification(title: &str, body: &str) -> Result<()> {
+    crate::notify::run(notify_send_command(Path::new("notify-send"), title, body), crate::notify::LIMIT)
+}
+
+/// `--` keeps a text that starts with `-` from being an option. Only the body needs escaping:
+/// `notify-send` resolves `\n`-style escapes in it and the notification server reads it as markup.
+fn notify_send_command(program: &Path, title: &str, body: &str) -> Command {
+    let body = body.replace('\\', r"\\").replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let mut cmd = Command::new(program);
+    cmd.args(["--app-name=TeamProxy", "--", title, &body]);
+    cmd
+}
+
 pub fn is_process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -2626,6 +2639,58 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         crate::TempDirGuard(dir)
+    }
+
+    /// A `notify-send` stand-in in `dir`. A child shell writes it: a file this process had open for
+    /// writing can make starting it fail with `ETXTBSY` when another test forks meanwhile.
+    fn fake_notify_send(dir: &Path, script: &str) -> PathBuf {
+        let path = dir.join("notify-send");
+        let made = Command::new("/bin/sh")
+            .args(["-c", r#"printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod 700 "$1""#, "sh"])
+            .arg(&path)
+            .arg(script)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        path
+    }
+
+    #[test]
+    fn notify_send_gets_any_text_as_plain_data() {
+        let dir = fresh_dir("notify-args");
+        let bin = fake_notify_send(&dir.0, r#"printf '%s\0' "$@" > "$0.args""#);
+        let [title, body] = crate::notify::HOSTILE;
+        crate::notify::run(notify_send_command(&bin, title, body), HANG_GUARD).unwrap();
+        let got = fs::read_to_string(dir.0.join("notify-send.args")).unwrap();
+        let body = r#"-e C:\\new\\x " &amp; (do shell script "id") &amp; " &lt;/text&gt;&lt;b&gt;&amp;amp;"#;
+        assert_eq!(got.split('\0').collect::<Vec<_>>(), ["--app-name=TeamProxy", "--", title, body, ""]);
+    }
+
+    #[test]
+    fn a_failed_or_missing_notify_send_is_an_error() {
+        let dir = fresh_dir("notify-fail");
+        let bin = fake_notify_send(&dir.0, "exit 3");
+        let failed = crate::notify::run(notify_send_command(&bin, "t", "b"), HANG_GUARD).unwrap_err();
+        assert!(failed.to_string().contains("exit status: 3"), "{failed}");
+        let missing = notify_send_command(&dir.0.join("no-notify-send"), "t", "b");
+        let missing = crate::notify::run(missing, HANG_GUARD).unwrap_err().to_string();
+        assert!(missing.contains("no-notify-send") && missing.contains("No such file"), "{missing}");
+    }
+
+    #[test]
+    fn a_notify_send_that_never_ends_is_stopped_at_the_limit_with_its_children() {
+        let dir = fresh_dir("notify-hang");
+        let bin = fake_notify_send(&dir.0, "sleep 300 &\necho $! > \"$0.pid\"\nwait");
+        let limit = teamproxy_testkit::NEVER_HAPPENS;
+        let started = Instant::now();
+        let stopped = crate::notify::run(notify_send_command(&bin, "t", "b"), limit).unwrap_err();
+        assert!(stopped.to_string().contains("끝나지 않아"), "{stopped}");
+        assert!(started.elapsed() >= limit && started.elapsed() < HANG_GUARD);
+        // A machine too loaded to start the child within the limit has none to check.
+        let pid = fs::read_to_string(dir.0.join("notify-send.pid")).unwrap_or_default();
+        if let Ok(pid) = pid.trim().parse() {
+            wait_gone(pid, "child of notify-send");
+        }
     }
 
     fn listing(dir: &Path) -> Vec<String> {

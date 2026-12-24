@@ -625,6 +625,118 @@ pub struct RefreshEndpoints {
     pub grok_client_id: Option<String>,
 }
 
+/// Most failed model names, and most served ones, kept in memory.
+const MODEL_FAILURES_MAX: usize = 32;
+const MODELS_SERVED_MAX: usize = 64;
+/// A model nobody was refused for this long is forgotten.
+const MODEL_FAILURE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// A model the provider refused as unknown, with that answer reaching the caller.
+struct ModelFailure {
+    model: String,
+    /// The model the last such caller asked for; not `model` when that was tried as its fallback.
+    requested: String,
+    count: u64,
+    last_at: i64,
+}
+
+/// What callers' model names came to since this server started. In memory only: names, counts and
+/// times. Both lists run from oldest to latest.
+#[derive(Default)]
+struct ModelLog {
+    failures: Vec<ModelFailure>,
+    served: Vec<String>,
+}
+
+impl ModelLog {
+    fn note_failure(&mut self, model: &str, requested: &str, now: i64) {
+        if !is_model_name(model) || !is_model_name(requested) {
+            return;
+        }
+        self.served.retain(|m| !same_model(m, model));
+        self.failures.retain(|f| f.last_at > now - MODEL_FAILURE_TTL_MS);
+        let known = self.failures.iter().position(|f| f.model == model);
+        let count = known.map_or(0, |i| self.failures.remove(i).count) + 1;
+        self.failures.push(ModelFailure {
+            model: model.to_string(),
+            requested: requested.to_string(),
+            count,
+            last_at: now,
+        });
+        if self.failures.len() > MODEL_FAILURES_MAX {
+            self.failures.remove(0);
+        }
+    }
+
+    fn note_served(&mut self, model: &str) {
+        self.failures.retain(|f| !same_model(&f.model, model));
+        if self.served.last().is_some_and(|m| m == model) || !is_model_name(model) {
+            return;
+        }
+        self.served.retain(|m| m != model);
+        self.served.push(model.to_string());
+        if self.served.len() > MODELS_SERVED_MAX {
+            self.served.remove(0);
+        }
+    }
+
+    /// The `modelFailures` status rows, latest first. A model is left out once `fallbacks` lead
+    /// away from it; one that failed as another's fallback, once they no longer lead to it.
+    fn status(&self, fallbacks: Option<&HashMap<String, Vec<String>>>, now: i64) -> Vec<Value> {
+        let still_failing = |f: &&ModelFailure| {
+            let next = AccountManager::resolve_model_fallbacks(fallbacks, &f.requested);
+            f.last_at > now - MODEL_FAILURE_TTL_MS
+                && if f.requested == f.model { next.is_empty() } else { next.contains(&f.model) }
+        };
+        self.failures
+            .iter()
+            .rev()
+            .filter(still_failing)
+            .map(|f| {
+                json!({
+                    "model": f.model,
+                    "count": f.count,
+                    "lastAt": iso_from_ms(f.last_at),
+                    "suggested": self.suggestion(&f.model),
+                })
+            })
+            .collect()
+    }
+
+    /// The latest served model of the same family under another name; never a guess.
+    fn suggestion(&self, model: &str) -> Option<&str> {
+        let family = model_family(model);
+        let served = self.served.iter().rev().map(String::as_str);
+        let mut others = served.filter(|m| !same_model(m, model));
+        others.find(|m| !family.is_empty() && model_family(m) == family)
+    }
+}
+
+/// The name without a `[1m]`-style tail, which no upstream knows.
+fn model_base(model: &str) -> &str {
+    model.split('[').next().unwrap_or(model)
+}
+
+fn same_model(a: &str, b: &str) -> bool {
+    model_base(a) == model_base(b)
+}
+
+/// The name's parts that are no version or date: `claude-opus-4-9` → `claude`, `opus`.
+fn model_family(model: &str) -> Vec<&str> {
+    model_base(model)
+        .split(['-', '.', '/', ':'])
+        .filter(|part| !part.is_empty() && !part.starts_with(|c: char| c.is_ascii_digit()))
+        .collect()
+}
+
+/// Whether a caller's `model` text is safe to keep and show: shaped like a model name, and not
+/// like a token that ended up in the wrong field.
+fn is_model_name(model: &str) -> bool {
+    (1..=128).contains(&model.len())
+        && model.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._:/[]".contains(&b))
+        && redact_log_line(model) == model
+}
+
 struct ManagerState {
     next_id: u64,
     provider: PoolKind,
@@ -660,6 +772,9 @@ struct ManagerState {
     meta_events: Vec<AccountMetaEvent>,
     /// No agy OAuth client recovery before this instant (set after a failed attempt).
     agy_recover_paused_until: i64,
+    model_log: ModelLog,
+    /// The config's `modelFallbacks`, to tell which failed models have a way out by now.
+    model_fallbacks: Option<HashMap<String, Vec<String>>>,
 }
 
 /// One successful OAuth refresh, handed to the `on_token_refresh` hook so the server can persist
@@ -953,6 +1068,8 @@ impl AccountManager {
                 draining_serving: None,
                 meta_events: Vec::new(),
                 agy_recover_paused_until: 0,
+                model_log: ModelLog::default(),
+                model_fallbacks: config.model_fallbacks.clone(),
             })),
             refresh_locks: Arc::new(Mutex::new(HashMap::new())),
             token_refresh_hook: Arc::new(Mutex::new(None)),
@@ -2328,6 +2445,18 @@ impl AccountManager {
         }
     }
 
+    /// The provider answered that `model` does not exist (or is not for these logins) and that
+    /// answer went back to the caller, who had asked for `requested` (another name when `model`
+    /// was tried as its fallback). Account state is [`Self::mark_model_unsupported`]'s.
+    pub fn note_model_failure(&self, model: &str, requested: &str) {
+        self.lock_state().model_log.note_failure(model, requested, now_ms());
+    }
+
+    /// `model` served a caller's model request.
+    pub fn note_model_served(&self, model: &str) {
+        self.lock_state().model_log.note_served(model);
+    }
+
     pub fn mark_capacity_cooldown(&self, account_id: u64, model: &str, duration_ms: i64) {
         let mut st = self.lock_state();
         let now = now_ms();
@@ -3494,6 +3623,7 @@ impl AccountManager {
         st.max_concurrent_default = limits.max_concurrent_default;
         st.max_queue_depth = limits.max_queue_depth;
         st.quota_stale_ms = limits.quota_stale_ms;
+        st.model_fallbacks = disk.model_fallbacks.clone();
 
         // 1. Remove accounts no longer on disk (remove_at keeps the current/manual/serving
         //    references and affinity pointing at the same accounts after the re-index).
@@ -3993,6 +4123,10 @@ impl AccountManager {
                 json!(cur_acct.and_then(|a| a.account_uuid.clone())),
             );
             root.insert("modelRoutes".to_string(), json!(st.model_routes(now)));
+            root.insert(
+                "modelFailures".to_string(),
+                json!(st.model_log.status(st.model_fallbacks.as_ref(), now)),
+            );
             let manual_val = manual_id.and_then(|mid| {
                 st.account_by_id(mid)
                     .map(|a| json!({ "id": a.config_id, "name": a.name, "n": a.index + 1 }))
@@ -9420,5 +9554,96 @@ mod tests {
         assert_eq!(st.accounts.len(), 1);
         assert_ne!(st.accounts[0].id, orig_live_id);
         assert_eq!(st.accounts[0].config_id, "acc_different");
+    }
+
+    /// `[model, count, suggested]` of the `modelFailures` status rows.
+    fn failure_rows(am: &AccountManager) -> Vec<Value> {
+        let rows = am.get_status(true)["modelFailures"].as_array().unwrap().clone();
+        rows.iter().map(|r| json!([r["model"], r["count"], r["suggested"]])).collect()
+    }
+
+    #[test]
+    fn model_failures_count_suggest_the_family_and_clear_on_success() {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.accounts = vec![acct("anthropic", "a")];
+        let am = AccountManager::from_config(&cfg);
+        for served in ["claude-opus-5-5", "claude-opus-5-6[1m]", "claude-sonnet-5-6", "gpt-5.7-sol", "5.6"] {
+            am.note_model_served(served);
+        }
+        for failed in ["claude-opus-4-9", "gpt-5.6-sol", "gpt-5.6", "4.1", "claude-opus-4-9"] {
+            am.note_model_failure(failed, failed);
+        }
+        assert_eq!(
+            failure_rows(&am),
+            [
+                json!(["claude-opus-4-9", 2, "claude-opus-5-6[1m]"]),
+                json!(["4.1", 1, null]),
+                json!(["gpt-5.6", 1, null]),
+                json!(["gpt-5.6-sol", 1, "gpt-5.7-sol"]),
+            ]
+        );
+        assert!(am.get_status(false).get("modelFailures").is_none(), "only for the operator");
+
+        // A model that stopped existing is no suggestion any more; one that serves is no failure.
+        am.note_model_failure("claude-opus-5-6", "claude-opus-5-6");
+        am.note_model_served("gpt-5.6-sol");
+        assert_eq!(
+            failure_rows(&am)[..2],
+            [json!(["claude-opus-5-6", 1, "claude-opus-5-5"]), json!(["claude-opus-4-9", 2, "claude-opus-5-5"])]
+        );
+        assert_eq!(failure_rows(&am).len(), 4);
+    }
+
+    #[test]
+    fn model_failures_keep_only_model_names_a_few_and_for_a_day() {
+        let mut log = ModelLog::default();
+        let now = now_ms();
+        let token = format!("sk-ant-oat01-{}", "a".repeat(40));
+        for text in ["", "두 낱말", "a b", "claude\nopus", "claude-{x}", &"x".repeat(129), &token] {
+            log.note_failure(text, text, now);
+            log.note_failure("claude-opus-4-9", text, now);
+            log.note_served(text);
+        }
+        assert!(log.failures.is_empty() && log.served.is_empty());
+
+        log.note_failure("claude-old-1", "claude-old-1", now - MODEL_FAILURE_TTL_MS);
+        log.note_failure("claude-new-1", "claude-new-1", now - MODEL_FAILURE_TTL_MS + 1);
+        let rows = log.status(None, now);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["model"], "claude-new-1");
+        assert_eq!(rows[0]["lastAt"], iso_from_ms(now - MODEL_FAILURE_TTL_MS + 1));
+
+        for i in 0..MODELS_SERVED_MAX + 5 {
+            log.note_failure(&format!("x/f-{i}"), &format!("x/f-{i}"), now);
+            log.note_served(&format!("y/s-{i}"));
+        }
+        assert_eq!((log.failures.len(), log.served.len()), (MODEL_FAILURES_MAX, MODELS_SERVED_MAX));
+        assert_eq!(log.failures[0].model, format!("x/f-{}", MODELS_SERVED_MAX + 5 - MODEL_FAILURES_MAX));
+        assert_eq!(log.served[0], "y/s-5");
+    }
+
+    #[test]
+    fn model_failures_follow_the_configured_fallbacks() {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.accounts = vec![acct("anthropic", "a")];
+        let am = AccountManager::from_config(&cfg);
+        let set = |pairs: &[(&str, &str)]| {
+            let mut disk = cfg.clone();
+            let map = pairs.iter().map(|(from, to)| (from.to_string(), vec![to.to_string()]));
+            disk.model_fallbacks = Some(map.collect());
+            am.sync_accounts_from_disk(&disk);
+        };
+        am.note_model_failure("claude-opus-4-1[1m]", "claude-opus-4-1[1m]");
+        assert_eq!(failure_rows(&am).len(), 1);
+        set(&[("claude-opus-4-1", "claude-opus-4-5")]);
+        assert!(failure_rows(&am).is_empty(), "led on to another model");
+
+        // That other model is refused too: its own fallback would not help the caller of 4-1.
+        am.note_model_failure("claude-opus-4-5", "claude-opus-4-1");
+        assert_eq!(failure_rows(&am), [json!(["claude-opus-4-5", 1, null])]);
+        set(&[("claude-opus-4-1", "claude-opus-4-5"), ("claude-opus-4-5", "claude-opus-5-6")]);
+        assert_eq!(failure_rows(&am), [json!(["claude-opus-4-5", 1, null])]);
+        set(&[("claude-opus-4-1", "claude-opus-5-6")]);
+        assert!(failure_rows(&am).is_empty(), "4-1 no longer leads to 4-5");
     }
 }

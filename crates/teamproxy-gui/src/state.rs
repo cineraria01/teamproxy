@@ -7,6 +7,7 @@ use crate::backend::{
     GeminiUsageRefreshOutcome, InstallViewState, LoginStreamEvent, PoolDetailSnapshot,
     PoolOverview, SelfUpdatePhase, SelfUpdateProgress, SharedByokViewState, APP_VERSION,
 };
+use crate::outlook::{self, OutlookUi};
 use crate::theme::AppThemeMode;
 use crate::tray::{self, SystemTrayHandle, TrayCommand};
 use iced::task::Handle as TaskHandle;
@@ -1299,6 +1300,13 @@ pub enum Message {
     },
     UpdatePrefsSaved(Result<(), String>),
 
+    // The next 24 hours and what needs repair
+    OutlookSaved(teamproxy_core::forecast::Score),
+    SetNotifyBeforeStop(bool),
+    SetNotifyOnResume(bool),
+    FixTrouble(PoolKind, outlook::Fix),
+    RenameModel { pool: PoolKind, from: String, to: String },
+
     // Modals, keyboard navigation, clipboard, browser, toasts
     /// `Esc`: when `captured` (from a focused `text_input`), only cancels inline rename; when
     /// uncaptured, closes the topmost modal, cancels inline rename, or clears keyboard focus.
@@ -1409,6 +1417,10 @@ pub struct AppState {
     pub self_update: SelfUpdateUi,
     /// Google screen "Gemini 웹 MCP" card.
     pub gemini_mcp: GeminiMcpUi,
+    /// The next 24 hours of each pool, and what is to be told about them.
+    pub outlook: OutlookUi,
+    /// When the last periodic refresh began: hidden in the tray, the app refreshes less often.
+    refresh_started_ms: i64,
 }
 
 impl AppState {
@@ -1427,6 +1439,8 @@ impl AppState {
                 pending_upgrade: None,
                 config_error: None,
                 usage: Default::default(),
+                reading: None,
+                troubles: Vec::new(),
             })
             .collect();
         Self {
@@ -1491,6 +1505,8 @@ impl AppState {
             autostart_running: false,
             self_update: SelfUpdateUi::default(),
             gemini_mcp: GeminiMcpUi::default(),
+            outlook: OutlookUi::default(),
+            refresh_started_ms: 0,
         }
     }
 
@@ -1505,6 +1521,7 @@ impl AppState {
         let prefs = backend::load_gui_preferences();
         // The OS autostart registration (synced into `prefs`) is the truth for Always-On.
         state.always_on = prefs.always_on;
+        state.outlook = OutlookUi::start(&prefs);
         state.start_minimized = start_minimized;
         state.instance_guard = instance_guard;
         let pool = state.selected_pool;
@@ -2033,7 +2050,29 @@ impl AppState {
         let task = self.full_snapshot_task();
         self.refresh_in_flight = true;
         self.refresh_seq = self.selected_seq;
+        self.refresh_started_ms = now_ms();
         task
+    }
+
+    /// After new pool answers: tells what is new about the day ahead (each thing once), keeps the
+    /// tray line in step and saves the history when it is time.
+    fn outlook_task(&mut self) -> Task<Message> {
+        let now = now_ms();
+        if let Some(ref tray) = self.tray {
+            tray.set_outlook(&outlook::tray_line(&self.outlook, now));
+        }
+        let notices = self.outlook.take_untold();
+        let save = self.outlook.due_save(now, !notices.is_empty());
+        let mut tasks = Vec::new();
+        if let Some((book, path)) = save {
+            tasks.push(Task::perform(outlook::save_and_score(book, path), Message::OutlookSaved));
+        }
+        if !notices.is_empty() {
+            let lines: Vec<String> = notices.iter().map(|(title, body)| format!("{title}. {body}")).collect();
+            self.push_toast(lines.join("\n"), false);
+            tasks.push(Task::future(outlook::show_notices(notices)).discard());
+        }
+        Task::batch(tasks)
     }
 
     /// Keep the Basic Auth username field in step with the saved value unless the user is
@@ -2442,6 +2481,7 @@ impl AppState {
         for ov in snap.overviews {
             if seq > self.pool_seq(ov.pool) {
                 fresh_pools.push(ov.pool);
+                self.outlook.observe(&ov);
                 if let Some(slot) = self.overviews.iter_mut().find(|o| o.pool == ov.pool) {
                     *slot = ov;
                 }
@@ -2482,6 +2522,7 @@ impl AppState {
             return;
         }
         self.pool_data_seq.insert(pool, seq);
+        self.outlook.observe(&overview);
         if let Some(slot) = self.overviews.iter_mut().find(|o| o.pool == overview.pool) {
             *slot = overview;
         }
@@ -2839,14 +2880,40 @@ impl AppState {
                 if self.self_update.follow_gate() {
                     tasks.push(self.start_automatic_check());
                 }
-                if !self.window_hidden && !self.refresh_in_flight {
+                let due = !self.window_hidden
+                    || now_ms() - self.refresh_started_ms >= outlook::HIDDEN_REFRESH_MS;
+                if due && !self.refresh_in_flight {
                     tasks.push(self.periodic_snapshot_task());
                 }
                 Task::batch(tasks)
             }
             Message::SnapshotLoaded { seq, snap } => {
                 self.apply_snapshot(seq, *snap);
+                self.outlook_task()
+            }
+            Message::OutlookSaved(score) => {
+                self.outlook.score = score;
                 Task::none()
+            }
+            Message::SetNotifyBeforeStop(on) => {
+                self.outlook.before_stop = on;
+                persist_prefs(move |p| p.notify_before_stop = on)
+            }
+            Message::SetNotifyOnResume(on) => {
+                self.outlook.on_resume = on;
+                persist_prefs(move |p| p.notify_on_resume = on)
+            }
+            Message::FixTrouble(pool, fix) => {
+                let select = if self.selected_pool == pool {
+                    Task::none()
+                } else {
+                    self.apply(Message::SelectPool(pool))
+                };
+                Task::batch([select, self.apply(fix.message(pool))])
+            }
+            Message::RenameModel { pool, from, to } => {
+                self.busy_action = Some("모델 이름 바꾸는 중...".to_string());
+                Task::perform(backend::rename_model(pool, from, to), Message::ActionFinished)
             }
             Message::SelectedPoolLoaded {
                 seq,
@@ -2854,7 +2921,7 @@ impl AppState {
                 detail,
             } => {
                 self.apply_selected_pool_update(seq, *overview, *detail);
-                Task::none()
+                self.outlook_task()
             }
             Message::RefreshInstallStatus => self.install_status_task(),
             Message::InstallStatusLoaded(seq, result) => {
@@ -4191,6 +4258,8 @@ mod tests {
                     pending_upgrade: None,
                     config_error: None,
                     usage: Default::default(),
+                    reading: None,
+                    troubles: Vec::new(),
                 })
                 .collect(),
             detail: PoolDetailSnapshot {
@@ -4277,6 +4346,65 @@ mod tests {
         st.window_hidden = true;
         let _ = st.update(Message::TickRefresh);
         assert!(!st.refresh_in_flight);
+        // In the tray it still looks now and then: a stop is announced there too.
+        st.refresh_started_ms -= outlook::HIDDEN_REFRESH_MS;
+        let _ = st.update(Message::TickRefresh);
+        assert!(st.refresh_in_flight);
+    }
+
+    /// A pool whose one weekly window is used to `used`, as `/teamproxy/status` tells it.
+    fn overview_at(pool: PoolKind, at: i64, used: i64, reset: i64) -> PoolOverview {
+        let reset = chrono::DateTime::from_timestamp_millis(reset).unwrap().to_rfc3339();
+        let status = serde_json::json!({ "accounts": [{
+            "id": "acc_1", "name": "a", "enabled": true, "usable": used < 99,
+            "state": if used < 99 { "ready" } else { "limit" }, "fiveHourWindow": false,
+            "weekly": { "pct": used, "resetsAt": reset },
+        }] });
+        let reading = teamproxy_core::forecast::PoolReading::from_status(pool, &status, 0.99, at);
+        let mut ov = AppState::initial().overviews.remove(0);
+        (ov.pool, ov.running, ov.total, ov.reading) = (pool, true, 1, Some(reading));
+        ov
+    }
+
+    #[test]
+    fn a_foreseen_stop_and_its_end_are_shown_once_and_the_switches_hold_them_back() {
+        const MIN: i64 = 60_000;
+        let start = 1_800_000_000_000;
+        let reset = start + 200 * MIN;
+        // 30% an hour from 40%: used up after about two hours, free again at the reset.
+        let run = |before_stop, on_resume| {
+            let mut st = AppState::initial();
+            (st.outlook.before_stop, st.outlook.on_resume) = (before_stop, on_resume);
+            let mut shown = Vec::new();
+            for i in 0..=105 {
+                let at = start + i * 2 * MIN;
+                let used = if at >= reset { 1 } else { (40 + i).min(99) };
+                let next = if at >= reset { reset + 7 * 24 * 60 * MIN } else { reset };
+                st.outlook.observe(&overview_at(PoolKind::Codex, at, used, next));
+                let _ = st.outlook_task();
+                shown.extend(st.toast.take().map(|t| t.message));
+            }
+            shown
+        };
+        let all = run(true, true);
+        let [soon, back] = all.as_slice() else { panic!("{all:?}") };
+        assert!(soon.starts_with("Codex가 곧 멈춥니다.") && back.starts_with("Codex가 다시 풀렸습니다."), "{all:?}");
+        assert_eq!(run(false, true), all[1..]);
+        assert_eq!(run(true, false), all[..1]);
+    }
+
+    #[test]
+    fn a_repair_button_goes_to_its_pool_and_opens_the_right_dialog() {
+        let mut st = AppState::initial();
+        st.detail = sample_snapshot(PoolKind::Anthropic).detail;
+        let _ = st.update(Message::FixTrouble(PoolKind::Anthropic, outlook::Fix::Login("claude-2".into())));
+        assert!(st.add_modal.is_some(), "signs in again to that account");
+        let _ = st.update(Message::FixTrouble(PoolKind::Codex, outlook::Fix::Remove(2, "b".into())));
+        assert_eq!(st.selected_pool, PoolKind::Codex);
+        assert!(matches!(
+            &st.confirm_modal,
+            Some(ConfirmAction::RemoveAccount { pool: PoolKind::Codex, n: 2, name }) if name == "b"
+        ), "removing still asks first");
     }
 
     #[test]
@@ -8080,6 +8208,7 @@ mod tests {
         //    actually scheduling a relay_default sync (detectable via relay_default_sync_in_flight)
         //    without bumping gemini_mcp.seq or setting refresh_in_flight.
         st.window_hidden = true;
+        st.refresh_started_ms = now_ms();
         let seq_before = st.gemini_mcp.seq;
         assert!(!st.gemini_mcp.relay_default_sync_in_flight);
         let _ = st.update(Message::TickRefresh);
@@ -8087,7 +8216,7 @@ mod tests {
             st.gemini_mcp.relay_default_sync_in_flight,
             "TickRefresh must schedule gemini_relay_read_default even when window is hidden"
         );
-        assert!(!st.refresh_in_flight, "hidden window still skips full pool snapshot tick");
+        assert!(!st.refresh_in_flight, "a hidden window looks at the pools once a minute, not every tick");
         assert_eq!(st.gemini_mcp.seq, seq_before);
         let sync_gen = st.gemini_mcp.relay_default_gen;
         let _ = st.update(Message::GeminiRelayDefaultSynced(sync_gen, on_state.clone()));

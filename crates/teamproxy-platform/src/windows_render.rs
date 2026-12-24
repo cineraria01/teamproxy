@@ -441,6 +441,31 @@ pub(crate) fn encode_powershell_encoded_command(script: &str) -> String {
     out
 }
 
+/// Shows one toast. The app ID is Windows PowerShell's own, which every Windows has registered:
+/// Windows silently drops a toast whose app ID no Start menu shortcut or installer registered.
+const TOAST_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
+$null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+$null = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime]
+$doc = [xml]'<toast><visual><binding template="ToastGeneric"><text/><text/></binding></visual></toast>'
+$texts = $doc.GetElementsByTagName('text')
+$null = $texts.Item(0).AppendChild($doc.CreateTextNode($env:TEAMPROXY_TOAST_TITLE))
+$null = $texts.Item(1).AppendChild($doc.CreateTextNode($env:TEAMPROXY_TOAST_BODY))
+$toastXml = [Windows.Data.Xml.Dom.XmlDocument]::new()
+$toastXml.LoadXml($doc.OuterXml)
+$toast = [Windows.UI.Notifications.ToastNotification]::new($toastXml)
+$appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast)
+"#;
+
+/// PowerShell arguments and environment that show a toast; the texts are only in the environment.
+pub(crate) fn toast_invocation<'a>(title: &'a str, body: &'a str) -> ([String; 4], [(&'static str, &'a str); 2]) {
+    let script = encode_powershell_encoded_command(TOAST_SCRIPT);
+    (
+        ["-NoProfile".into(), "-NonInteractive".into(), "-EncodedCommand".into(), script],
+        [("TEAMPROXY_TOAST_TITLE", title), ("TEAMPROXY_TOAST_BODY", body)],
+    )
+}
+
 /// Format the `CreateProcessW` command line for a detached, zero-handle-inheritance PowerShell
 /// `-EncodedCommand` helper (`bInheritHandles = FALSE`).
 pub(crate) fn format_detached_powershell_command_line(
@@ -3079,5 +3104,21 @@ set \"LOG=C:\\Users\\u\\AppData\\Local\\teamproxy\\logs\\gateway.log\"\r\n\
             win_src.contains("CreateProcessW(") && win_src.contains("/* b_inherit_handles = */ 0"),
             "detached handover spawn in windows.rs must pass bInheritHandles = 0 (FALSE) to CreateProcessW so redirected %LOG% handles never leak into the helper"
         );
+    }
+
+    #[test]
+    fn toast_texts_travel_only_in_the_environment_and_enter_the_xml_as_text_nodes() {
+        let [title, body] = crate::notify::HOSTILE;
+        let (args, env) = toast_invocation(title, body);
+        assert_eq!(env, [("TEAMPROXY_TOAST_TITLE", title), ("TEAMPROXY_TOAST_BODY", body)]);
+        assert_eq!(args, toast_invocation("a", "b").0, "the command line never depends on the texts");
+        assert_eq!(args[..3], ["-NoProfile", "-NonInteractive", "-EncodedCommand"]);
+        assert_eq!(args[3], encode_powershell_encoded_command(TOAST_SCRIPT));
+        for (name, _) in env {
+            assert_eq!(TOAST_SCRIPT.matches(name).count(), 1);
+            assert!(TOAST_SCRIPT.contains(&format!("CreateTextNode($env:{name})")), "{TOAST_SCRIPT}");
+        }
+        // Any failing step ends PowerShell with a non-zero exit code.
+        assert!(TOAST_SCRIPT.starts_with("$ErrorActionPreference = 'Stop'"));
     }
 }

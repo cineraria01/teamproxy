@@ -2,6 +2,7 @@
 //! (`/teamproxy/*`, `/teamclaude/*`) and falls back directly to `teamproxy-core`
 //! config files & `teamproxy-platform` OS services when a pool server is stopped.
 
+use crate::outlook::{account_trouble, troubles_from_status, Trouble};
 use anyhow::{anyhow, Result};
 use futures_util::Stream;
 use http::Method;
@@ -29,6 +30,7 @@ use teamproxy_core::config::{
     OAuthImportInput, PoolKind, RemoteClientConfig, RemoteConfig, ServerStateFile,
     SharedByokLocation, TeamProxyConfig,
 };
+use teamproxy_core::forecast::PoolReading;
 use teamproxy_core::gemini_mcp::accounts::{
     self as gemini_accounts, AccountPublicView, AccountsRegistry,
 };
@@ -128,6 +130,10 @@ pub struct PoolOverview {
     /// as the overview itself (`/teamproxy/status` when live, `.quota.json` when stopped), so
     /// changing the selected pool never changes the totals.
     pub usage: PoolUsageSummary,
+    /// What the running server said about its accounts' limits, for the forecast.
+    pub reading: Option<PoolReading>,
+    /// What needs repair in this pool.
+    pub troubles: Vec<Trouble>,
 }
 
 /// Cumulative per-account counters the proxy records (`accounts[].usage`). Tokens are what the
@@ -742,6 +748,11 @@ pub struct GuiPreferences {
     /// servers through `teamproxy_core::auto_update` (one rule, one file).
     #[serde(default = "default_auto_update")]
     pub auto_update: bool,
+    /// Tell when a pool is about to stop, and when it can be used again.
+    #[serde(default = "on_by_default")]
+    pub notify_before_stop: bool,
+    #[serde(default = "on_by_default")]
+    pub notify_on_resume: bool,
     /// A release that was refused for good (`updater::failure_is_final`): not retried
     /// automatically until a manual check or a newer release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -759,11 +770,17 @@ fn default_auto_update() -> bool {
     teamproxy_core::auto_update::AUTO_UPDATE_DEFAULT
 }
 
+fn on_by_default() -> bool {
+    true
+}
+
 impl Default for GuiPreferences {
     fn default() -> Self {
         Self {
             always_on: false,
             auto_update: default_auto_update(),
+            notify_before_stop: true,
+            notify_on_resume: true,
             held_update_version: None,
             pending_updated_from: None,
             extra: serde_json::Map::new(),
@@ -2890,6 +2907,8 @@ fn build_live_pool_overview(
         },
         config_error: None,
         usage: live_usage_summary(tp_json, tc_json),
+        reading: None,
+        troubles: Vec::new(),
     }
 }
 
@@ -2979,6 +2998,9 @@ async fn probe_single_pool_at(
         let mut overview =
             build_live_pool_overview(pool, port, &tp_json, tc_json.as_ref(), endpoint.is_remote);
         overview.config_error = config_error.clone();
+        overview.reading =
+            Some(PoolReading::from_status(pool, &tp_json, cfg.effective_switch_threshold(), now));
+        overview.troubles = troubles_from_status(pool, &tp_json, now, endpoint.is_remote);
 
         let detail = if detailed {
             let (accounts, active_account, manual_account, usable_cnt, total_reqs) =
@@ -3112,6 +3134,16 @@ async fn probe_single_pool_at(
             Some(_) => PoolUsageSummary { source: UsageSource::ConfigUnreadable, ..Default::default() },
             None => offline_usage_summary(&cfg, &accounts),
         };
+        // Without a server only the config's own subscription records say that an account is out.
+        let troubles = accounts
+            .iter()
+            .filter(|_| !endpoint.is_remote)
+            .filter_map(|card| {
+                let acct = cfg.accounts.get(card.n.checked_sub(1)?)?;
+                let reason = offline_subscription_error_reason(pool, acct).filter(|_| card.enabled)?;
+                Some(account_trouble(pool, (card.n, &card.name), reason, usable_cnt > 0, false))
+            })
+            .collect();
         let overview = PoolOverview {
             pool,
             port,
@@ -3123,6 +3155,8 @@ async fn probe_single_pool_at(
             pending_upgrade: None,
             config_error: config_error.clone(),
             usage,
+            reading: None,
+            troubles,
         };
         let detail = if detailed {
             let byok_norm = normalize_byok_config_with_shared(cfg.byok.as_ref(), shared);
@@ -3843,6 +3877,33 @@ pub async fn account_set_priority(
         Some(v) => format!("계정 \"{name}\" 우선순위를 #{v}로 바꿨습니다 ({}).", saved_suffix(synced)),
         None => format!("계정 \"{name}\" 우선순위를 해제했습니다 ({}).", saved_suffix(synced)),
     })
+}
+
+/// From now on requests for the model `from` go to `to` (`modelFallbacks` of the pool's config).
+pub async fn rename_model(pool: PoolKind, from: String, to: String) -> Result<String, String> {
+    rename_model_at(pool, &get_config_path(Some(pool)), from, to).await
+}
+
+async fn rename_model_at(pool: PoolKind, cfg_path: &Path, from: String, to: String) -> Result<String, String> {
+    let updated = atomic_config_update(cfg_path, pool, |c| {
+        let fallbacks = c.model_fallbacks.get_or_insert_default();
+        // Models that so far went to the one that is gone follow it to the new name.
+        for (model, list) in fallbacks.iter_mut() {
+            if let Some(gone) = list.iter().position(|m| *m == from) {
+                list.retain(|m| *m != from && *m != to);
+                if *model != to {
+                    list.insert(gone.min(list.len()), to.clone());
+                }
+            }
+        }
+        let own = fallbacks.entry(from.clone()).or_default();
+        own.retain(|m| *m != to);
+        own.insert(0, to.clone());
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    let synced = sync_running_server(pool, cfg_path, &updated).await;
+    Ok(format!("「{from}」 요청을 앞으로 「{to}」로 보냅니다 ({}).", saved_suffix(synced)))
 }
 
 /// Renames the account (by id, else by `fallback_name`) in the config file at `cfg_path`;
@@ -7188,6 +7249,46 @@ mod tests {
         assert!(keyed >= 1, "{:?}", server.requests());
     }
 
+    /// What a real server's status body says reaches the forecast and 「손볼 곳」; a stopped pool has
+    /// no forecast, only what its own config records.
+    #[tokio::test]
+    async fn a_live_status_feeds_the_forecast_and_the_repairs() {
+        use crate::outlook::Fix;
+        use teamproxy_core::forecast::Standing;
+        let (_dir, cfg_path) = identity_temp_cfg("forecast-probe");
+        let mut cfg = identity_test_config(teamproxy_testkit::closed_port(), None);
+        cfg.accounts = vec![test_oauth_account("a", true), test_oauth_account("b", true)];
+        cfg.accounts[1].subscription_disabled = Some(true);
+        teamproxy_core::config::save_config_atomic(&cfg_path, &cfg).unwrap();
+        let (off, _) = probe_single_pool_at(PoolKind::Anthropic, &cfg_path, false, now_ms(), None).await;
+        assert!(off.reading.is_none());
+        let fixes = |ov: &PoolOverview| ov.troubles.iter().map(|t| t.fix.clone()).collect::<Vec<_>>();
+        assert_eq!(fixes(&off), [Fix::TurnOff(2, "b".into())]);
+
+        let am = teamproxy_core::account_manager::AccountManager::from_config(&cfg);
+        am.note_model_served("claude-example-2");
+        am.note_model_failure("claude-example-1", "claude-example-1");
+        let body = teamproxy_server::remote::build_teamproxy_status(
+            &am.get_status(true), PoolKind::Anthropic, "test", Value::Null, Value::Null, 0,
+        )
+        .to_string();
+        let server = RecordingPort::start(move |_, _| ("200 OK", body.clone())).await;
+        cfg.proxy.port = server.port;
+        teamproxy_core::config::save_config_atomic(&cfg_path, &cfg).unwrap();
+        let (on, _) = probe_single_pool_at(PoolKind::Anthropic, &cfg_path, false, 77, None).await;
+        let look = on.reading.as_ref().expect("a live pool is read");
+        assert_eq!((look.at, look.threshold), (77, cfg.effective_switch_threshold()));
+        let standings: Vec<Standing> = look.accounts.iter().map(|a| a.standing).collect();
+        assert_eq!(standings, [Standing::Unmeasured, Standing::Error]);
+        assert_eq!(
+            fixes(&on),
+            [
+                Fix::TurnOff(2, "b".into()),
+                Fix::RenameModel("claude-example-1".into(), "claude-example-2".into()),
+            ]
+        );
+    }
+
     /// A control action (`account_use`) sends the key only to a proven server.
     #[tokio::test]
     async fn account_use_control_sends_key_only_after_proof() {
@@ -7992,6 +8093,34 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn a_renamed_model_and_those_that_led_to_it_go_to_the_new_name() {
+        let dir = unique_temp_dir("rename-model");
+        let _guard = TempDirGuard(dir.clone());
+        let cfg_path = dir.join("teamclaude.json");
+        let port = teamproxy_testkit::closed_port();
+        atomic_config_update(&cfg_path, PoolKind::Anthropic, |c| {
+            c.proxy.port = port;
+            let list = |of: &[&str]| of.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+            c.model_fallbacks = Some(HashMap::from([
+                ("older".to_string(), list(&["old", "spare"])),
+                ("new".to_string(), list(&["old"])),
+                ("other".to_string(), list(&["spare"])),
+            ]));
+            Ok(())
+        })
+        .unwrap();
+        for _twice in 0..2 {
+            let said = rename_model_at(PoolKind::Anthropic, &cfg_path, "old".into(), "new".into()).await.unwrap();
+            assert!(said.contains("「old」") && said.contains("「new」"), "{said}");
+        }
+        let saved = load_config(&cfg_path).unwrap().unwrap().model_fallbacks.unwrap();
+        assert_eq!(saved["old"], ["new"]);
+        assert_eq!(saved["older"], ["new", "spare"]);
+        assert!(saved["new"].is_empty(), "never to itself: {saved:?}");
+        assert_eq!(saved["other"], ["spare"]);
     }
 
     #[test]
@@ -9614,6 +9743,7 @@ mod tests {
         assert!(old.always_on && old.auto_update);
         let empty: GuiPreferences = serde_json::from_str("{}").unwrap();
         assert_eq!(empty, GuiPreferences::default());
+        assert!(empty.notify_before_stop && empty.notify_on_resume);
 
         let full = GuiPreferences {
             always_on: true,

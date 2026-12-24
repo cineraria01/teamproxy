@@ -73,12 +73,23 @@ pub fn decode_window_icon() -> Option<iced::window::Icon> {
 }
 
 pub struct SystemTrayHandle {
-    _tray: TrayIcon,
+    tray: TrayIcon,
+    outlook_item: MenuItem,
     status_item: MenuItem,
     gemini_relay_item: CheckMenuItem,
 }
 
+const TOOLTIP: &str = "TeamProxy — AI 풀 로컬 프록시";
+
 impl SystemTrayHandle {
+    /// The day ahead in one line: on top of the menu and under the pointer.
+    pub fn set_outlook(&self, line: &str) {
+        if self.outlook_item.text() != line {
+            self.outlook_item.set_text(line);
+            let _ = self.tray.set_tooltip(Some(format!("{TOOLTIP}\n{line}")));
+        }
+    }
+
     pub fn set_always_on_status(&self, always_on: bool) {
         self.status_item.set_text(always_on_menu_label(always_on));
     }
@@ -128,6 +139,7 @@ pub fn init_system_tray(
     };
 
     let menu = Menu::new();
+    let outlook_item = MenuItem::new("앞으로 24시간을 확인하는 중", false, None);
     let open_item = MenuItem::new("대시보드 열기", true, None);
     let gemini_relay_item =
         CheckMenuItem::new(GEMINI_RELAY_MENU_LABEL, true, gemini_relay_enabled, None);
@@ -137,6 +149,7 @@ pub fn init_system_tray(
     let gemini_relay_id = gemini_relay_item.id().clone();
     let quit_id = quit_item.id().clone();
 
+    let _ = menu.append(&outlook_item);
     let _ = menu.append(&open_item);
     let _ = menu.append(&gemini_relay_item);
     let _ = menu.append(&status_item);
@@ -170,7 +183,7 @@ pub fn init_system_tray(
     }));
 
     let tray = match TrayIconBuilder::new()
-        .with_tooltip("TeamProxy — AI 풀 로컬 프록시")
+        .with_tooltip(TOOLTIP)
         .with_icon(icon)
         .with_menu(Box::new(menu))
         .build()
@@ -184,7 +197,8 @@ pub fn init_system_tray(
 
     (
         Some(SystemTrayHandle {
-            _tray: tray,
+            tray,
+            outlook_item,
             status_item,
             gemini_relay_item,
         }),

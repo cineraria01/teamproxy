@@ -234,6 +234,20 @@ pub fn dot_style(color: Color) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// A stretch of a pool's next 24 hours (`views/forecast.rs` gives each outlook its own height).
+pub fn outlook_style(
+    mode: AppThemeMode,
+    outlook: teamproxy_core::forecast::Outlook,
+) -> impl Fn(&Theme) -> container::Style {
+    use teamproxy_core::forecast::Outlook::{Available, Stopped, Tight, Unknown};
+    let p = palette(mode);
+    move |_| match outlook {
+        Available | Tight => surface(p.accent, p.on_accent, edge(Color::TRANSPARENT, 0.0, 3.0)),
+        Stopped => surface(p.card_elevated, p.text, edge(p.text_dim, 1.0, 3.0)),
+        Unknown => surface(p.text_dim, p.text, NO_EDGE),
+    }
+}
+
 pub fn modal_backdrop_style(mode: AppThemeMode) -> impl Fn(&Theme) -> container::Style {
     let p = palette(mode);
     move |_| surface(p.modal_backdrop, p.text, NO_EDGE)

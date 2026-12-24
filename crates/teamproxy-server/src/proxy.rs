@@ -3262,6 +3262,8 @@ async fn forward_request(
         PoolKind::Codex => method == Method::POST && is_codex_inference_path(&target),
         _ => true,
     };
+    // The pools whose "no such model" answers are recognized, and so counted, below.
+    let notes_models = measures_quota && matches!(pool, PoolKind::Anthropic | PoolKind::Codex);
     let replay_safe = matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
     let queue_timeout_ms = cfg.overflow_queue_timeout_ms.unwrap_or(15_000);
     let rate_limit_failovers = cfg.rate_limit_failovers.unwrap_or(1);
@@ -3276,6 +3278,7 @@ async fn forward_request(
     // Extract requested model from JSON body (if any) and plan fallback queue.
     let mut current_body = orig_body;
     let mut current_model = request_model(&current_body, pool == PoolKind::Agy);
+    let requested_model = current_model.clone();
     let mut fallback_queue: Vec<String> = current_model
         .as_deref()
         .map(|m| AccountManager::resolve_model_fallbacks(cfg.model_fallbacks.as_ref(), m))
@@ -3786,6 +3789,9 @@ async fn forward_request(
                         // A Connect stream is judged by its first envelope (below), not its status.
                         if status.is_success() && !connect_stream {
                             on_upstream_success(&shared, pool, acct.id, &auth401);
+                            if let Some(m) = current_model.as_deref().filter(|_| notes_models) {
+                                shared.account_manager.note_model_served(m);
+                            }
                             commit_anthropic_template(
                                 &shared, pool, is_byok, &method, &target, &orig_headers,
                                 &current_body, current_model.as_deref(), status, &resp_headers,
@@ -3876,6 +3882,8 @@ async fn forward_request(
                                     m,
                                     CODEX_MODEL_UNSUPPORTED_TTL_MS,
                                 );
+                                let requested = requested_model.as_deref().unwrap_or(m);
+                                shared.account_manager.note_model_failure(m, requested);
                             }
                         }
                         break AttemptOutcome::BufferedPassThrough {
@@ -3930,6 +3938,9 @@ async fn forward_request(
                     // Success (or other 4xx pass-through)
                     if status.is_success() {
                         on_upstream_success(&shared, pool, acct.id, &auth401);
+                        if let Some(m) = current_model.as_deref().filter(|_| notes_models) {
+                            shared.account_manager.note_model_served(m);
+                        }
                         if let Some((input, output)) = usage_from_body(&body_bytes) {
                             shared.account_manager.update_usage(acct.id, input, output);
                         }
@@ -4263,6 +4274,10 @@ async fn forward_request(
                     || !fallback_queue.is_empty()
                 {
                     continue;
+                }
+                if let Some(ref m) = current_model {
+                    let requested = requested_model.as_deref().unwrap_or(m);
+                    shared.account_manager.note_model_failure(m, requested);
                 }
                 return build_buffered_response(StatusCode::NOT_FOUND, &headers, body);
             }

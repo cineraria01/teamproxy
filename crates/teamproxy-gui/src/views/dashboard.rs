@@ -35,7 +35,13 @@ where
     let p = theme::palette(mode);
     let d = &state.detail;
 
-    let head = headline(&state.overviews);
+    let mut head = headline(&state.overviews);
+    // A foreseen stop comes first; what the pools are doing now moves into the note.
+    let ahead = super::forecast::headline(&state.outlook, &state.overviews, teamproxy_core::config::now_ms());
+    if let Some((title, note)) = ahead {
+        head.note = format!("{note} {}", head.note).trim_end().to_string();
+        head.title = title;
+    }
     let header = row![
         column![
             super::page_title(mode, head.title),
@@ -186,11 +192,13 @@ where
 {
     let mode = state.theme_mode;
     let p = theme::palette(mode);
-    let cols = [Length::FillPortion(5), Length::FillPortion(4), Length::FillPortion(6)];
-    let mut list = column![row(["풀", "쓰는 계정", "상태"]
-        .into_iter()
-        .zip(cols)
-        .map(|(s, w)| text(s).size(theme::SMALL).color(p.text_muted).width(w).into()))
+    let cols = [Length::FillPortion(5), Length::FillPortion(3), Length::FillPortion(8)];
+    let label = |s, w| text(s).size(theme::SMALL).color(p.text_muted).width(w);
+    let mut list = column![row![
+        label("풀", cols[0]),
+        label("쓰는 계정", cols[1]),
+        container(super::forecast::hours(mode)).width(cols[2]),
+    ]
     .spacing(16)
     .padding(iced::Padding { left: 10.0, right: 10.0, bottom: 6.0, top: 0.0 })];
     for ov in &state.overviews {
@@ -208,27 +216,31 @@ where
             PoolCondition::Stopped => (format!("중지됨 · 포트 {}", ov.port), p.text_muted),
         };
         let dot = container(space()).width(7).height(7).style(theme::dot_style(color));
-        let mut state_col =
-            column![row![dot, text(status).size(theme::SMALL).color(color)].spacing(7).align_y(Alignment::Center)];
+        let accounts = text(account_count_text(ov))
+            .size(theme::SMALL)
+            .color(if ov.total > 0 && ov.usable == 0 { p.warning } else { p.text_muted });
+        let mut name_col = column![
+            text(pool_display_label(ov.pool)).size(theme::HEADING).font(theme::strong()).color(p.text),
+            row![
+                row![dot, text(status).size(theme::SMALL).color(color)].spacing(7).align_y(Alignment::Center),
+                accounts,
+            ]
+            .spacing(10)
+            .wrap(),
+        ];
         if let Some(notice) = pending_upgrade_notice(ov.running, ov.pending_upgrade.as_deref()) {
-            state_col = state_col.push(
+            name_col = name_col.push(
                 text(notice).size(theme::SMALL).color(p.warning).wrapping(Wrapping::WordOrGlyph),
             );
         }
         let line = row![
-            column![
-                text(pool_display_label(ov.pool)).size(theme::HEADING).font(theme::strong()).color(p.text),
-                text(account_count_text(ov))
-                    .size(theme::SMALL)
-                    .color(if ov.total > 0 && ov.usable == 0 { p.warning } else { p.text_muted }),
-            ]
-            .width(cols[0]),
+            name_col.width(cols[0]),
             text(account)
                 .size(theme::BODY)
                 .color(p.text)
                 .wrapping(Wrapping::WordOrGlyph)
                 .width(cols[1]),
-            state_col.width(cols[2]),
+            container(super::forecast::pool_day(state, ov)).width(cols[2]),
         ]
         .spacing(16)
         .align_y(Alignment::Center);
@@ -240,7 +252,8 @@ where
                 .on_press(Message::SelectPool(ov.pool)),
         );
     }
-    list.into()
+    list.push(container(super::forecast::legend(state)).padding(iced::Padding::new(10.0).bottom(0.0)))
+        .into()
 }
 
 /// The chosen pool's accounts: usable ones first, then the rest with what holds them back.

@@ -677,6 +677,8 @@ mod tests {
             pending_upgrade: None,
             config_error: None,
             usage,
+            reading: None,
+            troubles: Vec::new(),
         }
     }
 

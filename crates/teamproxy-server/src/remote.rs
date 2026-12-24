@@ -576,6 +576,8 @@ pub fn build_teamproxy_status(
         "version": version,
         "accounts": accounts,
         "modelRoutes": snapshot.get("modelRoutes").cloned().unwrap_or_else(|| json!([])),
+        "modelFailures": snapshot.get("modelFailures").cloned().unwrap_or_else(|| json!([])),
+        "switchThreshold": switch_threshold,
         "manualAccount": snapshot.get("manualAccount").cloned().unwrap_or(Value::Null),
         "byok": byok_summary,
         "host": host_metrics,
@@ -1942,6 +1944,9 @@ mod tests {
         });
         let status_max = build_teamproxy_status(&with_inflight, PoolKind::Anthropic, "2.0.20", Value::Null, Value::Null, 1);
         assert_eq!(status_max["requests"]["active"], 3);
+        // A snapshot without them still answers both fields.
+        assert_eq!(status_max["switchThreshold"], DEFAULT_SWITCH_THRESHOLD);
+        assert_eq!(status_max["modelFailures"], json!([]));
     }
 
     #[test]

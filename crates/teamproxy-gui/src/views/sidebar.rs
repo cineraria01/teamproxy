@@ -107,7 +107,9 @@ where
     R: UiRenderer + 'a,
 {
     let mode = state.theme_mode;
-    let body = scrollable(container(pool_section(state)).padding(20).width(Length::Fill))
+    // Two fixed slots: something breaking or being repaired never resets the panel below it.
+    let sections = column![super::forecast::troubles(state), pool_section(state)];
+    let body = scrollable(container(sections).padding(20).width(Length::Fill))
         .id(SIDEBAR_SCROLL_ID)
         .direction(scrollable::Direction::Vertical(
             scrollable::Scrollbar::new().width(4).scroller_width(4).margin(1),
@@ -317,7 +319,7 @@ where
     ]
     .spacing(2);
 
-    let mut col = column![always_on, update].spacing(14);
+    let mut col = column![super::forecast::notice_switches(state), always_on, update].spacing(14);
     if let Some((label, message)) = main_action(state) {
         let label = text(label).size(theme::BODY).font(theme::strong());
         let btn = button(container(label).center_x(Length::Fill).center_y(Length::Fill))

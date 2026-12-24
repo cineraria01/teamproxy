@@ -251,6 +251,30 @@ pub(super) fn sample_state() -> AppState {
         account(3, ("ready", "대기"), [0.0, 12.0]),
         account(4, ("error", "로그인 필요"), [96.5, 100.0]),
     ];
+    use teamproxy_core::forecast::{Forecast, Outlook::*, Score, Span};
+    let now = teamproxy_core::config::now_ms();
+    let mut day = |pool, cuts: &[(teamproxy_core::forecast::Outlook, i64)]| {
+        let mut from = now;
+        let spans = cuts.iter().map(|&(outlook, minutes)| {
+            let span = Span { outlook, from, to: from + minutes * 60_000 };
+            from = span.to;
+            span
+        });
+        st.outlook.forecasts.insert(pool, Forecast { spans: spans.collect(), learning: false });
+    };
+    day(PoolKind::Anthropic, &[(Available, 1440)]);
+    day(PoolKind::Codex, &[(Available, 245), (Tight, 95), (Stopped, 80), (Available, 1020)]);
+    day(PoolKind::Agy, &[(Available, 720), (Tight, 180), (Available, 540)]);
+    day(PoolKind::Cursor, &[(Available, 400), (Unknown, 1040)]);
+    day(PoolKind::Gateway, &[(Unknown, 1440)]);
+    (st.outlook.before_stop, st.outlook.on_resume) = (true, true);
+    st.outlook.score = Score { checked: 168, right: 151, stops: 12, stops_seen: 10 };
+    let out = |n, name, why| crate::outlook::account_trouble(PoolKind::Codex, (n, name), why, true, false);
+    st.overviews[1].troubles = vec![out(4, "계정 4", "auth-revoked"), out(5, "계정 5", "subscription-ended")];
+    let failed = serde_json::json!({ "modelFailures": [{ "model": "example-model-1", "count": 2,
+        "lastAt": "2026-12-25T06:12:00.000Z", "suggested": "example-model-2" }] });
+    st.overviews[0].troubles =
+        crate::outlook::troubles_from_status(PoolKind::Anthropic, &failed, now, false);
     st
 }
 
@@ -267,6 +291,11 @@ fn screens() -> Vec<(&'static str, AppState)> {
         ("remote-off", on(NavTab::Remote)),
         ("install", on(NavTab::Install)),
     ];
+    // Right after the start: nothing foreseen, nothing broken.
+    let mut calm = on(NavTab::Dashboard);
+    calm.outlook = Default::default();
+    calm.overviews.iter_mut().for_each(|o| o.troubles.clear());
+    out.push(("no-forecast-yet", calm));
     let mut byok = on(NavTab::Byok);
     byok.detail.byok.enabled = true;
     byok.detail.byok.has_key = true;

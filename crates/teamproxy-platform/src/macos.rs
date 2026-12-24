@@ -670,6 +670,12 @@ pub fn open_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn show_notification(title: &str, body: &str) -> Result<()> {
+    let mut cmd = Command::new("/usr/bin/osascript");
+    cmd.args(crate::notify::osascript_args(title, body));
+    crate::notify::run(cmd, crate::notify::LIMIT)
+}
+
 /// True when macOS `ps -o stat=` output describes a running (non-zombie/non-dead) process.
 fn ps_stat_is_alive(stat: &str) -> bool {
     let trimmed = stat.trim();

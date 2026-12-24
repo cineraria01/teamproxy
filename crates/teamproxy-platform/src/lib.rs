@@ -20,6 +20,7 @@ mod imp;
 // Pure Windows script/XML renderers: built on every OS so the renderers are checked everywhere.
 #[allow(dead_code)]
 mod windows_render;
+mod notify;
 // Only macOS installs an app bundle; the order it is swapped in is tested on every Unix.
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod app_bundle;
@@ -1208,6 +1209,13 @@ pub fn read_keychain_secret(service: &str, account: &str) -> Result<Option<Strin
 pub fn open_browser(url: &str) -> Result<()> {
     validate_browser_url(url)?;
     imp::open_browser(url)
+}
+
+/// Show a desktop notification; `title` and `body` may hold any text. Waits for the OS helper
+/// program (at most `notify::LIMIT`), so call it off the UI thread. `Ok` means the OS took it: a
+/// focus mode or a notification setting may still hide it.
+pub fn show_notification(title: &str, body: &str) -> Result<()> {
+    imp::show_notification(title, body)
 }
 
 /// Check whether a process with the given PID is currently alive.

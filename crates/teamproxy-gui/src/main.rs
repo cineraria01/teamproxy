@@ -5,6 +5,7 @@
 //! 3-OS pure-Rust system tray, and one-click Always-On autostart.
 
 mod backend;
+mod outlook;
 mod state;
 mod theme;
 mod tray;

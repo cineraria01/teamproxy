@@ -9,7 +9,7 @@ use crate::windows_render::{
     render_detached_service_handover_ps, render_multicall_shim,
     render_server_cmd, render_server_vbs, render_task_xml, resolve_handover_log_path,
     restart_windows_service_with, scheduled_service_membership_query, stop_windows_service_with,
-    task_action_query, task_files, task_runs_process_from_query, task_script_owner, task_state_query, task_tree_pids_from_query, win_process_query,
+    toast_invocation, task_action_query, task_files, task_runs_process_from_query, task_script_owner, task_state_query, task_tree_pids_from_query, win_process_query,
     win_process_table_query, win_start_token, win_start_token_for, windows_service_status,
     PreviousTask, TaskRegistrar, TaskScriptOwner, TaskState, WinProcessInfo, WindowsRestartRunner, WindowsStopRunner,
     WINDOWS_POWERSHELL_REL_PATH,
@@ -728,6 +728,13 @@ pub fn open_browser(url: &str) -> Result<()> {
         .spawn()
         .context("failed to launch browser via rundll32 url.dll,FileProtocolHandler")?;
     Ok(())
+}
+
+pub fn show_notification(title: &str, body: &str) -> Result<()> {
+    let (args, env) = toast_invocation(title, body);
+    let mut cmd = hidden_command(system_powershell_exe());
+    cmd.args(args).envs(env);
+    crate::notify::run(cmd, crate::notify::LIMIT)
 }
 
 /// Creation time and command line of `pid` (UTF-8 PowerShell output, see `win_process_query`).

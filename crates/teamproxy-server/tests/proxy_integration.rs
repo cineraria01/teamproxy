@@ -6233,3 +6233,186 @@ async fn status_surfaces_report_a_five_hour_window_only_while_its_reading_is_liv
     proxy.shutdown(Duration::from_secs(2)).await;
     up.abort();
 }
+
+/// `POST path` for `model` through the proxy; returns the status the caller got.
+async fn ask_model(proxy: &teamproxy_server::ProxyHandle, path: &str, model: &str) -> StatusCode {
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
+    client
+        .post(format!("{}{path}", proxy.base_url()))
+        .header("content-type", "application/json")
+        .body(json!({ "model": model, "messages": [], "input": "private-prompt" }).to_string())
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
+/// `(model, count, suggested)` of every `modelFailures` entry in `/teamproxy/status`.
+async fn model_failures(proxy: &teamproxy_server::ProxyHandle, client: &reqwest::Client) -> Vec<(String, u64, Value)> {
+    let status: Value = client
+        .get(format!("{}/teamproxy/status", proxy.base_url()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entries = status["modelFailures"].as_array().expect("modelFailures array");
+    entries
+        .iter()
+        .map(|f| {
+            assert!(chrono::DateTime::parse_from_rfc3339(f["lastAt"].as_str().unwrap()).is_ok(), "{f}");
+            assert_eq!(f.as_object().unwrap().len(), 4, "only the four agreed fields: {f}");
+            (f["model"].as_str().unwrap().to_string(), f["count"].as_u64().unwrap(), f["suggested"].clone())
+        })
+        .collect()
+}
+
+fn anthropic_model_404(model: &str) -> Vec<u8> {
+    let body = json!({ "type": "error", "error": { "type": "not_found_error", "message": format!("model: {model}") } });
+    json_reply("404 Not Found", "", &body.to_string())
+}
+
+#[tokio::test]
+async fn status_lists_models_whose_404_reached_the_caller_and_suggests_one_that_served() {
+    let up = raw_upstream(|head, body| {
+        let model = serde_json::from_slice::<Value>(body).unwrap()["model"].as_str().unwrap().to_string();
+        let reply = match model.as_str() {
+            "claude-sonnet-4-5" if head.contains("bearer tok-s1") => anthropic_model_404(&model),
+            "claude-opus-4-9" | "claude-gone (my words)" => anthropic_model_404(&model),
+            "claude-fable-5" => json_reply(
+                "429 Too Many Requests",
+                "",
+                r#"{"type":"error","error":{"type":"rate_limit_error","message":"no","details":{"error_code":"credits_required"}}}"#,
+            ),
+            _ => json_reply("200 OK", "", r#"{"ok":true}"#),
+        };
+        vec![Step::Send(reply)]
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = pool_config(PoolKind::Anthropic, format!("http://127.0.0.1:{}", up.port), &["s1", "s2"], &tmp);
+    cfg.switch_threshold = Some(0.9);
+    let remote_token = "remote-token-model-failures-123456";
+    cfg.remote = Some(RemoteConfig {
+        enabled: true,
+        token: Some(remote_token.to_string()),
+        port: None,
+        allow_logins: vec!["alice@example.com".to_string()],
+        extra: Default::default(),
+    });
+    let client = control_client(&cfg);
+    let api_key = cfg.proxy.api_key.clone().unwrap();
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let failures = || model_failures(&proxy, &client);
+    assert_eq!(failures().await, vec![]);
+
+    // The first account's 404 went on to the second one: the caller never saw it.
+    assert_eq!(ask_model(&proxy, "/v1/messages", "claude-sonnet-4-5").await, StatusCode::OK);
+    assert_eq!(failures().await, vec![]);
+
+    // Both accounts refused: one failed request, whatever number of accounts said so. Nothing of
+    // its family has served, so nothing is suggested.
+    let opus = |suggested: Value| vec![("claude-opus-4-9".to_string(), 1, suggested)];
+    assert_eq!(ask_model(&proxy, "/v1/messages", "claude-opus-4-9").await, StatusCode::NOT_FOUND);
+    assert_eq!(failures().await, opus(Value::Null));
+
+    // Only a served model request is a suggestion, not a token count.
+    assert_eq!(ask_model(&proxy, "/v1/messages/count_tokens", "claude-opus-9-9").await, StatusCode::OK);
+    assert_eq!(failures().await, opus(Value::Null));
+    assert_eq!(ask_model(&proxy, "/v1/messages", "claude-opus-5-6").await, StatusCode::OK);
+    assert_eq!(failures().await, opus(json!("claude-opus-5-6")));
+
+    // A used-up allowance is a limit, and text that is no model name is not kept.
+    assert_eq!(ask_model(&proxy, "/v1/messages", "claude-fable-5").await, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(ask_model(&proxy, "/v1/messages", "claude-gone (my words)").await, StatusCode::NOT_FOUND);
+    assert_eq!(failures().await, opus(json!("claude-opus-5-6")));
+
+    // The same two fields reach a remote caller, with nothing secret beside them.
+    let remote = build_http_client(Some(HANG_GUARD), false)
+        .unwrap()
+        .get(format!("{}/teamproxy/status", proxy.base_url()))
+        .header("tailscale-user-login", "alice@example.com")
+        .header("x-api-key", remote_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(remote.status(), StatusCode::OK);
+    let text = remote.text().await.unwrap();
+    let status: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(status["switchThreshold"], 0.9);
+    assert_eq!(status["modelFailures"][0]["model"], "claude-opus-4-9");
+    for secret in ["tok-s1", "tok-s2", remote_token, api_key.as_str(), "private-prompt"] {
+        assert!(!text.contains(secret), "{secret} in {text}");
+    }
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+#[tokio::test]
+async fn a_configured_fallback_hides_the_old_model_but_its_own_404_is_a_failure() {
+    let up = raw_upstream(|_, body| {
+        let model = serde_json::from_slice::<Value>(body).unwrap()["model"].as_str().unwrap().to_string();
+        vec![Step::Send(match model.as_str() {
+            "claude-sonnet-4-5" => json_reply("200 OK", "", r#"{"ok":true}"#),
+            _ => anthropic_model_404(&model),
+        })]
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = pool_config(PoolKind::Anthropic, format!("http://127.0.0.1:{}", up.port), &["s1", "s2"], &tmp);
+    cfg.model_fallbacks = Some(std::collections::HashMap::from([
+        ("claude-sonnet-4-1".to_string(), vec!["claude-sonnet-4-5".to_string()]),
+        ("claude-opus-4-1".to_string(), vec!["claude-opus-4-5".to_string()]),
+    ]));
+    let client = control_client(&cfg);
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+
+    assert_eq!(ask_model(&proxy, "/v1/messages", "claude-sonnet-4-1").await, StatusCode::OK);
+    assert_eq!(model_failures(&proxy, &client).await, vec![]);
+
+    assert_eq!(ask_model(&proxy, "/v1/messages", "claude-opus-4-1").await, StatusCode::NOT_FOUND);
+    assert_eq!(
+        model_failures(&proxy, &client).await,
+        vec![("claude-opus-4-5".to_string(), 1, Value::Null)],
+        "the model the caller's 404 names"
+    );
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+#[tokio::test]
+async fn status_lists_a_codex_model_refused_for_chatgpt_logins() {
+    let up = raw_upstream(|_, body| {
+        let model = serde_json::from_slice::<Value>(body).unwrap()["model"].as_str().unwrap().to_string();
+        vec![Step::Send(match model.as_str() {
+            "gpt-5.6-nova" => json_reply(
+                "400 Bad Request",
+                "",
+                &json!({ "detail": format!("The '{model}' model is not supported when using Codex with a ChatGPT account.") })
+                    .to_string(),
+            ),
+            "gpt-bad-request" => json_reply("400 Bad Request", "", r#"{"detail":"Something else."}"#),
+            _ => json_reply("200 OK", "", r#"{"ok":true}"#),
+        })]
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = pool_config(PoolKind::Codex, format!("http://127.0.0.1:{}", up.port), &["c1"], &tmp);
+    let client = control_client(&cfg);
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+
+    assert_eq!(ask_model(&proxy, "/v1/responses", "gpt-bad-request").await, StatusCode::BAD_REQUEST);
+    assert_eq!(model_failures(&proxy, &client).await, vec![]);
+    assert_eq!(ask_model(&proxy, "/v1/responses", "gpt-5.6-nova").await, StatusCode::BAD_REQUEST);
+    assert_eq!(ask_model(&proxy, "/v1/responses", "gpt-5.7-nova").await, StatusCode::OK);
+    assert_eq!(
+        model_failures(&proxy, &client).await,
+        vec![("gpt-5.6-nova".to_string(), 1, json!("gpt-5.7-nova"))]
+    );
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}

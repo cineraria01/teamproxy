@@ -3,6 +3,7 @@
 pub mod busy;
 pub mod byok;
 pub mod dashboard;
+pub mod forecast;
 pub mod gemini_mcp;
 pub mod ime_input;
 pub mod install;
@@ -777,7 +778,7 @@ mod tests {
         // Compact window height so the panel's scrollable (between the window head and the panel's
         // fixed foot) overflows even under the `()` null text renderer, which measures text
         // height as 0, leaving only padding/spacing/rules.
-        let compact = Size::new(960.0, 280.0);
+        let compact = Size::new(960.0, 330.0);
 
         let initial = ui.probe_scrollables_sized(agy_root(&st, None), compact);
         let sidebar = initial
