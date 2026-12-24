@@ -14,7 +14,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const MINUTE: i64 = 60_000;
@@ -89,6 +89,12 @@ fn window_length(pool: PoolKind, index: usize) -> Option<i64> {
     }
 }
 
+/// Whether a used-up window takes an account out. Cursor and Grok accounts are used on past it
+/// (`AccountManager::is_usable_view`): how long the provider lets them, nobody says.
+fn stops_when_full(pool: PoolKind) -> bool {
+    !matches!(pool, PoolKind::Cursor | PoolKind::Grok)
+}
+
 fn status_window(gauge: Option<&Value>) -> Option<Window> {
     let gauge = gauge?;
     let used = gauge.get("pct").and_then(Value::as_f64).filter(|p| p.is_finite())? / 100.0;
@@ -135,8 +141,21 @@ impl PoolReading {
         }
     }
 
-    fn unsure(&self) -> bool {
-        self.accounts.iter().any(|a| matches!(a.standing, Standing::Unmeasured | Standing::Held))
+    /// The first reset later than the forecast reaches: where a stop ends that no reset within the
+    /// day does.
+    fn reset_after_the_day(&self) -> Option<i64> {
+        let resets = self.accounts.iter().flat_map(|a| a.windows.iter().flatten()).filter_map(|w| w.resets_at);
+        resets.filter(|r| *r > self.at + HORIZON_MS).min()
+    }
+
+    /// When the first used-up account is free again, however far off that is.
+    fn frees_at(&self) -> Option<i64> {
+        let full = self.accounts.iter().filter(|a| a.standing == Standing::Full);
+        full.filter_map(|a| {
+            let used_up = a.windows.iter().flatten().filter(|w| w.used >= self.threshold);
+            used_up.map(|w| w.resets_at).collect::<Option<Vec<i64>>>()?.into_iter().max()
+        })
+        .min()
     }
 }
 
@@ -161,9 +180,10 @@ fn read_account(pool: PoolKind, a: &Value, threshold: f64) -> AccountReading {
     let standing = match text("state") {
         Some("off") => Standing::Off,
         Some("error") => Standing::Error,
-        _ if flag("usable") == Some(false) && full => Standing::Full,
+        _ if flag("usable") == Some(false) && full && stops_when_full(pool) => Standing::Full,
         _ if flag("usable") == Some(false) => Standing::Held,
-        _ if complete && flag("stale") != Some(true) => Standing::Ready,
+        // Usable although a window reads full: the server knows better than the reading.
+        _ if complete && !full && flag("stale") != Some(true) => Standing::Ready,
         _ => Standing::Unmeasured,
     };
     // Servers without stable ids are told apart by name, which may be an e-mail address.
@@ -171,6 +191,54 @@ fn read_account(pool: PoolKind, a: &Value, threshold: f64) -> AccountReading {
         hex::encode(&Sha256::digest(text("name").unwrap_or_default().as_bytes())[..8])
     });
     AccountReading { key, priority: a.get("priority").and_then(Value::as_i64), standing, windows }
+}
+
+// ── Windows a look does not mention ─────────────────────────────────────────
+
+/// What earlier looks tell about one window of an account.
+#[derive(Default, Clone, Copy)]
+struct Seen {
+    last: Option<Window>,
+    /// Since when current readings have come without this window.
+    absent_since: Option<i64>,
+}
+
+/// The history with every missing window settled. The server drops a window at its reset until the
+/// provider reports the next one, so "not mentioned" is three things: a window that started over
+/// (unused so far), a login that has none (readings kept coming without it for an hour; they are
+/// renewed or marked stale within that), or simply not known. Also answers which accounts of the
+/// last look have a window that is not known.
+fn settle(pool: PoolKind, history: &[PoolReading]) -> (Vec<PoolReading>, HashSet<String>) {
+    let mut seen: HashMap<&str, [Seen; 2]> = HashMap::new();
+    let mut unknown = HashSet::new();
+    let settled = history.iter().map(|look| {
+        unknown.clear();
+        let mut out = look.clone();
+        for (raw, a) in look.accounts.iter().zip(&mut out.accounts) {
+            let seen = seen.entry(raw.key.as_str()).or_default();
+            for (i, seen) in seen.iter_mut().enumerate() {
+                if raw.windows[i].is_some() {
+                    *seen = Seen { last: raw.windows[i], absent_since: None };
+                    continue;
+                }
+                let current = matches!(raw.standing, Standing::Ready | Standing::Full);
+                if window_length(pool, i).is_none() || !current {
+                    seen.absent_since = None;
+                    continue;
+                }
+                let since = *seen.absent_since.get_or_insert(look.at);
+                if raw.standing == Standing::Ready && look.at - since >= HOUR {
+                    seen.last = None;
+                } else if seen.last.and_then(|w| w.resets_at).is_some_and(|r| r <= look.at) {
+                    a.windows[i] = Some(Window { used: 0.0, resets_at: None });
+                } else {
+                    unknown.insert(raw.key.clone());
+                }
+            }
+        }
+        out
+    });
+    (settled.collect(), unknown)
 }
 
 // ── The pace of use ─────────────────────────────────────────────────────────
@@ -307,16 +375,33 @@ impl Forecast {
 
 const STEPS: usize = (HORIZON_MS / STEP_MS) as usize;
 
-/// Which steps of the day find an account free when the pool goes on at `pace`. `resets` collects
-/// the reset times passed on the way.
-fn play(pool: PoolKind, look: &PoolReading, pace: Pace, resets: &mut Vec<i64>) -> Vec<bool> {
+/// What one step of the day finds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Found {
+    Free,
+    /// No account is known to be free, but one may be.
+    Unsure,
+    Stuck,
+}
+
+/// What each step of the day finds when the pool goes on at `pace`. `unknown`: accounts with a
+/// window nobody knows ([`settle`]). `resets` collects the reset times passed on the way.
+fn play(
+    pool: PoolKind,
+    look: &PoolReading,
+    unknown: &HashSet<String>,
+    pace: Pace,
+    resets: &mut Vec<i64>,
+) -> Vec<Found> {
+    let unmeasured = look.accounts.iter().any(|a| matches!(a.standing, Standing::Unmeasured | Standing::Held));
+    let open = |a: &AccountReading| a.windows.iter().flatten().all(|w| w.used < look.threshold);
     let mut accounts: Vec<AccountReading> = look
         .accounts
         .iter()
         .filter(|a| matches!(a.standing, Standing::Ready | Standing::Full))
         .cloned()
         .collect();
-    let mut free = Vec::with_capacity(STEPS);
+    let mut found = Vec::with_capacity(STEPS);
     for step in 0..STEPS {
         let t = look.at + step as i64 * STEP_MS;
         for w in accounts.iter_mut().flat_map(|a| a.windows.iter_mut().flatten()) {
@@ -330,14 +415,19 @@ fn play(pool: PoolKind, look: &PoolReading, pace: Pace, resets: &mut Vec<i64>) -
             let reset = |i: usize| a.windows[i].and_then(|w| w.resets_at).unwrap_or(i64::MAX);
             (a.priority.unwrap_or(i64::MAX), reset(1), reset(0))
         };
+        let maybe = accounts.iter().any(|a| if open(a) { unknown.contains(&a.key) } else { !stops_when_full(pool) });
         let next = accounts
             .iter_mut()
-            .filter(|a| a.windows.iter().flatten().all(|w| w.used < look.threshold))
+            .filter(|a| open(a) && !unknown.contains(&a.key))
             .min_by(|a, b| {
                 let used = |a: &AccountReading| a.windows[0].map_or(0.0, |w| w.used);
                 order(a).cmp(&order(b)).then(used(a).total_cmp(&used(b)))
             });
-        free.push(next.is_some());
+        found.push(match next {
+            Some(_) => Found::Free,
+            None if unmeasured || maybe => Found::Unsure,
+            None => Found::Stuck,
+        });
         for (i, w) in next.into_iter().flat_map(|a| a.windows.iter_mut().enumerate()) {
             if let Some(w) = w.as_mut().filter(|_| pace[i] > 0.0) {
                 w.used += pace[i] * STEP_MS as f64;
@@ -345,28 +435,31 @@ fn play(pool: PoolKind, look: &PoolReading, pace: Pace, resets: &mut Vec<i64>) -
             }
         }
     }
-    free
+    found
 }
 
-/// `history` ends with the look to forecast from.
+/// `history` ends with the look to forecast from. A pool without an account that is turned on has
+/// no forecast (no spans).
 pub fn forecast(pool: PoolKind, history: &[PoolReading]) -> Forecast {
-    let Some(look) = history.last().filter(|l| !l.accounts.is_empty()) else {
+    let Some(at) = history.last().filter(|l| l.accounts.iter().any(|a| a.standing != Standing::Off)) else {
         return Forecast::default();
     };
-    let recent = history.partition_point(|l| l.at < look.at - HORIZON_MS - PACE_SPAN_MS);
-    let paces = Record::of(&history[recent..]).paces(look.at);
+    let recent = history.partition_point(|l| l.at < at.at - HORIZON_MS - PACE_SPAN_MS);
+    let (history, unknown) = settle(pool, &history[recent..]);
+    let look = &history[history.len() - 1];
+    let paces = Record::of(&history).paces(look.at);
     let (usual, busy) = paces.unwrap_or_default();
     let mut resets = Vec::new();
-    let usual = play(pool, look, usual, &mut resets);
-    let busy = play(pool, look, busy, &mut Vec::new());
+    let usual = play(pool, look, &unknown, usual, &mut resets);
+    let busy = play(pool, look, &unknown, busy, &mut Vec::new());
     let mut spans: Vec<Span> = Vec::new();
     for step in 0..STEPS {
         let outlook = match (usual[step], busy[step]) {
-            (true, _) if paces.is_none() => Outlook::Unknown,
-            (true, true) => Outlook::Available,
-            (true, false) => Outlook::Tight,
-            (false, _) if look.unsure() => Outlook::Unknown,
-            (false, _) => Outlook::Stopped,
+            (Found::Free, _) if paces.is_none() => Outlook::Unknown,
+            (Found::Free, Found::Free) => Outlook::Available,
+            (Found::Free, _) => Outlook::Tight,
+            (Found::Unsure, _) => Outlook::Unknown,
+            (Found::Stuck, _) => Outlook::Stopped,
         };
         let mut from = look.at + step as i64 * STEP_MS;
         match spans.last_mut() {
@@ -448,19 +541,21 @@ pub struct Told {
 impl Told {
     fn next(&mut self, look: &PoolReading, forecast: &Forecast) -> Option<Notice> {
         let now = look.at;
-        // Nobody watched for long: what was true then is no news now.
-        if now - self.seen_at > PACE_SPAN_MS {
-            *self = Self::default();
+        let serving = look.serving()?;
+        // Nobody watched for long. A stop that has not reached its end yet is still the same one;
+        // otherwise what was true then is no news now.
+        let long_ago = now - std::mem::replace(&mut self.seen_at, now) > PACE_SPAN_MS;
+        let over = self.stop_until.is_none_or(|end| end <= now) || (serving && self.stopped);
+        if long_ago && over {
+            *self = Self { seen_at: now, ..Self::default() };
         }
-        self.seen_at = now;
         let stop = forecast.stop();
-        let until = |resumes_at: Option<i64>| Some(resumes_at.unwrap_or(now + HORIZON_MS));
-        match look.serving()? {
+        match serving {
             false => {
                 let told = std::mem::replace(&mut self.stopped, true) || self.stop_until.is_some();
-                let resumes_at = stop.and_then(|(_, end)| end);
-                self.stop_until = self.stop_until.or(until(resumes_at));
-                (!told).then_some(Notice::Stopped { resumes_at })
+                // Signed out or out of credit: it lasts until the pool serves again.
+                self.stop_until = Some(look.frees_at().unwrap_or(i64::MAX));
+                (!told).then_some(Notice::Stopped { resumes_at: stop.and_then(|(_, end)| end) })
             }
             true if std::mem::take(&mut self.stopped) => {
                 self.stop_until = None;
@@ -472,7 +567,7 @@ impl Told {
                 if self.stop_until.is_some() {
                     return None;
                 }
-                self.stop_until = until(resumes_at);
+                self.stop_until = Some(resumes_at.or(look.reset_after_the_day()).unwrap_or(now + HORIZON_MS));
                 Some(Notice::StopsSoon { at, resumes_at })
             }
         }

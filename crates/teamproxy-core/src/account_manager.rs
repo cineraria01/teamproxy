@@ -636,6 +636,9 @@ struct ModelFailure {
     model: String,
     /// The model the last such caller asked for; not `model` when that was tried as its fallback.
     requested: String,
+    /// `requested` had a configured fallback already, and the caller still got the refusal (a Codex
+    /// 400 is never replayed): that fallback is no repair.
+    despite_fallback: bool,
     count: u64,
     last_at: i64,
 }
@@ -649,7 +652,7 @@ struct ModelLog {
 }
 
 impl ModelLog {
-    fn note_failure(&mut self, model: &str, requested: &str, now: i64) {
+    fn note_failure(&mut self, model: &str, requested: &str, despite_fallback: bool, now: i64) {
         if !is_model_name(model) || !is_model_name(requested) {
             return;
         }
@@ -660,6 +663,7 @@ impl ModelLog {
         self.failures.push(ModelFailure {
             model: model.to_string(),
             requested: requested.to_string(),
+            despite_fallback,
             count,
             last_at: now,
         });
@@ -681,12 +685,17 @@ impl ModelLog {
     }
 
     /// The `modelFailures` status rows, latest first. A model is left out once `fallbacks` lead
-    /// away from it; one that failed as another's fallback, once they no longer lead to it.
+    /// away from it, unless it was refused with those in place; one that failed as another's
+    /// fallback, once they no longer lead to it.
     fn status(&self, fallbacks: Option<&HashMap<String, Vec<String>>>, now: i64) -> Vec<Value> {
         let still_failing = |f: &&ModelFailure| {
             let next = AccountManager::resolve_model_fallbacks(fallbacks, &f.requested);
             f.last_at > now - MODEL_FAILURE_TTL_MS
-                && if f.requested == f.model { next.is_empty() } else { next.contains(&f.model) }
+                && if f.requested == f.model {
+                    next.is_empty() || f.despite_fallback
+                } else {
+                    next.contains(&f.model)
+                }
         };
         self.failures
             .iter()
@@ -2449,7 +2458,9 @@ impl AccountManager {
     /// answer went back to the caller, who had asked for `requested` (another name when `model`
     /// was tried as its fallback). Account state is [`Self::mark_model_unsupported`]'s.
     pub fn note_model_failure(&self, model: &str, requested: &str) {
-        self.lock_state().model_log.note_failure(model, requested, now_ms());
+        let mut st = self.lock_state();
+        let led_on = !Self::resolve_model_fallbacks(st.model_fallbacks.as_ref(), requested).is_empty();
+        st.model_log.note_failure(model, requested, led_on, now_ms());
     }
 
     /// `model` served a caller's model request.
@@ -9600,21 +9611,21 @@ mod tests {
         let now = now_ms();
         let token = format!("sk-ant-oat01-{}", "a".repeat(40));
         for text in ["", "두 낱말", "a b", "claude\nopus", "claude-{x}", &"x".repeat(129), &token] {
-            log.note_failure(text, text, now);
-            log.note_failure("claude-opus-4-9", text, now);
+            log.note_failure(text, text, false, now);
+            log.note_failure("claude-opus-4-9", text, false, now);
             log.note_served(text);
         }
         assert!(log.failures.is_empty() && log.served.is_empty());
 
-        log.note_failure("claude-old-1", "claude-old-1", now - MODEL_FAILURE_TTL_MS);
-        log.note_failure("claude-new-1", "claude-new-1", now - MODEL_FAILURE_TTL_MS + 1);
+        log.note_failure("claude-old-1", "claude-old-1", false, now - MODEL_FAILURE_TTL_MS);
+        log.note_failure("claude-new-1", "claude-new-1", false, now - MODEL_FAILURE_TTL_MS + 1);
         let rows = log.status(None, now);
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0]["model"], "claude-new-1");
         assert_eq!(rows[0]["lastAt"], iso_from_ms(now - MODEL_FAILURE_TTL_MS + 1));
 
         for i in 0..MODELS_SERVED_MAX + 5 {
-            log.note_failure(&format!("x/f-{i}"), &format!("x/f-{i}"), now);
+            log.note_failure(&format!("x/f-{i}"), &format!("x/f-{i}"), false, now);
             log.note_served(&format!("y/s-{i}"));
         }
         assert_eq!((log.failures.len(), log.served.len()), (MODEL_FAILURES_MAX, MODELS_SERVED_MAX));

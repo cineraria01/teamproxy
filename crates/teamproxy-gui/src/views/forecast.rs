@@ -20,7 +20,7 @@ pub fn headline(ui: &OutlookUi, pools: &[PoolOverview], now: i64) -> Option<(Str
     let running: Vec<(PoolKind, &Forecast)> = pools
         .iter()
         .filter(|o| o.running && o.total > 0)
-        .filter_map(|o| Some((o.pool, ui.forecasts.get(&o.pool)?)))
+        .filter_map(|o| Some((o.pool, ui.forecasts.get(&o.pool).filter(|f| !f.spans.is_empty())?)))
         .collect();
     if let Some((pool, at, end)) = outlook::first_stop(ui) {
         let title = if at <= now {
@@ -65,6 +65,9 @@ fn caption(ov: &PoolOverview, forecast: Option<&Forecast>, now: i64) -> (String,
     if ov.total == 0 {
         return calm("계정을 추가하면 예측합니다");
     }
+    if f.spans.is_empty() {
+        return calm("켜진 계정이 없습니다");
+    }
     if let Some((at, end)) = f.stop() {
         let end = match end {
             Some(end) => format!("{}에 풀림", clock(end, now)),
@@ -78,8 +81,12 @@ fn caption(ov: &PoolOverview, forecast: Option<&Forecast>, now: i64) -> (String,
         (Some(_), _) if ov.pool == PoolKind::Gateway => calm("쓴 만큼 내는 방식이라 한도 시각이 없음"),
         (Some(_), _) if ov.pool == PoolKind::Grok => calm("공급자가 한도 시각을 알려 주지 않음"),
         (Some(_), _) if f.learning => calm("모름 · 사용 속도를 재는 중"),
+        (Some(from), _) if ov.pool == PoolKind::Cursor && from <= now => calm("모름 · 포함된 사용량을 다 썼거나 기록이 없음"),
+        (Some(from), _) if ov.pool == PoolKind::Cursor => {
+            (format!("{}쯤 포함된 사용량을 다 씀 · 그 뒤는 모름", about(from, now)), false)
+        }
         (Some(from), _) if from <= now => calm("모름 · 한도 기록이 없거나 오래됨"),
-        (Some(from), _) => (format!("{}부터는 모름 · 오래된 한도 기록이 있음", about(from, now)), false),
+        (Some(from), _) => (format!("{}부터는 모름 · 한도를 모르는 계정이 있음", about(from, now)), false),
         (None, Some(from)) if from <= now => calm("바쁘게 쓰면 빠듯함"),
         (None, Some(from)) => (format!("바쁘게 쓰면 {}부터 빠듯함", about(from, now)), false),
         (None, None) => calm("넉넉함"),
@@ -166,7 +173,7 @@ fn score_text(state: &AppState) -> String {
     let share = s.right * 100 / s.checked;
     let stops = match s.stops {
         0 => "그동안 멈춘 때는 없었습니다.".to_string(),
-        n => format!("실제로 멈춰 있던 {n}번 중 {}번을 미리 표시했습니다.", s.stops_seen),
+        n => format!("멈춰 있을 때 확인한 {n}번 중 {}번은 미리 표시한 때였습니다.", s.stops_seen),
     };
     format!("지난 7일 예측을 {}번 확인해 {share}%가 맞았습니다. {stops}", s.checked)
 }
@@ -280,6 +287,26 @@ mod tests {
         let half_known = [(PoolKind::Codex, plenty), (PoolKind::Agy, day(&[(Unknown, 24)]))];
         assert_eq!(said(&half_known), None);
         assert_eq!(said(&[]), None);
+    }
+
+    /// A pool whose accounts are all turned off, fed the way the app feeds it, beside a real stop.
+    #[test]
+    fn a_pool_turned_off_never_hides_a_real_stop() {
+        use teamproxy_core::forecast::PoolReading;
+        let mut st = state(&[(PoolKind::Anthropic, Forecast::default()), (PoolKind::Codex, Forecast::default())]);
+        for (i, state, usable, reset) in [(0, "off", false, 48), (1, "limit", false, 2)] {
+            let reset = chrono::DateTime::from_timestamp_millis(NOW + reset * HOUR).unwrap().to_rfc3339();
+            let status = serde_json::json!({ "accounts": [{ "id": "a", "state": state, "usable": usable,
+                "enabled": state != "off", "weekly": { "pct": 99, "resetsAt": reset } }] });
+            st.overviews[i].reading = Some(PoolReading::from_status(st.overviews[i].pool, &status, 0.99, NOW));
+            st.outlook.observe(&st.overviews[i]);
+        }
+        let end = clock(NOW + 2 * HOUR, NOW);
+        assert_eq!(outlook::tray_line(&st.outlook, NOW), format!("Codex 멈춤 · {end}에 풀림"));
+        let (title, note) = headline(&st.outlook, &st.overviews, NOW).unwrap();
+        assert_eq!((title.as_str(), note), ("Codex가 멈췄습니다", format!("{end}에 다시 풀립니다.")));
+        let off = caption(&st.overviews[0], st.outlook.forecasts.get(&PoolKind::Anthropic), NOW);
+        assert_eq!(off.0, "켜진 계정이 없습니다");
     }
 
     #[test]

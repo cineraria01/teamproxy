@@ -165,7 +165,10 @@ pub fn tray_line(ui: &OutlookUi, now: i64) -> String {
         }
         Some((pool, at, _)) if at <= now => format!("{} 멈춤", pool_display_label(pool)),
         Some((pool, at, _)) => format!("{} · {}쯤 멈출 듯", pool_display_label(pool), about(at, now)),
-        None if ui.forecasts.is_empty() || ui.forecasts.values().any(|f| f.has(Outlook::Unknown)) => {
+        // A pool whose accounts are all turned off has no spans and is no pool to speak of.
+        None if ui.forecasts.values().all(|f| f.spans.is_empty())
+            || ui.forecasts.values().any(|f| f.has(Outlook::Unknown)) =>
+        {
             "앞으로 24시간: 보이는 멈춤 없음 · 모르는 풀 있음".to_string()
         }
         None => "앞으로 24시간: 보이는 멈춤 없음".to_string(),
@@ -248,11 +251,19 @@ fn model_trouble(pool: PoolKind, failure: &Value, now: i64, remote: bool) -> Opt
         .map(|t| format!("마지막은 {}, ", clock(t.timestamp_millis(), now)))
         .unwrap_or_default();
     let what = format!("{at}「{model}」 모델을 쓸 수 없습니다. 이름이 바뀌었거나 이 구독에 없는 모델입니다.");
-    let (more, button, fix) = match text("suggested").filter(|_| !remote) {
-        Some(new) => (
+    // Codex answers the first request of every account with the refusal itself, fallback or not:
+    // there, and on another computer's pool, only the program that asks can take the new name.
+    let here = pool != PoolKind::Codex && !remote;
+    let (more, button, fix) = match text("suggested") {
+        Some(new) if here => (
             format!(" 같은 계열에서 지금 되는 모델은 「{new}」입니다."),
             "새 이름으로 바꾸기",
             Fix::RenameModel(model, new.to_string()),
+        ),
+        Some(new) => (
+            format!(" 쓰는 프로그램에서 지금 되는 「{new}」로 바꿔 주세요."),
+            "새 이름 복사",
+            Fix::CopyModel(new.to_string()),
         ),
         None => (" 쓰는 프로그램에서 모델을 다시 골라 주세요.".to_string(), "모델 이름 복사", Fix::CopyModel(model)),
     };
@@ -343,7 +354,10 @@ mod tests {
         assert_eq!(renamed.fix, Fix::RenameModel("m-1".into(), "m-2".into()));
         assert_eq!(gone.fix, Fix::CopyModel("x-1".into()), "no made-up new name");
         let remote = troubles_from_status(PoolKind::Anthropic, &status, now, true);
-        assert_eq!(remote[1].fix, Fix::CopyModel("m-1".into()), "another computer's settings");
+        assert_eq!(remote[1].fix, Fix::CopyModel("m-2".into()), "another computer's settings");
+        // Codex refuses again whatever the settings say: no button that would only claim to help.
+        let codex = troubles_from_status(PoolKind::Codex, &status, now, false);
+        assert_eq!((codex[1].button, &codex[1].fix), ("새 이름 복사", &Fix::CopyModel("m-2".into())));
         assert!(troubles_from_status(PoolKind::Codex, &json!({}), now, false).is_empty(), "older server");
     }
 }

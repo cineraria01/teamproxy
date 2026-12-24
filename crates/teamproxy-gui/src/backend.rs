@@ -7289,6 +7289,68 @@ mod tests {
         );
     }
 
+    /// The real account manager's own answers right after a 5h reset, and past Cursor's included use.
+    #[tokio::test]
+    async fn real_status_answers_after_a_reset_or_past_the_included_use_are_not_misread() {
+        use teamproxy_core::account_manager::AccountManager;
+        use teamproxy_core::forecast::{forecast, ForecastBook, Outlook};
+        let read = |am: &AccountManager, pool, at| {
+            let status = teamproxy_server::remote::build_teamproxy_status(
+                &am.get_status(true), pool, "test", Value::Null, Value::Null, 0,
+            );
+            (PoolReading::from_status(pool, &status, 0.99, at), status)
+        };
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.accounts = vec![test_oauth_account("a", true)];
+        let am = AccountManager::from_config(&cfg);
+        let id = am.list_poll_targets()[0].id;
+        let start = now_ms();
+        let mut headers = http::HeaderMap::new();
+        for (name, value) in [
+            ("5h-utilization", "0.99".to_string()),
+            ("5h-reset", (start / 1000 + 2).to_string()),
+            ("7d-utilization", "0.10".to_string()),
+            ("7d-reset", (start / 1000 + 5 * 86_400).to_string()),
+        ] {
+            let name = format!("anthropic-ratelimit-unified-{name}");
+            headers.insert(http::HeaderName::try_from(name).unwrap(), value.parse().unwrap());
+        }
+        am.update_quota(id, &headers, Some(200));
+        let (full, _) = read(&am, PoolKind::Anthropic, start);
+        assert_eq!(full.serving(), Some(false));
+        teamproxy_testkit::wait_until("the 5h window to start over", || {
+            read(&am, PoolKind::Anthropic, 0).1["accounts"][0]["session"].is_null()
+        })
+        .await;
+        let (free, status) = read(&am, PoolKind::Anthropic, now_ms());
+        assert_eq!(status["accounts"][0]["fiveHourWindow"], json!(false), "what the server says then");
+        // Three hours of filling that window came before.
+        let mut history: Vec<PoolReading> = (0..36)
+            .map(|i| {
+                let mut look = full.clone();
+                look.at = start - (36 - i) * 300_000;
+                look.accounts[0].standing = teamproxy_core::forecast::Standing::Ready;
+                look.accounts[0].windows[0].as_mut().unwrap().used = i as f64 * 0.0275;
+                look
+            })
+            .collect();
+        history.extend([full, free]);
+        let f = forecast(PoolKind::Anthropic, &history);
+        assert!(f.now() == Outlook::Available && f.stop().is_some(), "{f:?}");
+
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Cursor);
+        cfg.accounts = vec![test_oauth_account("c", true)];
+        let am = AccountManager::from_config(&cfg);
+        let id = am.list_poll_targets()[0].id;
+        let usage = serde_json::from_value(json!({ "utilization": 1.0, "cycleEnd": start + 9 * 86_400_000 }));
+        am.update_cursor_usage(id, usage.unwrap());
+        let (look, status) = read(&am, PoolKind::Cursor, start);
+        assert_eq!(status["accounts"][0]["usable"], json!(true));
+        assert_eq!(status["accounts"][0]["session"]["pct"], json!(100));
+        let (f, notice) = ForecastBook::default().observe(PoolKind::Cursor, look);
+        assert!(f.now() == Outlook::Unknown && !f.has(Outlook::Stopped) && notice.is_none(), "{f:?} {notice:?}");
+    }
+
     /// A control action (`account_use`) sends the key only to a proven server.
     #[tokio::test]
     async fn account_use_control_sends_key_only_after_proof() {

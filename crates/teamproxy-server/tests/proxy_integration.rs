@@ -6414,5 +6414,15 @@ async fn status_lists_a_codex_model_refused_for_chatgpt_logins() {
     );
 
     proxy.shutdown(Duration::from_secs(2)).await;
+
+    // A fallback does not keep the refusal from the caller (a POST is never replayed): the row stays.
+    let mut cfg = pool_config(PoolKind::Codex, format!("http://127.0.0.1:{}", up.port), &["c1", "c2"], &tmp);
+    cfg.model_fallbacks = Some([("gpt-5.6-nova".to_string(), vec!["gpt-5.7-nova".to_string()])].into());
+    let client = control_client(&cfg);
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    assert_eq!(ask_model(&proxy, "/v1/responses", "gpt-5.6-nova").await, StatusCode::BAD_REQUEST);
+    assert_eq!(model_failures(&proxy, &client).await, vec![("gpt-5.6-nova".to_string(), 1, Value::Null)]);
+
+    proxy.shutdown(Duration::from_secs(2)).await;
     up.handle.abort();
 }

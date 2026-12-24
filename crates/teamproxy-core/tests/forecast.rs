@@ -216,7 +216,8 @@ fn a_warning_that_wavers_is_not_repeated_and_old_news_is_not_told() {
     // The pace drops and picks up again: the forecast stop moves out of the half hour and back in.
     let wavering = [0.90, 0.93, 0.931, 0.931, 0.931, 0.95, 0.96, 0.965, 0.97, 0.975, 0.98];
     let more = wavering.iter().enumerate().map(|(i, used)| {
-        look(T0 + (i as i64 + 1) * STEP_MS, vec![account("a", Standing::Ready, [window(*used, reset), None])])
+        let weekly = window(0.1, T0 + 5 * DAY);
+        look(T0 + (i as i64 + 1) * STEP_MS, vec![account("a", Standing::Ready, [window(*used, reset), weekly])])
     });
     let warned = told(&mut book, more);
     assert_eq!(warned.len(), 1, "{warned:?}");
@@ -226,6 +227,91 @@ fn a_warning_that_wavers_is_not_repeated_and_old_news_is_not_told() {
     assert!(told(&mut book, [full]).is_empty(), "the warning already said it");
     let later = look(T0 + 2 * DAY, vec![account("a", Standing::Ready, [window(0.1, T0 + 2 * DAY + HOUR), None])]);
     assert!(told(&mut book, [later]).is_empty());
+}
+
+/// A weekly limit that ends in three days, on a computer that is off ten hours every night.
+#[test]
+fn a_stop_still_going_on_is_not_told_again_after_a_night() {
+    let reset = T0 + 3 * DAY;
+    let day = |d: i64, now: Standing, used: f64, reset: i64| {
+        (0..14 * 12).map(move |i| look(T0 + d * DAY + i * STEP_MS, vec![account("a", now, [None, window(used, reset)])]))
+    };
+    let mut book = ForecastBook::default();
+    let mut all = Vec::new();
+    for d in 0..3 {
+        all.extend(told(&mut book, day(d, Standing::Full, 0.99, reset)));
+    }
+    assert_eq!(all, [(T0, Notice::Stopped { resumes_at: None })]);
+    // Free since the night: old news. The next week's limit is a new stop.
+    let next = reset + 7 * DAY;
+    assert!(told(&mut book, day(3, Standing::Ready, 0.0, next)).is_empty());
+    let again = told(&mut book, day(5, Standing::Full, 0.99, next));
+    assert_eq!(again, [(T0 + 5 * DAY, Notice::Stopped { resumes_at: None })]);
+
+    // Warned in the evening, stopped by the morning: still the one that was announced.
+    let mut book = ForecastBook::default();
+    let evening = (0..=30).map(|i| {
+        let used = 0.958 + i as f64 / 1_000.0;
+        look(T0 + i * STEP_MS, vec![account("a", Standing::Ready, [None, window(used, reset)])])
+    });
+    let warned = told(&mut book, evening);
+    assert!(matches!(warned[..], [(_, Notice::StopsSoon { resumes_at: None, .. })]), "{warned:?}");
+    assert_eq!(told(&mut book, day(1, Standing::Full, 0.99, reset)), []);
+}
+
+/// The server drops a window at its reset until the provider reports the next one.
+#[test]
+fn a_window_that_just_started_over_is_not_a_login_without_one() {
+    let reset = T0 - 10 * 60_000;
+    let mut history = climbing(0.0, 0.33, 3, reset);
+    for l in &mut history {
+        if l.at >= reset {
+            l.accounts[0].windows[0] = None;
+        }
+    }
+    let f = forecast(PoolKind::Anthropic, &history);
+    let (at, _) = f.stop().unwrap_or_else(|| panic!("a third an hour fills the next one too: {f:?}"));
+    assert!((2 * HOUR..4 * HOUR).contains(&(at - T0)), "{}", (at - T0) / 60_000);
+
+    // Without a look at the window before, nobody knows; an hour of readings without it settles it.
+    let without = |minutes: i64| -> Vec<PoolReading> {
+        let looks = history.iter().filter(|l| l.at >= T0 - minutes * 60_000).cloned();
+        looks.map(|mut l| {
+            l.accounts[0].windows[0] = None;
+            l
+        })
+        .collect()
+    };
+    assert_eq!(outlooks(&forecast(PoolKind::Anthropic, &without(50))), [Outlook::Unknown]);
+    assert_eq!(outlooks(&forecast(PoolKind::Anthropic, &without(60))), [Outlook::Available]);
+}
+
+#[test]
+fn accounts_turned_off_or_used_past_their_share_are_not_a_stop() {
+    let off = account("a", Standing::Off, [None, window(1.0, T0 + DAY)]);
+    assert!(forecast(PoolKind::Anthropic, &[look(T0, vec![off])]).spans.is_empty());
+
+    // Cursor goes on past the included use: before that it is fine, after it nobody knows.
+    let end = "2027-02-20T00:00:00.000Z";
+    let status = |pct: i64| {
+        json!({ "accounts": [{ "id": "c", "state": "ready", "usable": true, "session": { "pct": pct, "resetsAt": end } }] })
+    };
+    let mut book = ForecastBook::default();
+    let mut last = Forecast::default();
+    for i in 0..=36 {
+        let pct = (82 + i / 2).min(100);
+        let (f, notice) = book.observe(PoolKind::Cursor, PoolReading::from_status(PoolKind::Cursor, &status(pct), 0.99, T0 + i * STEP_MS));
+        assert!(notice.is_none() && !f.has(Outlook::Stopped), "{i}: {notice:?} {f:?}");
+        if i == 24 {
+            assert_eq!(f.now(), Outlook::Available);
+            assert!(f.has(Outlook::Unknown));
+        }
+        last = f;
+    }
+    assert_eq!(outlooks(&last), [Outlook::Unknown]);
+    // The same reading of an account the server calls usable is no stop in any pool.
+    let claude = PoolReading::from_status(PoolKind::Anthropic, &status(100), 0.99, T0);
+    assert_eq!(claude.accounts[0].standing, Standing::Unmeasured);
 }
 
 #[test]
