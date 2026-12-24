@@ -1106,17 +1106,41 @@ mod tests {
         assert!(shown.iter().all(|(t, _)| t != "중지됨"), "side panel");
         // Its accounts are unknown, not zero, and starting the server would not pick one.
         (st.detail.usable, st.detail.total) = (0, 0);
-        for remote in [None, Some("https://host.example".to_string())] {
-            if remote.is_some() {
+        for (remote, state, hint) in [
+            (false, "설정 파일 오류", "설정 파일을 고치면 저절로 다시 읽습니다"),
+            (true, "원격 연결 끊김", "원격 서버가 답하면 다시 보입니다"),
+        ] {
+            if remote {
                 st.detail.config_error = None;
+                st.detail.remote.client_url = Some("https://host.example".to_string());
+                let ov = st.overviews.iter_mut().find(|o| o.pool == PoolKind::Agy).unwrap();
+                ov.config_error = None;
+                ov.usage.source = crate::backend::UsageSource::RemoteOffline;
             }
-            st.detail.remote.client_url = remote;
             let shown = texts(&mut ui, &st);
             let panel = |want: &str| shown.iter().any(|(t, b)| t == want && beside(main, b));
-            assert!(panel("알 수 없음") && !panel("0 / 0개"));
-            assert!(!panel("서버를 시작하면 계정을 자동으로 고릅니다"));
+            for want in [state, hint, "알 수 없음"] {
+                assert!(panel(want), "{want}");
+            }
+            for wrong in ["중지됨", "0 / 0개", "아직 없음", "서버를 시작하면 계정을 자동으로 고릅니다"] {
+                assert!(!panel(wrong), "{state}: {wrong}");
+            }
+            assert_eq!(usage::pool_row_state(&st.overviews[2]), usage::PoolRowState::Unknown);
         }
-        assert_eq!(usage::pool_row_state(&st.overviews[2]), usage::PoolRowState::Unknown);
+    }
+
+    /// The accounts a pool's file names are known before its server is asked; which of them is in
+    /// use is not.
+    #[test]
+    fn a_pool_not_asked_yet_shows_its_saved_accounts_but_none_in_use() {
+        let mut st = agy_state();
+        st.detail.running = false;
+        let mut ui = RootUi::default();
+        let main = find_main_scroll(&ui.probe_scrollables(agy_root(&st, None))).bounds;
+        let shown = texts(&mut ui, &st);
+        let panel = |want: &str| shown.iter().any(|(t, b)| t == want && beside(main, b));
+        assert!(panel("확인 중") && panel("6 / 8개") && panel("—"));
+        assert!(!panel("아직 없음"));
     }
 
     /// A server still running over a config that no longer reads has accounts nobody can see, not

@@ -216,9 +216,11 @@ where
     };
     let manual = d.manual_account.is_some();
     let in_use = d.manual_account.as_deref().or(d.active_account.as_deref());
+    // Saved accounts are known before the server is asked; the one in use is not.
+    let unasked = unseen.is_some() || condition == PoolCondition::Checking;
     let mut current = column![
         small("쓰는 계정".to_string(), p.text_muted),
-        text(in_use.unwrap_or(if unseen.is_some() { "—" } else { "아직 없음" }))
+        text(in_use.unwrap_or(if unasked { "—" } else { "아직 없음" }))
             .size(theme::HEADING)
             .font(theme::strong())
             .color(p.text)
