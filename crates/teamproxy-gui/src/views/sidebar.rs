@@ -5,6 +5,7 @@
 use crate::backend::{pool_display_label, PoolOverview, APP_VERSION};
 use crate::state::{pending_upgrade_notice, AppState, Message, NavTab};
 use crate::theme::{self, UiRenderer};
+use crate::views::dashboard::{pool_condition, PoolCondition};
 use crate::views::usage::{pool_row_state, truncate_chars, PoolRowState};
 use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, row, rule, scrollable, space, stack, text, toggler};
@@ -20,6 +21,9 @@ pub const SIDEBAR_SCROLL_ID: iced::widget::Id = iced::widget::Id::new("teamproxy
 pub(crate) const CONFIG_ERROR_LABEL: &str = "설정 파일 오류";
 /// State of a pool used from another computer that does not answer.
 pub(crate) const REMOTE_OFFLINE_LABEL: &str = "원격 연결 끊김";
+/// State, and account count, of a pool not asked yet.
+pub(crate) const CHECKING_LABEL: &str = "확인 중";
+pub(crate) const CHECKING_HINT: &str = "서버가 실행 중인지 확인하고 있습니다";
 /// The panel's update line keeps to two lines, so a long failure cannot push the chosen pool out
 /// of view; the install tab shows the whole text.
 const UPDATE_LINE_CHARS: usize = 40;
@@ -89,16 +93,26 @@ where
     .into()
 }
 
+/// The chosen pool as the pool list has it: its row and this panel never disagree about what the
+/// pool is doing.
+fn chosen_overview(state: &AppState) -> Option<&PoolOverview> {
+    state.overviews.iter().find(|o| o.pool == state.selected_pool)
+}
+
+pub(crate) fn chosen_condition(state: &AppState) -> PoolCondition {
+    chosen_overview(state).map_or(PoolCondition::Checking, pool_condition)
+}
+
 /// The chosen pool's server state in words, and the colour that goes with it.
 fn server_state(state: &AppState) -> (&'static str, Color) {
     let p = theme::palette(state.theme_mode);
-    let d = &state.detail;
-    match (d.running, state.is_remote_client()) {
-        (true, true) => ("원격 연결됨", p.success),
-        (true, false) => ("실행 중", p.success),
-        (false, _) if d.config_error.is_some() => (CONFIG_ERROR_LABEL, p.warning),
-        (false, true) => (REMOTE_OFFLINE_LABEL, p.text_muted),
-        (false, false) => ("중지됨", p.text_muted),
+    match chosen_condition(state) {
+        PoolCondition::Running if state.is_remote_client() => ("원격 연결됨", p.success),
+        PoolCondition::Running => ("실행 중", p.success),
+        PoolCondition::ConfigError => (CONFIG_ERROR_LABEL, p.warning),
+        PoolCondition::RemoteOffline => (REMOTE_OFFLINE_LABEL, p.text_muted),
+        PoolCondition::Checking => (CHECKING_LABEL, p.text_muted),
+        PoolCondition::Stopped => ("중지됨", p.text_muted),
     }
 }
 
@@ -140,6 +154,8 @@ where
     let p = theme::palette(mode);
     let d = &state.detail;
     let remote = state.is_remote_client();
+    let condition = chosen_condition(state);
+    let running = condition == PoolCondition::Running;
     let idle = state.busy_action.is_none();
     let small = |s: String, color| {
         text(s).size(theme::SMALL).color(color).wrapping(Wrapping::WordOrGlyph)
@@ -165,7 +181,7 @@ where
         small(pool_service_caption(d.pool).to_string(), p.text_muted),
     ]
     .spacing(4);
-    let place = match (remote, d.pid.filter(|_| d.running)) {
+    let place = match (remote, d.pid.filter(|_| running)) {
         (true, _) => None,
         (false, Some(pid)) => Some(format!("포트 {} · PID {pid}", d.port)),
         (false, None) => Some(format!("포트 {}", d.port)),
@@ -179,12 +195,12 @@ where
             head = head.push(small(format!("이 컴퓨터의 서버도 포트 {}에서 실행 중", d.port), p.text_dim));
         }
     }
-    if let Some(notice) = pending_upgrade_notice(d.running, d.pending_upgrade.as_deref()) {
+    if let Some(notice) = pending_upgrade_notice(running, d.pending_upgrade.as_deref()) {
         head = head.push(small(notice, p.warning));
     }
 
     // A pool used from another computer still has its own server here to start and stop.
-    let servers = match (remote, d.running, d.local_running) {
+    let servers = match (remote, running, d.local_running) {
         (true, _, true) => row![action("로컬 재시작", Message::RestartServer), stop("로컬 중지")],
         (true, _, false) => row![action("로컬 서버 시작", Message::StartServer)],
         (false, true, _) => row![action("재시작", Message::RestartServer), stop("중지")],
@@ -192,22 +208,29 @@ where
     }
     .spacing(8);
 
+    // An account list not read yet, or that cannot be read, is not an empty one.
+    let unseen = match chosen_overview(state).map_or(PoolRowState::Loading, pool_row_state) {
+        PoolRowState::Loading if d.total == 0 => Some(CHECKING_LABEL),
+        PoolRowState::Unknown if d.total == 0 => Some("알 수 없음"),
+        _ => None,
+    };
     let manual = d.manual_account.is_some();
     let in_use = d.manual_account.as_deref().or(d.active_account.as_deref());
     let mut current = column![
         small("쓰는 계정".to_string(), p.text_muted),
-        text(in_use.unwrap_or("아직 없음"))
+        text(in_use.unwrap_or(if unseen.is_some() { "—" } else { "아직 없음" }))
             .size(theme::HEADING)
             .font(theme::strong())
             .color(p.text)
             .wrapping(Wrapping::WordOrGlyph),
         small(
-            match (manual, d.running) {
-                (true, _) => "직접 골라 고정했습니다",
-                (false, true) => "자동으로 골라 씁니다",
-                (false, false) if d.config_error.is_some() => "설정 파일을 고치면 저절로 다시 읽습니다",
-                (false, false) if remote => "원격 서버가 답하면 다시 보입니다",
-                (false, false) => "서버를 시작하면 계정을 자동으로 고릅니다",
+            match condition {
+                _ if manual => "직접 골라 고정했습니다",
+                PoolCondition::Running => "자동으로 골라 씁니다",
+                PoolCondition::ConfigError => "설정 파일을 고치면 저절로 다시 읽습니다",
+                PoolCondition::RemoteOffline => "원격 서버가 답하면 다시 보입니다",
+                PoolCondition::Checking => CHECKING_HINT,
+                PoolCondition::Stopped => "서버를 시작하면 계정을 자동으로 고릅니다",
             }
             .to_string(),
             p.text_dim,
@@ -221,9 +244,7 @@ where
     let fact = |name: &'static str, value: String| {
         row![small(name.to_string(), p.text_muted), space::horizontal(), small(value, p.text)].spacing(12)
     };
-    // An unreadable config or a silent remote leaves the account list unknown, not empty.
-    let unseen = !d.running && d.total == 0 && (d.config_error.is_some() || remote);
-    let usable = if unseen { "알 수 없음".to_string() } else { format!("{} / {}개", d.usable, d.total) };
+    let usable = unseen.map_or_else(|| format!("{} / {}개", d.usable, d.total), str::to_string);
     let mut facts = column![
         fact("쓸 수 있는 계정", usable),
         fact("처리 중인 요청", format!("{}건", d.total_active_requests)),
@@ -237,7 +258,7 @@ where
         ),
     ]
     .spacing(4);
-    if d.running {
+    if running {
         facts = facts.push(fact("터미널에서 쓰기", format!("{} run", d.pool.cli_name())));
     }
     if let Some(at) = chrono::DateTime::from_timestamp_millis(d.last_updated_ms) {
@@ -382,7 +403,7 @@ where
 /// has an unknown account list: never 「계정 없음」.
 pub(crate) fn account_count_text(ov: &PoolOverview) -> String {
     match (ov.total, pool_row_state(ov)) {
-        (0, PoolRowState::Loading) => "확인 중".to_string(),
+        (0, PoolRowState::Loading) => CHECKING_LABEL.to_string(),
         (0, PoolRowState::Unknown) => "계정 수를 알 수 없음".to_string(),
         (0, _) => "계정 없음".to_string(),
         (total, _) if ov.usable == total => format!("계정 {total}개"),

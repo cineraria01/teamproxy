@@ -14,7 +14,10 @@ use crate::state::{
 use crate::theme::{self, AppThemeMode, UiRenderer};
 use crate::views::ime_input::ime_input;
 use crate::views::install::cli_install_controls;
-use crate::views::sidebar::{account_count_text, CONFIG_ERROR_LABEL, REMOTE_OFFLINE_LABEL};
+use crate::views::sidebar::{
+    account_count_text, chosen_condition, CHECKING_HINT, CHECKING_LABEL, CONFIG_ERROR_LABEL,
+    REMOTE_OFFLINE_LABEL,
+};
 use crate::views::usage::{
     empty_accounts_message, fmt_compact, fmt_last_used, pool_row_state, source_label,
     tokens_unreported_total, PoolRowState,
@@ -158,10 +161,10 @@ fn headline(pools: &[PoolOverview]) -> Headline {
     }
 }
 
-/// What a pool is doing: the one rule for the page's first line and the pool rows. Only a pool
-/// known to be off is `Stopped`.
+/// What a pool is doing: the one rule for the page's first line, the pool rows and the side panel.
+/// Only a pool known to be off is `Stopped`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PoolCondition {
+pub(crate) enum PoolCondition {
     Running,
     Stopped,
     ConfigError,
@@ -171,7 +174,7 @@ enum PoolCondition {
     Checking,
 }
 
-fn pool_condition(ov: &PoolOverview) -> PoolCondition {
+pub(crate) fn pool_condition(ov: &PoolOverview) -> PoolCondition {
     if ov.running {
         PoolCondition::Running
     } else if ov.config_error.is_some() {
@@ -212,7 +215,7 @@ where
             PoolCondition::Running => ("실행 중".to_string(), p.success),
             PoolCondition::ConfigError => (CONFIG_ERROR_LABEL.to_string(), p.warning),
             PoolCondition::RemoteOffline => (REMOTE_OFFLINE_LABEL.to_string(), p.text_muted),
-            PoolCondition::Checking => ("확인 중".to_string(), p.text_muted),
+            PoolCondition::Checking => (CHECKING_LABEL.to_string(), p.text_muted),
             PoolCondition::Stopped => (format!("중지됨 · 포트 {}", ov.port), p.text_muted),
         };
         let dot = container(space()).width(7).height(7).style(theme::dot_style(color));
@@ -284,6 +287,9 @@ where
             "설정 파일을 고치면 이 화면이 저절로 다시 읽습니다. 파일은 건드리지 않았습니다.",
         ))
         .into();
+    }
+    if d.accounts.is_empty() && chosen_condition(state) == PoolCondition::Checking {
+        return boxed(notice(empty_accounts_message(Some(UsageSource::Pending)), CHECKING_HINT)).into();
     }
     if d.accounts.is_empty() {
         let (hint, label, action) = empty_pool_action(d.pool, remote);

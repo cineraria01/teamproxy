@@ -1119,6 +1119,60 @@ mod tests {
         assert_eq!(usage::pool_row_state(&st.overviews[2]), usage::PoolRowState::Unknown);
     }
 
+    /// A server still running over a config that no longer reads has accounts nobody can see, not
+    /// none: the pool list and the side panel say the same.
+    #[test]
+    fn a_running_pool_with_an_unreadable_config_has_unknown_accounts_on_both_sides() {
+        let mut st = agy_state();
+        let why = Some("설정 파일을 읽지 못했습니다(/x/teamagy.json): line 3".to_string());
+        st.detail.accounts.clear();
+        (st.detail.usable, st.detail.total) = (0, 0);
+        st.detail.config_error = why.clone();
+        let ov = st.overviews.iter_mut().find(|o| o.pool == PoolKind::Agy).unwrap();
+        (ov.running, ov.usable, ov.total, ov.config_error) = (true, 0, 0, why);
+        ov.usage.source = crate::backend::UsageSource::ConfigUnreadable;
+
+        let mut ui = RootUi::default();
+        let main = find_main_scroll(&ui.probe_scrollables(agy_root(&st, None))).bounds;
+        let shown = texts(&mut ui, &st);
+        let on = |side: bool, want: &str| shown.iter().any(|(t, b)| t == want && beside(main, b) == side);
+        assert!(on(false, "실행 중") && on(true, "실행 중"));
+        assert!(on(false, "계정 수를 알 수 없음") && on(true, "알 수 없음"));
+        assert!(!on(true, "0 / 0개") && !on(true, "아직 없음"));
+    }
+
+    /// Right after the start nothing was asked yet: no part of the window calls a pool stopped or
+    /// empty, whichever pool is chosen; the first answer then does.
+    #[test]
+    fn a_pool_not_asked_yet_is_being_checked_everywhere() {
+        let mut st = AppState::initial();
+        let mut ui = RootUi::default();
+        let main = find_main_scroll(&ui.probe_scrollables(agy_root(&st, None))).bounds;
+        let claims = [
+            "중지됨",
+            "0 / 0개",
+            "아직 없음",
+            "서버를 시작하면 계정을 자동으로 고릅니다",
+            "첫 계정을 연결하세요",
+        ];
+        for pool in [PoolKind::Anthropic, PoolKind::Codex] {
+            let _ = st.update(Message::SelectPool(pool));
+            let shown = texts(&mut ui, &st);
+            let checking = shown.iter().filter(|(t, b)| t == "확인 중" && beside(main, b)).count();
+            assert_eq!(checking, 2, "{pool:?}: server state and account count");
+            for claim in claims {
+                assert!(shown.iter().all(|(t, _)| t != claim), "{pool:?}: {claim}");
+            }
+        }
+
+        let ov = st.overviews.iter_mut().find(|o| o.pool == PoolKind::Codex).unwrap();
+        ov.usage.source = crate::backend::UsageSource::NoSaved;
+        let shown = texts(&mut ui, &st);
+        for claim in claims {
+            assert!(shown.iter().any(|(t, _)| t == claim), "{claim}");
+        }
+    }
+
     #[test]
     fn pending_upgrade_notice_shows_on_a_running_pool_row_and_the_side_panel_only() {
         let mut st = agy_state();

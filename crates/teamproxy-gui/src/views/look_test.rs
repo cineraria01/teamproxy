@@ -296,6 +296,8 @@ fn screens() -> Vec<(&'static str, AppState)> {
     calm.outlook = Default::default();
     calm.overviews.iter_mut().for_each(|o| o.troubles.clear());
     out.push(("no-forecast-yet", calm));
+    // The very first moment: no pool has been asked yet.
+    out.push(("just-started", AppState::initial()));
     let mut byok = on(NavTab::Byok);
     byok.detail.byok.enabled = true;
     byok.detail.byok.has_key = true;
@@ -312,6 +314,9 @@ fn screens() -> Vec<(&'static str, AppState)> {
     let mut empty = on(NavTab::Dashboard);
     empty.detail.accounts.clear();
     (empty.detail.running, empty.detail.usable, empty.detail.total) = (false, 0, 0);
+    let ov = &mut empty.overviews[1];
+    (ov.running, ov.usable, ov.total) = (false, 0, 0);
+    ov.usage = crate::backend::PoolUsageSummary { source: UsageSource::NoSaved, ..Default::default() };
     empty.busy_action = Some("서버 시작 중...".to_string());
     empty.push_toast("저장했습니다", false);
     empty.self_update.stage = teamproxy_core::updater::UpdateStage::Ready { version: "9.9.9".to_string() };
@@ -333,6 +338,13 @@ fn screens() -> Vec<(&'static str, AppState)> {
         kind: teamproxy_core::updater::UpdateFailureKind::Network,
         message: "긴 실패 까닭 ".repeat(40),
     };
+    // The same file breaking under a server that keeps running.
+    let mut still_up = on(NavTab::Dashboard);
+    still_up.overviews[1] = broken.overviews[1].clone();
+    still_up.overviews[1].running = true;
+    still_up.detail = broken.detail.clone();
+    still_up.detail.running = true;
+    out.push(("unreadable-config-running", still_up));
     out.push(("unreadable-config", broken));
     let mut agy = on(NavTab::Dashboard);
     agy.selected_pool = PoolKind::Agy;
@@ -384,7 +396,7 @@ fn every_screen_keeps_the_token_sizes_contrast_and_one_filled_button() {
                 }
             }
             // Sharing already on, a removal to confirm, a config to repair: no filled button.
-            let none = matches!(name, "remote-on" | "confirm" | "unreadable-config");
+            let none = matches!(name, "remote-on" | "confirm" | "unreadable-config" | "unreadable-config-running");
             let expected = usize::from(!none);
             let filled = filled_buttons(&r, mode);
             if filled != expected {
