@@ -1,0 +1,24 @@
+{
+  "provider": "codex",
+  "proxy": {
+    "port": 53833,
+    "apiKey": "tc-example-0123456789abcdef0123"
+  },
+  "upstream": "https://chatgpt.com/backend-api/codex",
+  "accounts": [
+    {
+      "id": "acc_72cd5587bb4d1eca",
+      "name": "codex-1",
+      "type": "oauth",
+      "provider": "codex",
+      "accountUuid": "example-workspace-1",
+      "accountId": "example-workspace-1",
+      "accessToken": "example-access-1",
+      "refreshToken": "example-refresh-1",
+      "subscriptionCancellation": {
+        "status": "scheduled",
+        "recordedAt": "2026-12-25T06:33:18.293Z"
+      }
+    }
+  ]
+}

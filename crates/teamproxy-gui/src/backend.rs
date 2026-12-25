@@ -9821,6 +9821,62 @@ mod tests {
         assert_eq!(serde_json::from_str::<GuiPreferences>(&text).unwrap(), full);
     }
 
+    /// Files 2.0.47 left behind (`tests/fixtures/v2.0.47`: the pool and BYOK files were written by
+    /// its CLI from made-up accounts, the app's own by hand after its `GuiPreferences`).
+    #[test]
+    fn files_written_by_2_0_47_open_unchanged() {
+        use teamproxy_core::account_manager::AccountManager;
+        use teamproxy_core::byok::{load_shared_byok_config, save_shared_byok_config_atomic};
+        let dir = unique_temp_dir("saved-by-2-0-47");
+        let _guard = TempDirGuard(dir.clone());
+        let json = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+        let on_disk = |path: &Path| json(&std::fs::read_to_string(path).unwrap());
+        let place = |name: &str, text: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+
+        let claude = include_str!("../tests/fixtures/v2.0.47/teamclaude.json");
+        let codex = include_str!("../tests/fixtures/v2.0.47/teamcodex.json");
+        let gateway = include_str!("../tests/fixtures/v2.0.47/teamgateway.json");
+        for (pool, text, accounts) in [
+            (PoolKind::Anthropic, claude, json!([["계정 1", true], ["계정 2", false]])),
+            (PoolKind::Codex, codex, json!([["codex-1", true]])),
+            (PoolKind::Gateway, gateway, json!([["키 1", true]])),
+        ] {
+            let path = place(&format!("{}.json", pool.cli_name()), text);
+            let cfg = load_config(&path).unwrap().unwrap();
+            assert_eq!(cfg.pool_kind(), pool);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{pool:?}: opening rewrites nothing");
+            let status = AccountManager::from_config(&cfg).get_status(true);
+            let listed = status["accounts"].as_array().unwrap().iter();
+            let listed: Vec<Value> = listed.map(|a| json!([a["name"], a["enabled"]])).collect();
+            assert_eq!(json!(listed), accounts, "{pool:?}");
+            teamproxy_core::config::save_config_atomic(&path, &cfg).unwrap();
+            assert_eq!(on_disk(&path), json(text), "{pool:?}: saving loses and adds nothing");
+        }
+
+        let text = include_str!("../tests/fixtures/v2.0.47/teamproxy-byok.json");
+        let path = place("teamproxy-byok.json", text);
+        let byok = load_shared_byok_config(&path).unwrap().unwrap();
+        assert!(byok.has_valid_key() && byok.has_basic_auth());
+        save_shared_byok_config_atomic(&path, &byok).unwrap();
+        assert_eq!(on_disk(&path), json(text));
+
+        // The app's settings gain the two notice switches, on until turned off; the rest stays.
+        let text = include_str!("../tests/fixtures/v2.0.47/teamproxy-gui.json");
+        let path = place("teamproxy-gui.json", text);
+        let prefs = read_stored_gui_preferences(&path);
+        assert!(prefs.always_on && !prefs.auto_update);
+        assert!(prefs.notify_before_stop && prefs.notify_on_resume);
+        modify_gui_preferences_at(&path, |p| p.notify_on_resume = false).unwrap();
+        let mut expected = json(text);
+        expected["notifyBeforeStop"] = json!(true);
+        expected["notifyOnResume"] = json!(false);
+        assert_eq!(on_disk(&path), expected);
+    }
+
     #[test]
     fn first_gui_launch_only_without_gui_prefs_and_pool_configs() {
         let empty = unique_temp_dir("first-launch-empty");

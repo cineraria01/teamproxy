@@ -1,0 +1,9 @@
+{
+  "enabled": true,
+  "apiKey": "byok-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "username": "example",
+  "passwordHash": "pbkdf2-sha256$100000$0123456789abcdef0123456789abcdef$0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "prefix": "/byok",
+  "minUsableAccounts": 1,
+  "maxConcurrent": 2
+}
