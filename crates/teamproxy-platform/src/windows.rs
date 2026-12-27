@@ -1083,6 +1083,10 @@ pub fn restart_legacy_services(_pool: &str) -> Result<Vec<crate::LegacyService>>
     Ok(Vec::new())
 }
 
+/// No locked-in task runs here yet.
+pub(crate) const DEVELOPER_TOOL_DIRS: &[&str] = &[];
+pub(crate) const DEVELOPER_BIN_DIRS: &[&str] = &[];
+
 pub fn default_codex_bin_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
     let triple = if cfg!(target_arch = "aarch64") {
@@ -1253,6 +1257,23 @@ pub(crate) fn kill_process_tree(pid: u32) {
         .status();
 }
 
+/// Windows half of `crate::kill_task_processes`: the process tree of `root_pid`, and whether that
+/// process still runs. No task is started here, so nothing is looked for by its marker.
+pub(crate) fn kill_task_processes(root_pid: Option<u32>, _marker: (&str, &str)) -> usize {
+    let Some(pid) = root_pid.filter(|&pid| pid > 1 && pid != std::process::id()) else {
+        return 0;
+    };
+    kill_process_tree(pid);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while is_process_alive(pid) {
+        if std::time::Instant::now() >= deadline {
+            return 1;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    0
+}
+
 /// Kill the installer's whole process tree (`taskkill /T /F`), then make sure the interpreter
 /// itself is gone within [`crate::INSTALLER_KILL_GRACE`]. A leader that already exited has no
 /// tree left to walk. The caller reaps it.
@@ -1363,6 +1384,45 @@ pub(crate) fn open_for_read_nofollow(path: &Path) -> std::io::Result<Option<fs::
         return fs::File::open(path).map(Some);
     }
     Ok(Some(file))
+}
+
+/// Nothing that writes below a folder runs on Windows: no sandbox a task could work in passes its
+/// check there.
+fn writing_beneath_is_unsupported<T>() -> std::io::Result<T> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "not available on Windows"))
+}
+
+pub(crate) fn replace_beneath(_root: &Path, _rel: &[&str], _content: &[u8], _executable: bool) -> std::io::Result<()> {
+    writing_beneath_is_unsupported()
+}
+
+pub(crate) fn create_beneath(
+    _root: &Path,
+    _rel: &[&str],
+    _content: &[u8],
+    _executable: bool,
+) -> std::io::Result<Vec<String>> {
+    writing_beneath_is_unsupported()
+}
+
+pub(crate) fn remove_beneath(_root: &Path, _rel: &[&str]) -> std::io::Result<()> {
+    writing_beneath_is_unsupported()
+}
+
+pub(crate) fn remove_empty_dir_beneath(_root: &Path, _rel: &[&str]) -> std::io::Result<()> {
+    writing_beneath_is_unsupported()
+}
+
+pub(crate) fn is_executable(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+pub(crate) fn has_other_names(_meta: &fs::Metadata) -> bool {
+    true
+}
+
+pub(crate) fn available_disk_bytes(_path: &Path) -> Option<u64> {
+    None
 }
 
 /// Windows half of `crate::open_regular_beneath`: opens the path without following a link at its

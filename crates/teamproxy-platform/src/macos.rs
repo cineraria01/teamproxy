@@ -8,6 +8,7 @@ use crate::launchd::{
     plan_stop_legacy, plist_definition, plist_env_value, pool_for_service_label, render_plist, restarted_labels, step_label, step_labels,
     xml_escape, ExistingServiceSnapshot, LaunchctlEntry, LaunchctlStep, RetirePlan, RunningJob,
 };
+use crate::unix_tasks::ProcessRow;
 use crate::{ProcessIdentity, ServiceConfig, ServiceDefinition, ServiceStatus};
 use anyhow::{anyhow, Context, Result};
 use std::fs::{self, OpenOptions};
@@ -17,6 +18,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub(crate) use crate::unix_files::{
+    available_disk_bytes, create_beneath, has_other_names, is_executable, open_beneath_nofollow, remove_beneath,
+    remove_empty_dir_beneath, replace_beneath,
+};
+pub(crate) use crate::unix_tasks::kill_task_processes;
 
 pub const PLATFORM_NAME: &str = "macos";
 
@@ -788,6 +795,32 @@ fn process_ppid(pid: u32) -> Option<u32> {
     String::from_utf8_lossy(&out.stdout).trim().parse::<u32>().ok()
 }
 
+/// What `/bin/ps` prints. It also fails, without a word, when every process asked about is gone.
+fn ps_text(args: &[&str]) -> Option<String> {
+    let out = Command::new("/bin/ps").args(args).stdin(Stdio::null()).output().ok()?;
+    if !out.status.success() && !out.stderr.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Every process there is. `None` when the list cannot be read.
+pub(crate) fn process_table() -> Option<Vec<ProcessRow>> {
+    // SAFETY: geteuid(2) takes nothing and cannot fail.
+    let user = unsafe { libc::geteuid() };
+    let text = ps_text(&["-ax", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "uid=", "-o", "stat="])?;
+    crate::unix_tasks::parse_ps_table(&text, user)
+}
+
+/// Which of `pids` were started with `key=value` in their environment (or were given it as an
+/// argument: `ps` shows both in one line).
+pub(crate) fn marked_processes(pids: &[u32], key: &str, value: &str) -> Option<Vec<u32>> {
+    crate::unix_tasks::find_marked(pids, key, value, &mut |pids| {
+        let list = pids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        ps_text(&["eww", "-o", "command=", "-p", &list])
+    })
+}
+
 pub fn service_runs_process(_label: &str, _pid: u32) -> Option<bool> {
     None
 }
@@ -1046,6 +1079,27 @@ pub fn default_agy_bin_candidates() -> Vec<PathBuf> {
     out.push(home_dir().join(".local").join("bin").join("agy"));
     out
 }
+
+pub(crate) const DEVELOPER_TOOL_DIRS: &[&str] = &[
+    "~/.cargo",
+    "~/.rustup",
+    "~/.codex/packages/standalone",
+    "~/.nvm/versions",
+    "~/.volta/bin",
+    "~/.volta/tools",
+    "/opt/homebrew/bin",
+    "/opt/homebrew/lib",
+    "/opt/homebrew/opt",
+    "/opt/homebrew/Cellar",
+    "/usr/local/bin",
+    "/usr/local/lib",
+    "/usr/local/opt",
+    "/usr/local/Cellar",
+    "/Library/Developer/CommandLineTools",
+    "/Applications/Xcode.app",
+];
+pub(crate) const DEVELOPER_BIN_DIRS: &[&str] =
+    &["~/.cargo/bin", "~/.volta/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 
 pub fn default_codex_bin_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -1338,59 +1392,7 @@ pub(crate) fn open_for_read_nofollow(path: &Path) -> std::io::Result<Option<fs::
 }
 
 /// How a directory on the way to a file is opened.
-const DIR_WALK_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY;
-
-/// Unix half of `crate::open_regular_beneath`: every directory from `/` down is opened relative to
-/// the one before it and never through a link, so nothing can be swapped in between a check and
-/// this open.
-pub(crate) fn open_beneath_nofollow(root: &Path, rel: &[&str]) -> std::io::Result<Option<fs::File>> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Component;
-
-    fn open_at(dir: Option<&OwnedFd>, name: &std::ffi::OsStr, flags: libc::c_int) -> std::io::Result<OwnedFd> {
-        let name = std::ffi::CString::new(name.as_bytes())?;
-        let at = dir.map_or(libc::AT_FDCWD, |d| d.as_raw_fd());
-        // SAFETY: `name` is a NUL-terminated string that outlives the call and `at` is an open
-        // directory (or AT_FDCWD); a non-negative result is a descriptor only this owns.
-        unsafe {
-            let fd = libc::openat(at, name.as_ptr(), flags | libc::O_NOFOLLOW | libc::O_CLOEXEC);
-            if fd < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(OwnedFd::from_raw_fd(fd))
-        }
-    }
-
-    let Some((leaf, parents)) = rel.split_last() else {
-        return Ok(None);
-    };
-    let mut names = Vec::new();
-    let mut absolute = false;
-    for part in root.components() {
-        match part {
-            Component::RootDir => absolute = true,
-            Component::Normal(name) => names.push(name),
-            _ => return Ok(None),
-        }
-    }
-    if !absolute {
-        return Ok(None);
-    }
-    names.extend(parents.iter().map(std::ffi::OsStr::new));
-    let walk = || {
-        let mut dir = open_at(None, std::ffi::OsStr::new("/"), DIR_WALK_FLAGS)?;
-        for name in names {
-            dir = open_at(Some(&dir), name, DIR_WALK_FLAGS)?;
-        }
-        open_at(Some(&dir), std::ffi::OsStr::new(leaf), libc::O_RDONLY | libc::O_NONBLOCK)
-    };
-    match walk() {
-        Ok(fd) => Ok(Some(fs::File::from(fd))),
-        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => Ok(None),
-        Err(e) => Err(e),
-    }
-}
+pub(crate) const DIR_WALK_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY;
 
 pub(crate) struct SignalWatcher {
     sigint: Option<tokio::signal::unix::Signal>,

@@ -24,6 +24,11 @@ mod notify;
 // Only macOS installs an app bundle; the order it is swapped in is tested on every Unix.
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod app_bundle;
+// What Linux and macOS do the same way; each `imp` names it as its own.
+#[cfg(unix)]
+mod unix_files;
+#[cfg(unix)]
+mod unix_tasks;
 
 /// Configuration for installing or managing a pool background service.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1479,6 +1484,23 @@ pub fn kill_process_tree(pid: u32) {
     imp::kill_process_tree(pid);
 }
 
+/// Force-terminate everything one task started and return how many of its processes still run
+/// (0 = all gone; a process list that cannot be read counts as one). The task's processes are
+///
+/// - `root_pid`, started with [`configure_isolated_process_group`], and its process group;
+/// - all its descendants, also in a session or group of their own;
+/// - every process of this user whose environment variable `marker.0` was exactly `marker.1` when it
+///   started — a value only this task has, which finds what a parent left behind when it ended —
+///   with its descendants and group. An empty name or value finds nothing.
+///
+/// This process, what it runs under and its own group are never touched. The caller makes sure that
+/// `root_pid` is still the process it started ([`process_started_as`]) and passes `None` otherwise.
+/// Blocks for up to about 3 seconds: call it off the async threads. On Windows only the process tree
+/// of `root_pid` is ended, and only that process is counted.
+pub fn kill_task_processes(root_pid: Option<u32>, marker: (&str, &str)) -> usize {
+    imp::kill_task_processes(root_pid, marker)
+}
+
 /// The file an atomic write to `path` must replace: `path` itself, or the file a symlink there
 /// leads to, so a config linked into a dotfiles folder stays linked and its original is the one
 /// updated. A link that leads nowhere (broken, circular) is an error.
@@ -1733,6 +1755,19 @@ pub fn default_cursor_auth_file() -> PathBuf {
 /// Return the platform-specific default agy binary candidates.
 pub fn default_agy_bin_candidates() -> Vec<PathBuf> {
     imp::default_agy_bin_candidates()
+}
+
+/// Folders with compilers and other development tools on this computer (`~/…` or absolute; only
+/// those that exist): what a locked-in task may read besides its own files. Only programs and
+/// what they come with belong here, never a folder with settings, data or logins.
+pub fn developer_tool_dirs() -> Vec<String> {
+    let there = |dir: &&&str| expand_tilde(dir).exists();
+    imp::DEVELOPER_TOOL_DIRS.iter().filter(there).map(|dir| dir.to_string()).collect()
+}
+
+/// The folders among those tools whose programs are run by name (only those that exist).
+pub fn developer_bin_dirs() -> Vec<PathBuf> {
+    imp::DEVELOPER_BIN_DIRS.iter().map(|dir| expand_tilde(dir)).filter(|dir| dir.is_dir()).collect()
 }
 
 /// Return the platform-specific default codex binary candidates.
@@ -3274,13 +3309,74 @@ pub fn open_for_read_nofollow(path: &Path) -> std::io::Result<Option<std::fs::Fi
 /// file or directory swapped for a link after an earlier check is never read through.
 /// `Ok(None)` = there is a link on the way, or it is not a regular file.
 pub fn open_regular_beneath(root: &Path, rel: &[&str]) -> std::io::Result<Option<std::fs::File>> {
-    if rel.iter().any(|name| name.is_empty() || matches!(*name, "." | "..") || name.contains('/')) {
+    if !are_plain_names(rel) {
         return Ok(None);
     }
     match imp::open_beneath_nofollow(root, rel)? {
         Some(file) if file.metadata()?.is_file() => Ok(Some(file)),
         _ => Ok(None),
     }
+}
+
+/// Whether `rel` is one plain name per element, and at least one: the one rule for every path below
+/// a folder that is opened or written.
+fn are_plain_names(rel: &[&str]) -> bool {
+    !rel.is_empty()
+        && rel.iter().all(|name| !name.is_empty() && !matches!(*name, "." | "..") && !name.contains(['/', '\\', '\0']))
+}
+
+/// Put `content` in the place of the regular file `rel` inside `root`, in one step and committed to
+/// the disk: whoever opens it sees the old file or the whole new one. Its permissions stay, except
+/// the execute bits when it was not `executable` as asked (given only to who may read it);
+/// set-user/group-ID bits are dropped.
+///
+/// `root`, `rel` and links are held to the rule of [`open_regular_beneath`]; whatever breaks it — a
+/// link anywhere, a name that is not plain, something else than a regular file in the place — is an
+/// `InvalidInput` error and nothing is written. An error after the file was put in place (its folder
+/// could not be committed) leaves the new content there. Always `Unsupported` on Windows.
+pub fn replace_beneath(root: &Path, rel: &[&str], content: &[u8], executable: bool) -> std::io::Result<()> {
+    imp::replace_beneath(root, rel, content, executable)
+}
+
+/// Create the file `rel` inside `root` with `content`, committed to the disk, with the permissions
+/// any new file gets (0666, or 0777 when `executable`, less the umask). Whatever is in the place
+/// already, a dangling link included, is never overwritten: `AlreadyExists`. Missing folders on the
+/// way are made and returned as `a`, `a/b` (outermost first), to take them away again with
+/// [`remove_empty_dir_beneath`]. An error leaves neither the file nor a folder made for it.
+///
+/// Links and names as in [`replace_beneath`]. The file system must know hard links. Always
+/// `Unsupported` on Windows.
+pub fn create_beneath(root: &Path, rel: &[&str], content: &[u8], executable: bool) -> std::io::Result<Vec<String>> {
+    imp::create_beneath(root, rel, content, executable)
+}
+
+/// Remove the regular file `rel` inside `root`. Links and names as in [`replace_beneath`]. Always
+/// `Unsupported` on Windows.
+pub fn remove_beneath(root: &Path, rel: &[&str]) -> std::io::Result<()> {
+    imp::remove_beneath(root, rel)
+}
+
+/// Remove the folder `rel` inside `root`; one that still holds something stays and is an error.
+/// Links and names as in [`replace_beneath`]. Always `Unsupported` on Windows.
+pub fn remove_empty_dir_beneath(root: &Path, rel: &[&str]) -> std::io::Result<()> {
+    imp::remove_empty_dir_beneath(root, rel)
+}
+
+/// Whether a file is a program to its owner (the bit git keeps); always `false` on Windows.
+pub fn is_executable(meta: &std::fs::Metadata) -> bool {
+    imp::is_executable(meta)
+}
+
+/// Whether a file has another name somewhere (a hard link): what is read here may be a file from
+/// elsewhere. Always `true` on Windows, where it is not looked up.
+pub fn has_other_names(meta: &std::fs::Metadata) -> bool {
+    imp::has_other_names(meta)
+}
+
+/// Bytes this user can still write on the file system that holds `path`. `None` when that cannot be
+/// told — always on Windows — which a caller must not take for enough.
+pub fn available_disk_bytes(path: &Path) -> Option<u64> {
+    imp::available_disk_bytes(path)
 }
 
 /// Try to take the exclusive OS lock on the private lock file `path` (created owner-only when

@@ -1,5 +1,6 @@
 #![cfg(target_os = "linux")]
 
+use crate::unix_tasks::ProcessRow;
 use crate::{ProcessIdentity, ServiceConfig, ServiceDefinition, ServiceStatus};
 use anyhow::{anyhow, Context, Result};
 use std::fs::{self, OpenOptions};
@@ -9,6 +10,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+pub(crate) use crate::unix_files::{
+    available_disk_bytes, create_beneath, has_other_names, is_executable, open_beneath_nofollow, remove_beneath,
+    remove_empty_dir_beneath, replace_beneath,
+};
+pub(crate) use crate::unix_tasks::kill_task_processes;
 
 pub const PLATFORM_NAME: &str = "linux";
 
@@ -737,11 +744,57 @@ pub fn process_env_values(pid: u32, keys: &[&str]) -> Vec<(String, String)> {
     crate::parse_proc_environ_values(&bytes, keys)
 }
 
-fn process_ppid(pid: u32) -> Option<u32> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+/// `/proc/<pid>/stat`; the command name in it need not be valid text.
+fn proc_stat(pid: u32) -> Option<String> {
+    Some(String::from_utf8_lossy(&fs::read(format!("/proc/{pid}/stat")).ok()?).into_owned())
+}
+
+/// The `n`th field after the `)` closing the command name (0 = the state letter).
+fn proc_stat_number(stat: &str, n: usize) -> Option<u32> {
     let close = stat.rfind(')')?;
-    let after = stat.get(close + 2..)?;
-    after.split_whitespace().nth(1)?.parse::<u32>().ok()
+    stat.get(close + 1..)?.split_whitespace().nth(n)?.parse().ok()
+}
+
+fn process_ppid(pid: u32) -> Option<u32> {
+    proc_stat_number(&proc_stat(pid)?, 1)
+}
+
+fn process_row(pid: u32, stat: &str, own_user: bool) -> Option<ProcessRow> {
+    let threads = proc_stat_number(stat, 17)?;
+    Some(ProcessRow {
+        pid,
+        ppid: proc_stat_number(stat, 1)?,
+        pgid: proc_stat_number(stat, 2)?,
+        own_user,
+        // A process whose first thread ended reads as a zombie while its other threads still run.
+        running: threads > 1 || !matches!(proc_stat_state(stat), Some('Z' | 'X')),
+    })
+}
+
+/// Every process there is. `None` when the list cannot be read.
+pub(crate) fn process_table() -> Option<Vec<ProcessRow>> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid(2) takes nothing and cannot fail.
+    let user = unsafe { libc::geteuid() };
+    let mut rows = Vec::new();
+    for entry in fs::read_dir("/proc").ok()? {
+        let entry = entry.ok()?;
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse().ok()) else {
+            continue;
+        };
+        // Gone since the folder was listed: not a process any more.
+        let (Some(stat), Ok(meta)) = (proc_stat(pid), entry.metadata()) else {
+            continue;
+        };
+        rows.push(process_row(pid, &stat, meta.uid() == user)?);
+    }
+    Some(rows)
+}
+
+/// Which of `pids` were started with `key=value` in their environment.
+pub(crate) fn marked_processes(pids: &[u32], key: &str, value: &str) -> Option<Vec<u32>> {
+    let marked = |pid: &u32| process_env_values(*pid, &[key]).iter().any(|(_, live)| live == value);
+    Some(pids.iter().copied().filter(marked).collect())
 }
 
 pub fn service_runs_process(_label: &str, _pid: u32) -> Option<bool> {
@@ -1017,6 +1070,21 @@ pub fn stop_legacy_services(_pool: &str) -> Result<Vec<crate::LegacyService>> {
 pub fn restart_legacy_services(_pool: &str) -> Result<Vec<crate::LegacyService>> {
     Ok(Vec::new())
 }
+
+pub(crate) const DEVELOPER_TOOL_DIRS: &[&str] = &[
+    "~/.cargo",
+    "~/.rustup",
+    "~/.codex/packages/standalone",
+    "~/.nvm/versions",
+    "~/.volta/bin",
+    "~/.volta/tools",
+    "/home/linuxbrew/.linuxbrew/bin",
+    "/home/linuxbrew/.linuxbrew/lib",
+    "/home/linuxbrew/.linuxbrew/opt",
+    "/home/linuxbrew/.linuxbrew/Cellar",
+];
+pub(crate) const DEVELOPER_BIN_DIRS: &[&str] =
+    &["~/.cargo/bin", "~/.volta/bin", "/home/linuxbrew/.linuxbrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
 
 pub fn default_codex_bin_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -1320,59 +1388,7 @@ pub(crate) fn open_for_read_nofollow(path: &Path) -> std::io::Result<Option<fs::
 }
 
 /// `O_PATH`: passing through a directory needs no permission to list it.
-const DIR_WALK_FLAGS: libc::c_int = libc::O_PATH | libc::O_DIRECTORY;
-
-/// Unix half of `crate::open_regular_beneath`: every directory from `/` down is opened relative to
-/// the one before it and never through a link, so nothing can be swapped in between a check and
-/// this open.
-pub(crate) fn open_beneath_nofollow(root: &Path, rel: &[&str]) -> std::io::Result<Option<fs::File>> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Component;
-
-    fn open_at(dir: Option<&OwnedFd>, name: &std::ffi::OsStr, flags: libc::c_int) -> std::io::Result<OwnedFd> {
-        let name = std::ffi::CString::new(name.as_bytes())?;
-        let at = dir.map_or(libc::AT_FDCWD, |d| d.as_raw_fd());
-        // SAFETY: `name` is a NUL-terminated string that outlives the call and `at` is an open
-        // directory (or AT_FDCWD); a non-negative result is a descriptor only this owns.
-        unsafe {
-            let fd = libc::openat(at, name.as_ptr(), flags | libc::O_NOFOLLOW | libc::O_CLOEXEC);
-            if fd < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(OwnedFd::from_raw_fd(fd))
-        }
-    }
-
-    let Some((leaf, parents)) = rel.split_last() else {
-        return Ok(None);
-    };
-    let mut names = Vec::new();
-    let mut absolute = false;
-    for part in root.components() {
-        match part {
-            Component::RootDir => absolute = true,
-            Component::Normal(name) => names.push(name),
-            _ => return Ok(None),
-        }
-    }
-    if !absolute {
-        return Ok(None);
-    }
-    names.extend(parents.iter().map(std::ffi::OsStr::new));
-    let walk = || {
-        let mut dir = open_at(None, std::ffi::OsStr::new("/"), DIR_WALK_FLAGS)?;
-        for name in names {
-            dir = open_at(Some(&dir), name, DIR_WALK_FLAGS)?;
-        }
-        open_at(Some(&dir), std::ffi::OsStr::new(leaf), libc::O_RDONLY | libc::O_NONBLOCK)
-    };
-    match walk() {
-        Ok(fd) => Ok(Some(fs::File::from(fd))),
-        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => Ok(None),
-        Err(e) => Err(e),
-    }
-}
+pub(crate) const DIR_WALK_FLAGS: libc::c_int = libc::O_PATH | libc::O_DIRECTORY;
 
 pub(crate) struct SignalWatcher {
     sigint: Option<tokio::signal::unix::Signal>,
