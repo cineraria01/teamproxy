@@ -1048,12 +1048,18 @@ impl ProxyHandle {
         self.active_requests.load(Ordering::Acquire)
     }
 
-    /// Atomically arm draining for an upgrade only when zero requests are currently in flight.
-    /// If a request raced in before draining became visible, rolls back draining and returns
-    /// `false` so the watcher can return to idle waiting instead of forcing a mid-stream drain.
+    /// Work ChatGPT handed over that runs in this process now, with or without a request in flight.
+    pub fn tasks_at_work(&self) -> usize {
+        self.shared.chatgpt_tools.as_ref().map_or(0, |tools| tools.tasks_at_work())
+    }
+
+    /// Atomically arm draining for an upgrade only when zero requests are currently in flight and
+    /// no handed-over task is at work. If one raced in before draining became visible, rolls back
+    /// draining and returns `false` so the watcher can return to idle waiting instead of forcing a
+    /// mid-stream drain.
     pub fn try_begin_upgrade_drain(&self) -> bool {
         self.draining.store(true, Ordering::SeqCst);
-        if self.active_requests.load(Ordering::SeqCst) == 0 {
+        if self.active_requests.load(Ordering::SeqCst) == 0 && self.tasks_at_work() == 0 {
             true
         } else {
             self.draining.store(false, Ordering::SeqCst);
@@ -1214,8 +1220,6 @@ pub async fn start_proxy_server(
 ) -> Result<ProxyHandle> {
     config.assert_safe_for_server()?;
     let pool = config.pool_kind();
-    let chatgpt_tools =
-        (pool == PoolKind::Codex).then(|| ChatgptTools::new(&config, config_path.as_deref()));
     if config.accounts.is_empty() && config.proxy.allow_no_accounts != Some(true) {
         return Err(anyhow!(
             "No accounts configured. Run `{} login` or set proxy.allowNoAccounts: true.",
@@ -1379,6 +1383,8 @@ pub async fn start_proxy_server(
     // The lane's cursor-agent children dial this pool's own (bound) port.
     let cursor_lane = CursorLaneOptions::from_config(&config, config_path.as_deref(), bound_port)
         .map(CursorLane::new);
+    let chatgpt_tools = (pool == PoolKind::Codex)
+        .then(|| ChatgptTools::new(&config, config_path.as_deref(), bound_port, draining.clone()));
 
     let token_refresh_ms = config.token_refresh_interval_ms.unwrap_or(300_000);
     let shared = Arc::new(ServerShared {

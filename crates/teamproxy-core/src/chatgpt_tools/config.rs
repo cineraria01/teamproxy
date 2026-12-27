@@ -35,6 +35,9 @@ pub struct AllowedFolder {
 pub struct ToolsConfig {
     #[serde(default)]
     pub tools_enabled: bool,
+    /// Whether ChatGPT may also hand over work (`tasks/`). Counts only while the tools are on.
+    #[serde(default)]
+    pub tasks_enabled: bool,
     #[serde(default)]
     pub folders: Vec<AllowedFolder>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -152,6 +155,14 @@ pub fn set_enabled(dir: &Path, enabled: bool) -> Result<ToolsConfig> {
     }
     update(dir, |cfg| {
         cfg.tools_enabled = enabled;
+        Ok(())
+    })
+}
+
+/// Let ChatGPT hand over work, or stop that: a task at work is ended within a second or so.
+pub fn set_tasks_enabled(dir: &Path, enabled: bool) -> Result<ToolsConfig> {
+    update(dir, |cfg| {
+        cfg.tasks_enabled = enabled;
         Ok(())
     })
 }

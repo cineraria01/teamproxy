@@ -142,11 +142,12 @@ teamclaude remote use <https://host.ts.net:8456> --token-file <경로>
 teamclaude statusline
 teamcodex statusline --mcp
 
-# ChatGPT에서 이 컴퓨터의 파일 보기 (기본 꺼짐 · 읽기 전용)
+# ChatGPT에서 이 컴퓨터의 파일 보기 · 일 맡기기 (둘 다 기본 꺼짐)
 teamproxy chatgpt-tools                  # 상태와 다음 할 일
 teamproxy chatgpt-tools setup            # 터널 ID · API 키를 물어 저장
 teamproxy chatgpt-tools folders [add|remove <저장소 폴더>]
 teamproxy chatgpt-tools on / off / pair / reset-owner / log / clear-old-data
+teamproxy chatgpt-tools tasks [on|off|list|show <id>|apply <id>|discard <id>|cancel <id>] [--json]
 
 # Gemini 웹 MCP (기본 미등록)
 teamagy gemini-mcp install     # Antigravity에 등록
@@ -163,7 +164,7 @@ teamagy gemini-mcp relay default on|off|status [--account <계정>] [--model <�
 
 **ChatGPT에서 이 컴퓨터의 파일 보기**
 
-ChatGPT가 허용한 git 저장소의 파일을 찾고 읽습니다. 고치거나 명령을 실행하는 도구는 없습니다. 연결은 OpenAI의 공식 Secure MCP Tunnel로 하고, `teamcodex` 서버 안에서 돕니다(따로 설치할 것 없음, Codex 요청은 늘 그대로 Codex로 갑니다).
+ChatGPT가 허용한 git 저장소의 파일을 찾고 읽습니다. 저장소를 고치는 도구는 없습니다(아래 「일 맡기기」도 사본에서만 일합니다). 연결은 OpenAI의 공식 Secure MCP Tunnel로 하고, `teamcodex` 서버 안에서 돕니다(따로 설치할 것 없음, Codex 요청은 늘 그대로 Codex로 갑니다).
 
 1. [OpenAI 플랫폼](https://platform.openai.com/settings/organization/tunnels)에서 터널을 만들고, 그 터널을 쓸 [API 키](https://platform.openai.com/settings/organization/api-keys)(권한 Tunnels Read + Use)를 만듭니다.
 2. `teamproxy chatgpt-tools setup`에 터널 ID와 API 키를 넣습니다.
@@ -175,6 +176,20 @@ ChatGPT가 허용한 git 저장소의 파일을 찾고 읽습니다. 고치거�
 - **끄기**: `teamproxy chatgpt-tools off` — 다음 호출부터 거절하고 연결을 끊습니다. 계정을 바꾸려면 `reset-owner` 뒤 다시 `pair`.
 - **기록**: `teamproxy chatgpt-tools log` — 시각·도구·프로젝트·경로·허용/거절만 이 컴퓨터에 남깁니다(내용과 검색어는 남기지 않음).
 - 예전 「ChatGPT Dot 연동」은 없어졌습니다. 그때의 대화 기록이 남아 있으면 상태에 크기가 보이고, `clear-old-data`로 지웁니다.
+
+**ChatGPT에서 이 컴퓨터의 Codex에게 일 맡기기**
+
+위의 보기 도구를 연결한 뒤 따로 켭니다. ChatGPT가 허용한 저장소의 일을 맡기면 이 컴퓨터의 Codex가 그 저장소의 **사본**에서 하고, 결과를 원래 폴더에 넣을지는 이 컴퓨터의 사람이 정합니다.
+
+1. `teamproxy chatgpt-tools tasks on`으로 켜고, ChatGPT 설정의 커넥터에서 도구 목록을 새로 고칩니다.
+2. ChatGPT에서 「app 프로젝트의 실패하는 시험을 고쳐 줘」처럼 맡깁니다.
+3. `teamproxy chatgpt-tools tasks`에서 id를 찾아 `tasks show <id>`로 지시문·요약·바뀐 내용을 봅니다.
+4. `tasks apply <id>`로 원래 폴더에 넣거나 `tasks discard <id>`로 버립니다. 도는 작업은 `tasks cancel <id>`로 멈춥니다.
+
+- **안전**: 사본에는 위의 「보이는 것」만 들어가고(비밀 파일 없음) `.codex/`도 빠집니다. Codex는 사본 밖의 사용자 파일을 읽지 못하고(Cargo·Rust·Homebrew·nvm 같은 개발 도구 폴더는 읽기만) 네트워크도 쓰지 못하며, 이 막힘이 실제로 듣는지 작업마다 먼저 검사해 안 들으면 시작하지 않습니다. 한 번에 하나, 최대 60분입니다.
+- **적용**: ChatGPT는 적용할 수 없습니다. 맡긴 뒤에 원래 파일이 바뀌었으면 아무것도 쓰지 않고 그 파일들을 알려 줍니다. git add·커밋·push는 하지 않습니다.
+- **끄기**: `teamproxy chatgpt-tools tasks off` — 도는 작업은 1초쯤 안에 멈춥니다.
+- **한계**: 네트워크가 없어 `127.0.0.1`을 여는 시험은 실패합니다. Windows에서는 먼저 하는 검사에서 거절합니다. 끝난 작업은 30개, 14일까지만 남습니다.
 
 **Gemini 웹 MCP 쓰는 법**
 

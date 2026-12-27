@@ -76,10 +76,16 @@ pub enum Deny {
     Binary,
     Timeout,
     LogFailed,
+    TasksOff,
+    UnknownTask,
+    TaskBusy,
+    DiskLow,
+    ServerStopping,
+    TaskFailed,
 }
 
 impl Deny {
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 30] = [
         Self::Off,
         Self::ConfigUnreadable,
         Self::NoIdentity,
@@ -104,6 +110,12 @@ impl Deny {
         Self::Binary,
         Self::Timeout,
         Self::LogFailed,
+        Self::TasksOff,
+        Self::UnknownTask,
+        Self::TaskBusy,
+        Self::DiskLow,
+        Self::ServerStopping,
+        Self::TaskFailed,
     ];
 
     /// The reason behind a [`Deny::code`] read back from the access log.
@@ -138,6 +150,12 @@ impl Deny {
             Self::Binary => "binary",
             Self::Timeout => "timeout",
             Self::LogFailed => "log_failed",
+            Self::TasksOff => "tasks_off",
+            Self::UnknownTask => "unknown_task",
+            Self::TaskBusy => "task_busy",
+            Self::DiskLow => "disk_low",
+            Self::ServerStopping => "server_stopping",
+            Self::TaskFailed => "task_failed",
         }
     }
 
@@ -168,6 +186,12 @@ impl Deny {
             Self::Binary => "글 파일이 아닙니다.",
             Self::Timeout => "제한 시간 안에 끝내지 못했습니다. 범위를 좁혀 다시 해 보세요.",
             Self::LogFailed => "접근 기록을 남기지 못해 거절했습니다.",
+            Self::TasksOff => "일 맡기기가 꺼져 있습니다. 사용자가 컴퓨터에서 `teamproxy chatgpt-tools tasks on`으로 켜야 합니다.",
+            Self::UnknownTask => "없는 작업입니다. `task_status`를 인자 없이 불러 목록을 확인하세요.",
+            Self::TaskBusy => "다른 작업이 도는 중이라 시작하지 않았습니다. 끝나기를 기다리거나 취소한 뒤 다시 맡기세요.",
+            Self::DiskLow => "컴퓨터의 디스크 여유가 모자라거나 확인되지 않아 시작하지 않았습니다.",
+            Self::ServerStopping => "컴퓨터의 서버가 다시 시작하는 중이라 시작하지 않았습니다. 잠시 뒤 다시 맡기세요.",
+            Self::TaskFailed => "작업을 시작하지 못했습니다. 사용자가 컴퓨터에서 확인해야 합니다.",
         }
     }
 }
@@ -222,6 +246,29 @@ pub fn relative_parts(path: &str) -> Result<Vec<&str>, Deny> {
         return Err(Deny::GitInternal);
     }
     Ok(parts)
+}
+
+/// Characters that show nothing themselves but change how the text around them is read: marks that
+/// reorder it, joiners, tags.
+pub(super) fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}'
+    )
+}
+
+/// May a task add a file at this path? A name that looks like a secret is [`Deny::SecretFile`].
+/// One with invisible characters is refused too: some file systems read `.g<U+200C>it` as `.git`.
+pub fn check_new_file(path: &str) -> Result<(), Deny> {
+    relative_parts(path)?;
+    if path.contains(is_invisible) {
+        return Err(Deny::BadPath);
+    }
+    if is_secret_path(path) {
+        return Err(Deny::SecretFile);
+    }
+    Ok(())
 }
 
 /// Open a file git tracks in the allowed folder `root`, after every rule above. The opened handle
@@ -286,6 +333,15 @@ mod tests {
         ] {
             assert_eq!(relative_parts(path), Err(why), "{path:?}");
         }
+    }
+
+    #[test]
+    fn a_new_file_never_gets_a_secret_or_disguised_name() {
+        assert_eq!(check_new_file("src/새 파일.rs"), Ok(()));
+        assert_eq!(check_new_file("a/.env"), Err(Deny::SecretFile));
+        assert_eq!(check_new_file(".git/hooks/pre-commit"), Err(Deny::GitInternal));
+        assert_eq!(check_new_file(".g\u{200c}it/hooks/pre-commit"), Err(Deny::BadPath));
+        assert_eq!(check_new_file("../x"), Err(Deny::ParentPath));
     }
 
     #[test]

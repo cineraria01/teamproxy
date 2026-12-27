@@ -15,11 +15,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use teamproxy_core::chatgpt_tools::access::Deny;
-use teamproxy_core::chatgpt_tools::mcp::ToolsMcpServer;
+use teamproxy_core::chatgpt_tools::mcp::{Origin, ToolsMcpServer};
+use teamproxy_core::chatgpt_tools::tasks::{self, Runtime, Tasks};
 use teamproxy_core::chatgpt_tools::{audit, config, owner};
 use teamproxy_core::config::{now_ms, AccountConfig, PoolKind, TeamProxyConfig};
 use teamproxy_server::start_proxy_server;
-use teamproxy_testkit::{wait_until_async, within, HANG_GUARD};
+use teamproxy_server::upgrade_watcher::UpgradeHost;
+use teamproxy_testkit::{wait_until, wait_until_async, within, HANG_GUARD};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
@@ -431,26 +433,72 @@ async fn chatgpt_reads_only_what_the_rules_allow_through_the_tunnel() {
     chat.server.stop().await;
 }
 
+/// Handed-over work is quiet for minutes, with no request in flight: the server must not take
+/// that for its chance to hand over to a new version, nor start work once it does.
+#[tokio::test]
+async fn no_upgrade_comes_between_a_task_and_its_end() {
+    if !posix() {
+        return;
+    }
+    let w = world();
+    let fake = w.root.join("fake");
+    let codex = r#"#!/bin/sh
+D=$(dirname "$0")
+case " $* " in *" sandbox "*) while [ "$1" != -- ]; do shift; done; cat "$6"; exit 0 ;; esac
+cat > /dev/null
+mkfifo "$D/gate" && cat "$D/gate"
+echo '{"type":"turn.completed"}'
+"#;
+    write(&fake.join("codex.src"), codex);
+    run("install", &["-m", "755", "codex.src", "codex"], &fake);
+    std::env::set_var("TEAMCODEX_CODEX_BIN", fake.join("codex"));
+
+    let mut chat = FakeTunnel::start().await;
+    set_up(&w.state, &w.repo, chat.server.port).await;
+    config::set_tasks_enabled(&w.state, true).unwrap();
+    owner::open_pairing(&w.state).unwrap();
+    let cfg = codex_config(chat.server.port, &w.state);
+    let proxy = start_proxy_server(cfg, Some(w.root.join("teamcodex.json")), false).await.unwrap();
+    let order = json!({ "project": "app", "instructions": "wait" });
+    let started = chat.allowed("task_start", order.clone()).await;
+    let gate = fake.join("gate");
+    wait_until("the task to be at work", || gate.exists()).await;
+
+    assert_eq!((proxy.active_requests(), UpgradeHost::active(&proxy)), (0, 1));
+    assert!(!UpgradeHost::try_begin_upgrade_drain(&proxy));
+
+    tokio::task::spawn_blocking(move || std::fs::write(gate, "go\n").unwrap()).await.unwrap();
+    let ended = json!({ "task_id": started["task_id"], "wait_seconds": 60 });
+    assert_eq!(chat.allowed("task_status", ended).await["status"], "completed", "{:?}", tasks::list(&w.state));
+    wait_until("the server to be idle", || UpgradeHost::active(&proxy) == 0).await;
+    assert!(UpgradeHost::try_begin_upgrade_drain(&proxy));
+    chat.refused("task_start", order, Deny::ServerStopping).await;
+
+    proxy.shutdown(HANG_GUARD).await;
+    chat.server.stop().await;
+}
+
 /// The gate itself, without a tunnel in between: each call reads the settings of its moment.
 #[tokio::test]
 async fn every_call_is_judged_by_the_settings_of_its_moment() {
     let w = world();
     set_up(&w.state, &w.repo, 9).await;
-    let server = ToolsMcpServer::new(w.state.clone());
+    let server = ToolsMcpServer::new(Tasks::new(w.state.clone(), Runtime::new(0), Arc::default()));
+    let none = Origin::default();
     let call = |subject: &'static str| {
         let msg = json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": { "name": "projects", "_meta": { "openai/subject": subject } }
         });
-        let server = &server;
-        async move { server.handle(&msg, &[], Instant::now() + HANG_GUARD).await.unwrap()["result"].take() }
+        let (server, none) = (&server, &none);
+        async move { server.handle(&msg, none, Instant::now() + HANG_GUARD).await.unwrap()["result"].take() }
     };
     let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
     let soon = || Instant::now() + HANG_GUARD;
 
     owner::open_pairing(&w.state).unwrap();
     assert_eq!(call(OWNER).await["isError"], false);
-    let listed = server.handle(&list, &[], soon()).await.unwrap();
+    let listed = server.handle(&list, &none, soon()).await.unwrap();
     let tools = listed["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 3);
     assert!(tools.iter().all(|t| t["annotations"]["readOnlyHint"] == true), "{listed}");
@@ -458,7 +506,7 @@ async fn every_call_is_judged_by_the_settings_of_its_moment() {
     // Off, and unreadable settings, refuse everything at once.
     config::set_enabled(&w.state, false).unwrap();
     assert_refused(&call(OWNER).await, Deny::Off, "off");
-    assert_eq!(server.handle(&list, &[], soon()).await.unwrap()["error"]["message"], Deny::Off.message());
+    assert_eq!(server.handle(&list, &none, soon()).await.unwrap()["error"]["message"], Deny::Off.message());
     config::set_enabled(&w.state, true).unwrap();
     assert_eq!(call(OWNER).await["isError"], false);
     let good = std::fs::read_to_string(config::config_path(&w.state)).unwrap();

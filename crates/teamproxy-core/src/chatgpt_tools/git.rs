@@ -1,4 +1,5 @@
-//! The one git command this feature runs: list what the repository tracks.
+//! Every git command of this feature. In the user's repository only `ls-files` runs; everything
+//! else works on a task's copy, with a git folder of our own beside it.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -25,8 +26,8 @@ pub struct TrackedFile {
     pub kind: TrackedKind,
 }
 
-/// Arguments in front of every git call: the repository is exactly `root` (its own config cannot
-/// point the work tree elsewhere) and nothing it configures is run.
+/// Arguments in front of every git call, after the git folder and the work tree (which the
+/// repository's own config therefore cannot point elsewhere): nothing it configures is run.
 const SAFE_ARGS: &[&str] = &[
     "--no-optional-locks",
     "--literal-pathspecs",
@@ -40,7 +41,7 @@ const SAFE_ARGS: &[&str] = &[
     "protocol.allow=never",
 ];
 
-fn git_command(root: &Path) -> Result<Command, Deny> {
+pub(super) fn git_command(git_dir: &Path, work_tree: &Path) -> Result<Command, Deny> {
     // An absolute path: a `git` lying in the repository itself is never picked up.
     let git = teamproxy_platform::resolve_binary_in_path("git")
         .filter(|p| p.is_absolute())
@@ -56,11 +57,11 @@ fn git_command(root: &Path) -> Result<Command, Deny> {
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .arg("--git-dir")
-        .arg(root.join(".git"))
+        .arg(git_dir)
         .arg("--work-tree")
-        .arg(root)
+        .arg(work_tree)
         .args(SAFE_ARGS)
-        .current_dir(root)
+        .current_dir(work_tree)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -82,7 +83,7 @@ pub async fn tracked_files(root: &Path, limit: Duration) -> Result<Vec<TrackedFi
     if !same_place || !has_git {
         return Err(Deny::FolderUnavailable);
     }
-    let mut child = git_command(root)?
+    let mut child = git_command(&root.join(".git"), root)?
         .args(["ls-files", "--stage", "-z"])
         .spawn()
         .map_err(|_| Deny::FolderUnavailable)?;

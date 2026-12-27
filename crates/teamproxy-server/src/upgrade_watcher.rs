@@ -237,8 +237,9 @@ pub trait UpgradeHost: Send + Sync {
 }
 
 impl UpgradeHost for crate::ProxyHandle {
+    /// A handed-over task counts as well: it ends with this process, and is quiet for minutes.
     fn active(&self) -> usize {
-        self.active_requests()
+        self.active_requests() + self.tasks_at_work()
     }
     fn set_pending_upgrade(&self, version: Option<String>) {
         crate::ProxyHandle::set_pending_upgrade(self, version);

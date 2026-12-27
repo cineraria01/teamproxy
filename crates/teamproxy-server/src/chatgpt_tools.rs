@@ -1,8 +1,10 @@
 //! Runs the ChatGPT tools' tunnel poller inside the `teamcodex` server: starts it while the tools
 //! are on and set up, stops it when they are not, and starts a new one when the setup changes.
+//! The work ChatGPT hands over runs here too, and ends with this server.
 //! The settings are files the CLI writes; nothing here can be changed over HTTP.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -10,7 +12,8 @@ use tokio::task::JoinHandle;
 
 use serde_json::Value;
 use teamproxy_core::chatgpt_tools::config::{self, resolve_state_dir};
-use teamproxy_core::chatgpt_tools::mcp::ToolsMcpServer;
+use teamproxy_core::chatgpt_tools::mcp::{Origin, ToolsMcpServer};
+use teamproxy_core::chatgpt_tools::tasks::{Runtime, Tasks};
 use teamproxy_core::chatgpt_tools::tunnel_poller::{
     run_tunnel, McpHandler, SharedStatus, TunnelConfig, TunnelStatus,
 };
@@ -22,6 +25,8 @@ const SETTINGS_TICK: Duration = Duration::from_secs(1);
 
 pub struct ChatgptTools {
     dir: PathBuf,
+    /// They outlive the poller: a new tunnel setting does not end a task.
+    tasks: Arc<Tasks>,
     /// Status of the poller running now.
     status: Mutex<SharedStatus>,
 }
@@ -40,11 +45,24 @@ impl Poller {
 }
 
 impl ChatgptTools {
-    pub fn new(pool_cfg: &TeamProxyConfig, config_path: Option<&Path>) -> Arc<Self> {
+    /// `port` is the one this server listens on, `draining` its flag for "going away".
+    pub fn new(
+        pool_cfg: &TeamProxyConfig,
+        config_path: Option<&Path>,
+        port: u16,
+        draining: Arc<AtomicBool>,
+    ) -> Arc<Self> {
+        let dir = resolve_state_dir(Some(pool_cfg), config_path);
         Arc::new(Self {
-            dir: resolve_state_dir(Some(pool_cfg), config_path),
+            tasks: Tasks::new(dir.clone(), Runtime::new(port), draining),
+            dir,
             status: Mutex::default(),
         })
+    }
+
+    /// Handed-over tasks at work. This process must not hand over to a new version meanwhile.
+    pub fn tasks_at_work(&self) -> usize {
+        self.tasks.count()
     }
 
     pub fn status(&self) -> TunnelStatus {
@@ -71,10 +89,10 @@ impl ChatgptTools {
     }
 
     fn start(&self, cfg: TunnelConfig) -> Poller {
-        let server = Arc::new(ToolsMcpServer::new(self.dir.clone()));
-        let handler: McpHandler = Arc::new(move |rpc: Value, subjects: Vec<String>, deadline: Instant| {
+        let server = Arc::new(ToolsMcpServer::new(self.tasks.clone()));
+        let handler: McpHandler = Arc::new(move |rpc: Value, origin: Origin, deadline: Instant| {
             let server = server.clone();
-            Box::pin(async move { server.handle(&rpc, &subjects, deadline).await })
+            Box::pin(async move { server.handle(&rpc, &origin, deadline).await })
         });
         let task = tokio::spawn(run_tunnel(cfg.clone(), handler, self.new_status()));
         Poller { cfg, task }
@@ -83,6 +101,9 @@ impl ChatgptTools {
     pub fn spawn_supervisor(self: &Arc<Self>, mut shut_rx: watch::Receiver<bool>) -> JoinHandle<()> {
         let me = self.clone();
         tokio::spawn(async move {
+            let tasks = me.tasks.clone();
+            // Before the first call can start one.
+            let _ = tokio::task::spawn_blocking(move || tasks.recover()).await;
             let mut running: Option<Poller> = None;
             let mut tick = tokio::time::interval(SETTINGS_TICK);
             loop {
@@ -90,6 +111,7 @@ impl ChatgptTools {
                     _ = shut_rx.changed() => break,
                     _ = tick.tick() => {}
                 }
+                me.tasks.check();
                 let wanted = me.wanted();
                 // One that ended by itself (it could not start) is tried again.
                 running.take_if(|p| p.task.is_finished());
@@ -106,6 +128,7 @@ impl ChatgptTools {
                 poller.stop().await;
                 me.new_status();
             }
+            me.tasks.shutdown().await;
         })
     }
 }
@@ -132,7 +155,7 @@ mod tests {
         .unwrap();
         let mut pool = TeamProxyConfig::create_default(PoolKind::Codex);
         pool.extra.insert("dotDir".into(), Value::String(dir.to_string_lossy().into_owned()));
-        let tools = ChatgptTools::new(&pool, None);
+        let tools = ChatgptTools::new(&pool, None, 0, Arc::default());
         let (stop, stopped) = watch::channel(false);
         let supervisor = tools.spawn_supervisor(stopped);
 

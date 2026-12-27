@@ -1,4 +1,4 @@
-//! The three read-only tools: `projects`, `read_file`, `search`.
+//! The names of all tools, and the three read-only ones: `projects`, `read_file`, `search`.
 
 use regex::{Regex, RegexBuilder};
 use serde::de::DeserializeOwned;
@@ -36,13 +36,21 @@ pub enum Tool {
     Projects,
     ReadFile,
     Search,
+    TaskStart,
+    TaskStatus,
+    TaskCancel,
 }
 
 impl Tool {
     pub fn parse(name: &str) -> Option<Self> {
-        [Self::Projects, Self::ReadFile, Self::Search]
+        [Self::Projects, Self::ReadFile, Self::Search, Self::TaskStart, Self::TaskStatus, Self::TaskCancel]
             .into_iter()
             .find(|t| t.name() == name)
+    }
+
+    /// Whether it belongs to the handed-over work (`tasks/`), which has a switch of its own.
+    pub fn is_task(self) -> bool {
+        matches!(self, Self::TaskStart | Self::TaskStatus | Self::TaskCancel)
     }
 
     pub fn name(self) -> &'static str {
@@ -50,12 +58,15 @@ impl Tool {
             Self::Projects => "projects",
             Self::ReadFile => "read_file",
             Self::Search => "search",
+            Self::TaskStart => "task_start",
+            Self::TaskStatus => "task_status",
+            Self::TaskCancel => "task_cancel",
         }
     }
 }
 
-/// The tools as MCP `tools/list` describes them.
-pub fn catalog() -> Value {
+/// The reading tools as MCP `tools/list` describes them.
+pub(super) fn catalog() -> Value {
     let read_only = json!({
         "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false
     });
@@ -128,11 +139,11 @@ struct SearchArgs {
     max_results: Option<usize>,
 }
 
-fn parse_args<T: DeserializeOwned>(args: &Map<String, Value>) -> Result<T, Deny> {
+pub(super) fn parse_args<T: DeserializeOwned>(args: &Map<String, Value>) -> Result<T, Deny> {
     serde_json::from_value(Value::Object(args.clone())).map_err(|_| Deny::BadArguments)
 }
 
-fn bounded(given: Option<usize>, default: usize, max: usize) -> Result<usize, Deny> {
+pub(super) fn bounded(given: Option<usize>, default: usize, max: usize) -> Result<usize, Deny> {
     match given {
         None => Ok(default),
         Some(n) if (1..=max).contains(&n) => Ok(n),
@@ -140,7 +151,7 @@ fn bounded(given: Option<usize>, default: usize, max: usize) -> Result<usize, De
     }
 }
 
-fn find_project<'a>(cfg: &'a ToolsConfig, name: &str) -> Result<&'a AllowedFolder, Deny> {
+pub(super) fn find_project<'a>(cfg: &'a ToolsConfig, name: &str) -> Result<&'a AllowedFolder, Deny> {
     cfg.folders.iter().find(|f| f.name == name).ok_or(Deny::UnknownProject)
 }
 
@@ -188,6 +199,7 @@ pub(super) async fn run(
             })
             .await
         }
+        Tool::TaskStart | Tool::TaskStatus | Tool::TaskCancel => Err(Deny::UnknownTool),
     }
 }
 
@@ -202,7 +214,7 @@ async fn project_files(
     Ok((root, tracked))
 }
 
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, Deny> + Send + 'static,
 ) -> Result<T, Deny> {
     tokio::task::spawn_blocking(work).await.unwrap_or(Err(Deny::Unreadable))
@@ -231,7 +243,7 @@ fn cut_chars(text: &str, max: usize) -> (&str, bool) {
     }
 }
 
-fn page(project: &str, path: &str, text: &str, offset: usize, limit: usize) -> Value {
+pub(super) fn page(project: &str, path: &str, text: &str, offset: usize, limit: usize) -> Value {
     let total = text.lines().count();
     let mut out = String::new();
     let mut taken = 0;

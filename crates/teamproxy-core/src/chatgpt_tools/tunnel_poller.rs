@@ -18,7 +18,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tracing::{info, warn};
 
-use super::mcp::rpc_error;
+use super::mcp::{rpc_error, Origin};
 use crate::config::now_ms;
 use crate::tls::build_http_client;
 
@@ -43,10 +43,10 @@ const MAX_AT_ONCE: usize = 8;
 /// Commands taken and not answered yet; above this no more are fetched.
 const MAX_IN_FLIGHT: usize = 64;
 
-/// Answers one JSON-RPC message (`None` for a notification), given the caller identifiers from
-/// the request headers and the moment the answer must be ready.
+/// Answers one JSON-RPC message (`None` for a notification), given what came with it and the
+/// moment the answer must be ready.
 pub type McpHandler =
-    Arc<dyn Fn(Value, Vec<String>, Instant) -> Pin<Box<dyn Future<Output = Option<Value>> + Send>> + Send + Sync>;
+    Arc<dyn Fn(Value, Origin, Instant) -> Pin<Box<dyn Future<Output = Option<Value>> + Send>> + Send + Sync>;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct TunnelConfig {
@@ -351,7 +351,8 @@ impl Link {
         let mut reply = json!({ "request_id": command.request_id, "channel": command.channel });
         match (command.command_type.as_str(), &command.jsonrpc) {
             ("jsonrpc", Some(rpc)) => {
-                match self.work(rpc, command.subjects, ready_by).await {
+                let origin = Origin { subjects: command.subjects, request_id: Some(command.request_id) };
+                match self.work(rpc, origin, ready_by).await {
                     Some(answer) => {
                         reply["resp_type"] = json!("jsonrpc_response");
                         reply["resp_code"] = json!(200);
@@ -392,10 +393,10 @@ impl Link {
     }
 
     /// The handler's answer, or an error answer when it was not ready in time.
-    async fn work(&self, rpc: &Value, subjects: Vec<String>, ready_by: Instant) -> Option<Value> {
+    async fn work(&self, rpc: &Value, origin: Origin, ready_by: Instant) -> Option<Value> {
         let work = async {
             let _turn = self.working.acquire().await;
-            (self.handler)(rpc.clone(), subjects, ready_by).await
+            (self.handler)(rpc.clone(), origin, ready_by).await
         };
         match tokio::time::timeout_at(ready_by.into(), work).await {
             Ok(answer) => answer,

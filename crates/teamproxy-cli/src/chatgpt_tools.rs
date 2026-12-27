@@ -1,6 +1,6 @@
-//! `teamproxy chatgpt-tools …`: what ChatGPT may look at on this computer. The settings are files
-//! this command writes; the running `teamcodex` server reads them again for every call, so
-//! nothing has to be restarted.
+//! `teamproxy chatgpt-tools …`: what ChatGPT may look at on this computer, and the work it hands
+//! over (`tasks`, in `chatgpt_tasks.rs`). The settings are files this command writes; the running
+//! `teamcodex` server reads them again for every call, so nothing has to be restarted.
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use serde_json::{json, Value};
@@ -8,6 +8,7 @@ use std::io::{BufRead as _, IsTerminal as _, Write as _};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::chatgpt_tasks::{self, TaskCommand};
 use crate::commands::{
     flag_value_before_sep, has_flag_before_double_dash, json_error_line, local_proxy_key, positional_args,
 };
@@ -15,16 +16,17 @@ use crate::statusline::probe_running_server;
 use teamproxy_core::chatgpt_tools::access::Deny;
 use teamproxy_core::chatgpt_tools::config::{self, resolve_state_dir, ToolsConfig};
 use teamproxy_core::chatgpt_tools::owner::{self, Owner, PAIRING_WINDOW_MS};
+use teamproxy_core::chatgpt_tools::tasks::{visible, ApplyError};
 use teamproxy_core::chatgpt_tools::tunnel_poller::TunnelStatus;
 use teamproxy_core::chatgpt_tools::audit;
 use teamproxy_core::config::{get_config_path, load_config, PoolKind, TeamProxyConfig};
 use teamproxy_core::tls::build_http_client;
 
 /// Printed by every `… dot …` command of the removed Dot mode.
-const DOT_MOVED: &str = "ChatGPT Dot 연동은 없어졌습니다. teamcodex는 늘 원래 Codex로 가고, ChatGPT에서 이 컴퓨터의 파일을 보는 기능은 `teamproxy chatgpt-tools`입니다.";
+const DOT_MOVED: &str = "ChatGPT Dot 연동은 없어졌습니다. teamcodex는 늘 원래 Codex로 가고, ChatGPT에서 이 컴퓨터의 파일을 보고 일을 맡기는 기능은 `teamproxy chatgpt-tools`입니다.";
 
 const DEFAULT_LOG_ENTRIES: usize = 50;
-const SUBCOMMANDS: &str = "status, on, off, folders [add|remove <경로>], pair, reset-owner, log, clear-old-data, setup";
+const SUBCOMMANDS: &str = "status, on, off, folders [add|remove <경로>], pair, reset-owner, log, tasks, clear-old-data, setup";
 
 pub fn cmd_dot_moved(args: &[String]) -> i32 {
     if has_flag_before_double_dash(args, "--json") {
@@ -37,17 +39,21 @@ pub fn cmd_dot_moved(args: &[String]) -> i32 {
 
 pub async fn cmd_chatgpt_tools(args: &[String]) -> i32 {
     let as_json = has_flag_before_double_dash(args, "--json");
-    let fail = |code: &str, msg: &str, exit: i32| {
+    let fail = |json_line: String, msg: &str, exit: i32| {
         if as_json {
-            println!("{}", json_error_line(code, msg));
+            println!("{json_line}");
         } else {
-            eprintln!("[chatgpt-tools] {msg}");
+            // It may name files a task made.
+            eprintln!("[chatgpt-tools] {}", visible(msg));
         }
         exit
     };
     let command = match Command::parse(args) {
         Ok(c) => c,
-        Err(e) => return fail("usage", &format!("{e} — 도움말: teamproxy chatgpt-tools --help"), 2),
+        Err(e) => {
+            let msg = format!("{e} — 도움말: teamproxy chatgpt-tools --help");
+            return fail(json_error_line("usage", &msg), &msg, 2);
+        }
     };
     let done = async {
         let place = Place::resolve(args)?;
@@ -62,7 +68,13 @@ pub async fn cmd_chatgpt_tools(args: &[String]) -> i32 {
             }
             0
         }
-        Err(e) => fail("error", &format!("{e:#}"), 1),
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let line = e
+                .downcast_ref::<ApplyError>()
+                .map_or_else(|| json_error_line("error", &msg), chatgpt_tasks::error_line);
+            fail(line, &msg, 1)
+        }
     }
 }
 
@@ -77,6 +89,7 @@ enum Command {
     Pair,
     ResetOwner,
     Log(usize),
+    Tasks(TaskCommand),
     ClearOldData,
     Setup,
 }
@@ -114,6 +127,7 @@ impl Command {
                 None => DEFAULT_LOG_ENTRIES,
                 Some(n) => n.parse().map_err(|_| anyhow!("--limit은 숫자여야 합니다: {n}"))?,
             }),
+            ["tasks", rest @ ..] => Self::Tasks(TaskCommand::parse(rest)?),
             ["clear-old-data"] => Self::ClearOldData,
             ["setup"] => Self::Setup,
             other => bail!("모르는 명령입니다: {} (지원: {SUBCOMMANDS})", other.join(" ")),
@@ -156,13 +170,13 @@ impl Place {
     }
 }
 
-struct Output {
-    json: Value,
-    text: String,
+pub(crate) struct Output {
+    pub(crate) json: Value,
+    pub(crate) text: String,
 }
 
 impl Output {
-    fn done(json: Value, text: impl Into<String>) -> Self {
+    pub(crate) fn done(json: Value, text: impl Into<String>) -> Self {
         let mut json = json;
         json["ok"] = json!(true);
         Self { json, text: text.into() }
@@ -242,6 +256,10 @@ async fn run(
             let lines: Vec<String> = entries.iter().map(log_line).collect();
             let text = if lines.is_empty() { "기록이 없습니다.".to_string() } else { lines.join("\n") };
             Output::done(json!({ "entries": entries }), text)
+        }
+        Command::Tasks(command) => {
+            let dir = place.dir.clone();
+            tokio::task::spawn_blocking(move || chatgpt_tasks::run(&dir, &command)).await??
         }
         Command::ClearOldData => {
             let freed = config::clear_legacy_data(dir)?;
@@ -336,6 +354,15 @@ async fn status(place: &Place) -> Output {
         lines.push(format!("  마지막 호출({}): 거절 — {}", e.at, refusal_ko(e)));
     }
     lines.push(folder_lines(&cfg));
+    let (tasks_running, tasks_waiting) = chatgpt_tasks::counts(dir);
+    lines.push(format!(
+        "  일 맡기기: {} · 하는 중 {tasks_running}개 · 적용을 기다림 {tasks_waiting}개",
+        match (cfg.tasks_enabled, cfg.tools_enabled) {
+            (true, true) => "켜짐",
+            (true, false) => "켜짐(보기 도구가 꺼져 있어 거절)",
+            _ => "꺼짐",
+        }
+    ));
     if old_bytes > 0 {
         lines.push(format!(
             "  옛 Dot 대화 기록 {}이 남아 있습니다. 지우기: `teamproxy chatgpt-tools clear-old-data`",
@@ -350,6 +377,9 @@ async fn status(place: &Place) -> Output {
             "enabled": cfg.tools_enabled,
             "configError": problem,
             "folders": cfg.folders,
+            "tasksEnabled": cfg.tasks_enabled,
+            "tasksRunning": tasks_running,
+            "tasksWaiting": tasks_waiting,
             "tunnelIdSet": has_tunnel_id,
             "apiKeySet": has_key,
             "owner": owner_name,
@@ -440,6 +470,29 @@ mod tests {
             Command::parse(&s(&["folders", "add", "/r", "--config", "/c.json"])).unwrap(),
             Command::AddFolder("/r".into())
         );
+        let id = "task-0123456789abcdef";
+        for (words, wanted) in [
+            (&["tasks"][..], TaskCommand::List),
+            (&["tasks", "list", "--json"], TaskCommand::List),
+            (&["tasks", "on"], TaskCommand::On),
+            (&["tasks", "off"], TaskCommand::Off),
+            (&["tasks", "show", id], TaskCommand::Show(id.into())),
+            (&["tasks", "apply", id, "--json"], TaskCommand::Apply(id.into())),
+            (&["tasks", "discard", id], TaskCommand::Discard(id.into())),
+            (&["--json", "tasks", "cancel", id], TaskCommand::Cancel(id.into())),
+        ] {
+            assert_eq!(Command::parse(&s(words)).unwrap(), Command::Tasks(wanted), "{words:?}");
+        }
+        for bad in [
+            &["tasks", "start"][..],
+            &["tasks", "on", "now"],
+            &["tasks", "show"],
+            &["tasks", "apply", id, id],
+            &["tasks", "apply", id, "--force"],
+            &["tasks", "--limit", "3"],
+        ] {
+            assert!(Command::parse(&s(bad)).is_err(), "{bad:?}");
+        }
         for bad in [
             &["onn"][..],
             &["on", "now"],
@@ -472,6 +525,8 @@ mod tests {
         assert_eq!(first.json["enabled"], false);
         assert_eq!(first.json["folders"], json!([]));
         assert!(next(&first).contains("setup"));
+        assert_eq!(first.json["tasksEnabled"], false);
+        assert!(first.text.contains("일 맡기기: 꺼짐 · 하는 중 0개 · 적용을 기다림 0개"), "{}", first.text);
         assert!(!place.dir.exists(), "looking changes nothing");
         assert!(go(&place, Command::Pair).await.is_err(), "nothing to pair with while off");
 
@@ -504,8 +559,13 @@ mod tests {
         assert!(next(&go(&place, Command::On).await.unwrap()).contains("teamcodex restart"));
         assert!(go(&place, Command::Pair).await.unwrap().json["pairingUntilMs"].is_i64());
         assert!(owner::pairing_until(&place.dir).is_some());
+        go(&place, Command::Tasks(TaskCommand::On)).await.unwrap();
+        let with_tasks = go(&place, Command::Status).await.unwrap();
+        assert_eq!((&with_tasks.json["tasksEnabled"], &with_tasks.json["enabled"]), (&json!(true), &json!(true)));
         go(&place, Command::Off).await.unwrap();
         assert_eq!(owner::pairing_until(&place.dir), None, "off ends the pairing too");
+        let off = go(&place, Command::Status).await.unwrap().text;
+        assert!(off.contains("일 맡기기: 켜짐(보기 도구가 꺼져 있어 거절)"), "{off}");
     }
 
     #[tokio::test]
@@ -543,16 +603,17 @@ mod tests {
     /// a later call is allowed.
     #[tokio::test]
     async fn a_call_without_an_identifier_is_explained_to_the_user() {
-        use teamproxy_core::chatgpt_tools::mcp::ToolsMcpServer;
+        use teamproxy_core::chatgpt_tools::mcp::{Origin, ToolsMcpServer};
+        use teamproxy_core::chatgpt_tools::tasks::{Runtime, Tasks};
         let tmp = tempfile::tempdir().unwrap();
         let place = place(tmp.path());
         config::set_enabled(&place.dir, true).unwrap();
         owner::open_pairing(&place.dir).unwrap();
-        let server = ToolsMcpServer::new(place.dir.clone());
+        let server = ToolsMcpServer::new(Tasks::new(place.dir.clone(), Runtime::new(0), Default::default()));
         let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "projects" } });
         let soon = std::time::Instant::now() + teamproxy_testkit::HANG_GUARD;
 
-        server.handle(&msg, &[], soon).await.unwrap();
+        server.handle(&msg, &Origin::default(), soon).await.unwrap();
         let why = "ChatGPT가 계정 식별자를 보내지 않아 거절했습니다.";
         let log = go(&place, Command::Log(5)).await.unwrap();
         assert!(log.text.ends_with(&format!("projects   거절  — {why}")), "{}", log.text);
@@ -561,7 +622,8 @@ mod tests {
         assert!(seen.text.contains(why), "{}", seen.text);
         assert_eq!(seen.json["lastRefusal"]["message"], why);
 
-        server.handle(&msg, &["owner".to_string()], soon).await.unwrap();
+        let known = Origin { subjects: vec!["owner".to_string()], ..Origin::default() };
+        server.handle(&msg, &known, soon).await.unwrap();
         assert_eq!(go(&place, Command::Status).await.unwrap().json["lastRefusal"], Value::Null);
     }
 

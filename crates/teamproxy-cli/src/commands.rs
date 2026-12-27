@@ -688,13 +688,16 @@ BYOK & 원격:
       --check 확인만 · --force 같은 버전 재설치 · 실행 중 서버는 유휴 시 자동 전환
   self-update --auto on|off|status [--json]       자동 업데이트 켜기·끄기·조회 (GUI와 같은 설정)
 
-ChatGPT에서 이 컴퓨터의 파일 보기 (읽기 전용 · teamcodex 서버가 OpenAI 공식 터널로 연결):
+ChatGPT에서 이 컴퓨터의 파일 보기 · 일 맡기기 (teamcodex 서버가 OpenAI 공식 터널로 연결):
   chatgpt-tools [status|on|off] [--json]          상태와 다음 할 일 · 켜기 · 끄기(다음 호출부터 거절)
   chatgpt-tools setup [--json]                    터널 ID와 API 키를 물어 저장 (파이프면 두 줄로)
   chatgpt-tools folders [add|remove <경로>] [--json]
       보여 줄 git 저장소 (처음엔 없음 · git이 추적하는 파일만, 비밀 파일 꼴은 제외)
   chatgpt-tools pair|reset-owner [--json]         5분 안에 처음 부른 ChatGPT 계정 하나만 허용 · 연결 지우기
   chatgpt-tools log [--limit <개수>] [--json]     접근 기록 (시각·도구·프로젝트·경로·허용/거절)
+  chatgpt-tools tasks [on|off|list|show <id>|apply <id>|discard <id>|cancel <id>] [--json]
+      일 맡기기 (따로 켬 · 폴더의 사본에서 Codex가 네트워크 없이 일함) · 결과 보기 · 적용 · 버리기 · 멈추기
+      원래 폴더는 apply를 해야만 바뀜. git add·커밋은 하지 않음
   chatgpt-tools clear-old-data [--json]           없어진 Dot 연동이 남긴 대화 기록 지우기
 
 Gemini 웹 MCP (Antigravity · teamagy 전용):
@@ -6887,6 +6890,7 @@ mod tests {
             ("uninstall", "uninstall [--pools"),
             ("doctor", "doctor [--json]"),
             ("chatgpt-tools", "chatgpt-tools folders [add|remove <경로>]"),
+            ("chatgpt-tools", "chatgpt-tools tasks [on|off|list|show <id>|apply <id>|discard <id>|cancel <id>]"),
             ("gui", "gui "),
             ("gemini-mcp", "gemini-mcp relay install"),
             ("self-update", "self-update --auto on|off|status"),
