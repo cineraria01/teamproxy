@@ -435,6 +435,10 @@ pub struct AccountConfig {
     pub http_referer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x_title: Option<String>,
+    /// Gateway only: the request paths this account takes (`["/v1/videos"]`). An account with
+    /// some takes nothing else; which account a path goes to is decided in the account manager.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_prefixes: Option<Vec<String>>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -1806,6 +1810,7 @@ fn plan_oauth_import(
         default_model: None,
         http_referer: None,
         x_title: None,
+        route_prefixes: None,
         extra: previous.map(|p| p.extra.clone()).unwrap_or_default(),
     };
 

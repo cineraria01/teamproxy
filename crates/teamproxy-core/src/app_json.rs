@@ -3,6 +3,7 @@
 
 use crate::account_manager::session_window_live;
 use crate::config::{now_ms, AccountConfig};
+use crate::providers::gateway::effective_route_prefixes;
 use crate::subscription::normalize_subscription_cancellation;
 use chrono::{TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -95,6 +96,9 @@ pub struct AccountView {
     pub max_concurrent: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saturated: Option<bool>,
+    /// The only paths a gateway account takes (`routePrefixes`); absent = any path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_prefixes: Vec<String>,
 }
 
 /// Build config-ordered `AccountView` entries enriched with optional live `/teamclaude/status` data.
@@ -222,6 +226,7 @@ pub fn account_views(config_accounts: &[AccountConfig], live_status: Option<&Val
                 inflight: live.and_then(|l| l.get("inflight")).and_then(|v| v.as_u64()),
                 max_concurrent: live.and_then(|l| l.get("maxConcurrent")).and_then(|v| v.as_u64()),
                 saturated: live.and_then(|l| l.get("saturated")).and_then(|v| v.as_bool()),
+                route_prefixes: effective_route_prefixes(c.route_prefixes.as_deref()),
             }
         })
         .collect()

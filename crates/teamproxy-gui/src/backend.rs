@@ -9821,6 +9821,39 @@ mod tests {
         assert_eq!(serde_json::from_str::<GuiPreferences>(&text).unwrap(), full);
     }
 
+    /// The app has no field for `routePrefixes`: what it saves about an account leaves them as they are.
+    #[tokio::test]
+    async fn account_changes_saved_by_the_app_keep_route_prefixes() {
+        let dir = unique_temp_dir("route-prefixes");
+        let _guard = TempDirGuard(dir.clone());
+        let path = dir.join("teamgateway.json");
+        let routes = serde_json::json!(["/v1/videos"]);
+        let raw = serde_json::json!({
+            "provider": "gateway",
+            "proxy": { "port": teamproxy_testkit::closed_port(), "apiKey": "tc-routes" },
+            "accounts": [
+                { "id": "acc-1", "name": "chat", "type": "apikey", "apiKey": "k1" },
+                { "id": "acc-2", "name": "video", "type": "apikey", "apiKey": "k2", "routePrefixes": routes }
+            ]
+        });
+        std::fs::write(&path, raw.to_string()).unwrap();
+
+        rename_account_in_config(&path, PoolKind::Gateway, "acc-2", "video", "영상").unwrap();
+        rename_model_at(PoolKind::Gateway, &path, "old".into(), "new".into()).await.unwrap();
+        atomic_config_update(&path, PoolKind::Gateway, |c| {
+            c.accounts[1].enabled = Some(false);
+            c.accounts[1].priority = Some(2);
+            Ok(())
+        })
+        .unwrap();
+
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["accounts"][1]["name"], "영상");
+        assert_eq!(saved["accounts"][1]["enabled"], false);
+        assert_eq!(saved["accounts"][1]["routePrefixes"], routes);
+        assert!(saved["accounts"][0].get("routePrefixes").is_none());
+    }
+
     /// Files 2.0.47 left behind (`tests/fixtures/v2.0.47`: the pool and BYOK files were written by
     /// its CLI from made-up accounts, the app's own by hand after its `GuiPreferences`).
     #[test]

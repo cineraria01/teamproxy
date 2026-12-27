@@ -116,6 +116,7 @@ teamcodex login --device-auth # Codex 디바이스 코드 로그인
 teamgrok login                # xAI 디바이스 코드 로그인
 teamclaude import             # 기존 CLI 자격증명 가져오기 (계정을 확인하지 못하면 저장하지 않고 까닭을 알림. `claude setup-token` 장기 토큰은 --name 필수: docs/install/INSTALL-ALL.md §2-1)
 teamgateway add --preset openrouter --name <이름>  # API 키 계정 추가 (키는 안 보이게 묻거나 표준 입력에서 읽음)
+teamgateway add --preset custom --url http://127.0.0.1:8940/v1 --name video --route /v1/videos  # 이 경로만, 이 경로는 이 계정만 (설정 `routePrefixes`)
 eval "$(teamclaude env)"      # 실행 중 서버의 실제 포트로 환경변수 설정
 teamclaude status --json      # JSON 상태 조회
 teamclaude use <계정|auto>    # 수동 전환 / 자동 복귀

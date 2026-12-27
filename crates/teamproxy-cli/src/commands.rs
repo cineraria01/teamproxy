@@ -60,7 +60,7 @@ use teamproxy_core::providers::cursor::{
     build_cursor_run_env, login_cursor_browser, read_cursor_local_login, resolve_cursor_bin,
 };
 use teamproxy_core::providers::gateway::{
-    build_gateway_run_env, resolve_account_base_url, GatewayPreset,
+    build_gateway_run_env, check_route_prefix, resolve_account_base_url, GatewayPreset,
 };
 use teamproxy_core::providers::grok::{
     build_grok_run_env, login_grok_device, read_grok_auth_file, resolve_grok_bin,
@@ -644,8 +644,9 @@ fn help_text(pool: PoolKind) -> String {
 계정 관리:
   login [--name <이름>] [--device-auth] [--json]  계정 로그인
   import [--file <경로>] [--name <이름>] [--json] 기존 로컬 로그인 가져오기
-  add --preset <openrouter|opengateway|custom> --name <이름> [--api-key <키>] [--url <URL>] [--json]
+  add --preset <openrouter|opengateway|custom> --name <이름> [--api-key <키>] [--url <URL>] [--route <접두>]… [--json]
       게이트웨이 풀(teamgateway) 전용: API 키 계정 추가
+      (--route /v1/videos: 그 경로의 요청만, 그 경로는 이 계정만 맡음. 여러 번 줄 수 있음)
       (--api-key를 빼면 키를 화면에 안 보이게 묻거나, 파이프로 준 표준 입력에서 읽음)
   reauth <이름> [--json]                          동일 계정 신원 검증 재로그인
   status [--json]                                 풀 상태 확인
@@ -2882,6 +2883,15 @@ async fn cmd_add_gateway(pool: PoolKind, config_path: &Path, args: &[String]) ->
     cmd_add_gateway_with(pool, config_path, args, read_secret_from_stdin).await
 }
 
+/// The `--route` prefixes of `add`, each checked; a last `--route` without its value is refused
+/// too, or the account would be added open to every path.
+fn gateway_routes(args: &[String]) -> Result<Vec<String>> {
+    if before_double_dash(args).last().is_some_and(|a| a == "--route") {
+        return Err(anyhow!("--route 뒤에 경로 접두가 없습니다(예: --route /v1/videos)."));
+    }
+    flag_values(args, "--route").iter().map(|r| check_route_prefix(r)).collect()
+}
+
 /// [`cmd_add_gateway`] with the way a key that is not in `args` is asked for.
 async fn cmd_add_gateway_with(
     pool: PoolKind,
@@ -2912,6 +2922,18 @@ async fn cmd_add_gateway_with(
     );
     // Validate URL syntax eagerly.
     teamproxy_core::providers::gateway::join_gateway_upstream_url(&resolved_url, "/v1/models")?;
+
+    let routes = match gateway_routes(args) {
+        Ok(routes) => routes,
+        Err(e) => {
+            if as_json {
+                emit_json_err("invalid_route", &e.to_string());
+            } else {
+                eprint_redacted(&format!("[TeamGateway] {e}"));
+            }
+            return Ok(2);
+        }
+    };
 
     // Asked for last, once the rest of the command is known to be good.
     let api_key = match flag_value_before_sep(args, "--api-key") {
@@ -2965,6 +2987,7 @@ async fn cmd_add_gateway_with(
             default_model: default_model.clone(),
             http_referer: http_referer.clone(),
             x_title: x_title.clone(),
+            route_prefixes: (!routes.is_empty()).then(|| routes.clone()),
             ..Default::default()
         });
         Ok(())
@@ -2981,6 +3004,7 @@ async fn cmd_add_gateway_with(
                 "preset": preset.id(),
                 "baseUrl": resolved_url,
                 "defaultModel": default_model,
+                "routePrefixes": routes,
                 "applied": applied,
             })
         );
@@ -3355,8 +3379,12 @@ async fn cmd_accounts(pool: PoolKind, config_path: &Path, args: &[String]) -> Re
         println!("등록된 계정이 없습니다. `{} login`으로 추가하세요.", pool.cli_name());
     } else {
         for v in &views {
+            let route = match v.route_prefixes.as_slice() {
+                [] => String::new(),
+                routes => format!(" route={}", routes.join(",")),
+            };
             println!(
-                "{}. {} ({}) enabled={} priority={:?} usable={:?}",
+                "{}. {} ({}) enabled={} priority={:?} usable={:?}{route}",
                 v.n, v.name, v.account_type, v.enabled, v.priority, v.usable
             );
         }

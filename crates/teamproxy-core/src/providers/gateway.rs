@@ -1,6 +1,7 @@
 //! Gateway pool provider (`PoolKind::Gateway`, `teamgateway`, port 3461) —
 //! pools OpenRouter, OpenGateway.ai, and custom OpenAI/Anthropic-compatible gateway API keys.
 
+use crate::byok::canonical_byok_pathname;
 use crate::config::AccountConfig;
 use crate::tls::build_http_client;
 use anyhow::{anyhow, Result};
@@ -254,6 +255,32 @@ fn gateway_path_escapes(path: &str) -> bool {
         || path.split('/').any(|seg| seg == "." || seg == "..")
 }
 
+/// The `routePrefixes` of an account that count, in the form paths are compared in
+/// ([`canonical_byok_pathname`]). One that names no segment (blank, `/`) would take every request
+/// of the pool and is left out.
+pub fn effective_route_prefixes(raw: Option<&[String]>) -> Vec<String> {
+    raw.unwrap_or_default()
+        .iter()
+        .filter_map(|p| canonical_byok_pathname(p.trim()))
+        .filter(|p| p != "/")
+        .collect()
+}
+
+/// A route prefix typed by the user, as it is stored, or why it cannot be one.
+pub fn check_route_prefix(raw: &str) -> Result<String> {
+    let prefix = raw.trim();
+    if !prefix.starts_with('/') {
+        return Err(anyhow!("경로 접두는 `/`로 시작해야 합니다({prefix:?}, 예: /v1/videos)."));
+    }
+    if prefix.contains('?') {
+        return Err(anyhow!("경로 접두에 `?` 질의를 쓸 수 없습니다({prefix:?})."));
+    }
+    check_gateway_request_target(prefix)?;
+    effective_route_prefixes(Some(&[prefix.to_string()]))
+        .pop()
+        .ok_or_else(|| anyhow!("경로 접두에 경로 이름이 없습니다({prefix:?}, 예: /v1/videos)."))
+}
+
 /// Build the OpenRouter `/v1/key` URL honoring a test override hook (`openrouterKeyUrl`).
 pub fn openrouter_key_info_url(base_url: &str, override_url: Option<&str>) -> Result<String> {
     if let Some(ov) = override_url.map(str::trim).filter(|s| !s.is_empty()) {
@@ -477,6 +504,25 @@ mod tests {
             join_gateway_upstream_url(base, "/v1/files/.well").unwrap(),
             "https://openrouter.ai/api/v1/files/.well"
         );
+    }
+
+    #[test]
+    fn route_prefixes_are_checked_when_typed_and_normalized_when_read() {
+        for (typed, stored) in
+            [("/v1/videos", "/v1/videos"), (" /v1//videos/ ", "/v1/videos"), ("/v1/%76ideos", "/v1/videos")]
+        {
+            assert_eq!(check_route_prefix(typed).unwrap(), stored, "{typed:?}");
+        }
+        for refused in
+            ["", " ", "/", "//", "v1/videos", "https://x/v1", "/v1/../videos", "/v1/%2e%2e", "/v1;a", "/v1#a", "/v1?a=b", "/v1\n"]
+        {
+            // A trailing newline is trimmed away; inside the path it is refused.
+            let typed = refused.replace('\n', "\n/videos");
+            assert!(check_route_prefix(&typed).is_err(), "{typed:?}");
+        }
+        let raw = ["/v1/videos/", "", " / ", "v1/images", "/a/../b"].map(str::to_string);
+        assert_eq!(effective_route_prefixes(Some(&raw)), ["/v1/videos", "/v1/images"]);
+        assert!(effective_route_prefixes(None).is_empty());
     }
 
     #[test]

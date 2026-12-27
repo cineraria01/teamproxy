@@ -560,6 +560,7 @@ pub fn build_teamproxy_status(
                 "gatewayPreset": a.get("gatewayPreset").cloned().unwrap_or(Value::Null),
                 "baseUrl": a.get("baseUrl").cloned().unwrap_or(Value::Null),
                 "defaultModel": a.get("defaultModel").cloned().unwrap_or(Value::Null),
+                "routePrefixes": a.get("routePrefixes").cloned().unwrap_or_else(|| json!([])),
                 "gatewayCredit": q.get("gatewayCredit").cloned().unwrap_or(Value::Null),
                 "stale": a.get("quotaStale").and_then(|v| v.as_bool()).unwrap_or(false),
                 // Why an `error`-state account is out (`auth-revoked`, `refresh-failed`, …), so a

@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use teamproxy_core::account_manager::{
-    AccountManager, AccountMetaChange, AccountMetaEvent, AcquireFailureReason, AgyOAuthClientPair,
+    AccountManager, AccountMetaChange, AccountMetaEvent, AcquireFailureReason, AgyOAuthClientPair, RequestKind,
     ResetCreditEligibility, ResetCreditRedeemResult, TokenSavePlan, TokenSaveRound,
     ANTHROPIC_MODEL_NOT_FOUND_TTL_MS, CODEX_MODEL_UNSUPPORTED_TTL_MS,
 };
@@ -3274,6 +3274,12 @@ async fn forward_request(
     let continuity_max_sleep_ms = cfg.continuity_max_sleep_ms.unwrap_or(30_000);
     let reset_credits_cfg = CodexResetCreditsConfig::from_config(&cfg);
     let session_affinity = cfg.session_affinity.unwrap_or(true);
+    // Only the accounts that take this path (`routePrefixes`) are ever asked about below.
+    let route = Some(target.split('?').next().unwrap_or("/"));
+    let kind = RequestKind { measures_quota, path: route };
+    let has_candidate = |tried: &HashSet<u64>, model: Option<&str>| {
+        shared.account_manager.has_candidate_on(route, Some(tried), model)
+    };
 
     // Extract requested model from JSON body (if any) and plan fallback queue.
     let mut current_body = orig_body;
@@ -3377,7 +3383,7 @@ async fn forward_request(
                 affinity_key.as_deref(),
                 primary_model,
                 None,
-                measures_quota,
+                kind,
             )
             .await;
         if acquired.is_none() && agy_meta_prefer_gemini {
@@ -3398,7 +3404,7 @@ async fn forward_request(
             //    parked): that is an auth problem, answered before any reset-credit spend, model
             //    fallback or continuity wait would turn it into a quota answer.
             if !auth401.is_empty() {
-                let live = shared.account_manager.enabled_non_error_account_ids();
+                let live = shared.account_manager.live_account_ids_on(route);
                 if live.iter().all(|id| auth401.contains_key(id)) {
                     return pool_auth_error(
                         pool,
@@ -3472,24 +3478,39 @@ async fn forward_request(
             }
 
             // 4. Why nothing could be acquired, judged from live state by one rule for every pool.
-            //    A request that has excluded every account is judged on the pool as a whole, minus
+            //    A request that has excluded every account of its path is judged on all of them, minus
             //    the accounts that refused its authentication: those have room but cannot serve it.
-            let live = shared.account_manager.enabled_non_error_account_ids();
+            let live = shared.account_manager.live_account_ids_on(route);
             let all_tried = live.iter().all(|id| eff_exclude.contains(id));
             if all_tried {
                 eff_exclude.retain(|id| auth401.contains_key(id));
             }
             let reason = shared
                 .account_manager
-                .acquire_failure_reason(Some(&eff_exclude), current_model.as_deref());
+                .acquire_failure_reason(Some(&eff_exclude), current_model.as_deref(), route);
+            let (every_account, exhausted) = if shared.account_manager.path_narrows_pool(route) {
+                ("every account that takes this path", "All accounts that take this path are")
+            } else {
+                ("every account", "All accounts")
+            };
             match reason {
+                AcquireFailureReason::NoRoute => {
+                    let message = format!(
+                        "{}: no account takes this path; each one is kept to its own `routePrefixes`.",
+                        pool.display_title()
+                    );
+                    return json_response(
+                        StatusCode::NOT_FOUND,
+                        json!({ "type": "error", "error": { "type": "not_found_error", "message": message } }),
+                    );
+                }
                 // Waiting heals neither: answered at once.
                 AcquireFailureReason::NoEnabledAccounts => {
                     let cli = pool.cli_name();
                     let message = if shared.account_manager.account_count() == 0 {
                         format!("no account is signed in. Sign in with `{cli} login`.")
                     } else {
-                        format!("every account is turned off. Turn one on (`{cli} enable <n>`) or sign in with `{cli} login`.")
+                        format!("{every_account} is turned off. Turn one on (`{cli} enable <n>`) or sign in with `{cli} login`.")
                     };
                     return pool_auth_error(pool, &message);
                 }
@@ -3509,13 +3530,13 @@ async fn forward_request(
                         && pool != PoolKind::Agy
                         && shared
                             .account_manager
-                            .any_usable(Some(&eff_exclude), current_model.as_deref())
+                            .any_usable(Some(&eff_exclude), current_model.as_deref(), route)
                     {
                         if let Some((st, hdrs, bytes)) = last_429 {
                             return build_buffered_response(st, &hdrs, bytes);
                         }
                     }
-                    return pool_short_retry(pool, "every account is busy (at its concurrency limit).");
+                    return pool_short_retry(pool, &format!("{every_account} is busy (at its concurrency limit)."));
                 }
                 AcquireFailureReason::SwitchDraining
                 | AcquireFailureReason::ShortCooldown { .. }
@@ -3531,7 +3552,7 @@ async fn forward_request(
                     AcquireFailureReason::ShortCooldown { retry_ms } => Some((retry_ms, None)),
                     _ => shared
                         .account_manager
-                        .soonest_recovery_ms(current_model.as_deref()),
+                        .soonest_recovery_ms_on(route, current_model.as_deref()),
                 };
                 let fail_fast = recovery.as_ref().is_some_and(|&(rec_ms, _)| rec_ms > remaining_ms);
                 if !fail_fast && remaining_ms > 0 {
@@ -3562,7 +3583,7 @@ async fn forward_request(
             }
             let (rec_ms, plan_type) = shared
                 .account_manager
-                .soonest_recovery_ms(current_model.as_deref())
+                .soonest_recovery_ms_on(route, current_model.as_deref())
                 .unwrap_or((60_000, None));
             let retry_secs = ((rec_ms + 999) / 1000).max(1) as u64;
             return match pool {
@@ -3613,7 +3634,7 @@ async fn forward_request(
                     json!({
                         "error": {
                             "type": "rate_limit_error",
-                            "message": format!("All accounts exhausted. Retry after {retry_secs}s.")
+                            "message": format!("{exhausted} exhausted. Retry after {retry_secs}s.")
                         }
                     }),
                     retry_secs,
@@ -4027,10 +4048,7 @@ async fn forward_request(
                         // hang cursor-agent — treat it as a lost upstream.
                         drop(relay);
                         exclude.insert(acct.id);
-                        if shared
-                            .account_manager
-                            .has_candidate(Some(&exclude), current_model.as_deref())
-                        {
+                        if has_candidate(&exclude, current_model.as_deref()) {
                             continue;
                         }
                         return proxy_error_response(StatusCode::BAD_GATEWAY, "Upstream stream lost before its first frame.");
@@ -4049,10 +4067,7 @@ async fn forward_request(
                                 .account_manager
                                 .mark_rate_limited(acct.id, wait_ms.div_ceil(1000).max(1));
                             exclude.insert(acct.id);
-                            if shared
-                                .account_manager
-                                .has_candidate(Some(&exclude), current_model.as_deref())
-                            {
+                            if has_candidate(&exclude, current_model.as_deref()) {
                                 drop(relay);
                                 continue;
                             }
@@ -4066,10 +4081,7 @@ async fn forward_request(
                                 auth401.insert(acct.id, now_ms());
                             }
                             exclude.insert(acct.id);
-                            if shared
-                                .account_manager
-                                .has_candidate(Some(&exclude), current_model.as_deref())
-                            {
+                            if has_candidate(&exclude, current_model.as_deref()) {
                                 drop(relay);
                                 continue;
                             }
@@ -4124,10 +4136,7 @@ async fn forward_request(
                         if replay_safe {
                             exclude.insert(acct.id);
                             tried_5xx.insert(acct.id);
-                            if shared
-                                .account_manager
-                                .has_candidate(Some(&exclude), current_model.as_deref())
-                            {
+                            if has_candidate(&exclude, current_model.as_deref()) {
                                 continue;
                             }
                         }
@@ -4224,9 +4233,7 @@ async fn forward_request(
                 if still_live && !ended {
                     auth401.insert(acct.id, dispatched_at);
                 }
-                let switching = shared
-                    .account_manager
-                    .has_candidate(Some(&exclude), current_model.as_deref());
+                let switching = has_candidate(&exclude, current_model.as_deref());
                 warn!(
                     "[{}] HTTP 401 from account \"{}\"{}{} — {}",
                     pool.display_title(),
@@ -4248,10 +4255,7 @@ async fn forward_request(
                     acct.name
                 );
                 exclude.insert(acct.id);
-                if shared
-                    .account_manager
-                    .has_candidate(Some(&exclude), current_model.as_deref())
-                {
+                if has_candidate(&exclude, current_model.as_deref()) {
                     continue;
                 }
                 return build_buffered_response(StatusCode::FORBIDDEN, &headers, body);
@@ -4268,9 +4272,7 @@ async fn forward_request(
                 exclude.insert(acct.id);
                 // Replay only while an account may still serve the model, or a configured
                 // fallback model remains; otherwise the real 404 passes through (never a 429).
-                if shared
-                    .account_manager
-                    .has_candidate(Some(&exclude), current_model.as_deref())
+                if has_candidate(&exclude, current_model.as_deref())
                     || !fallback_queue.is_empty()
                 {
                     continue;
@@ -4290,10 +4292,7 @@ async fn forward_request(
                 }
                 let mut tried = exclude.clone();
                 tried.extend(&tried_capacity);
-                if shared
-                    .account_manager
-                    .has_candidate(Some(&tried), current_model.as_deref())
-                {
+                if has_candidate(&tried, current_model.as_deref()) {
                     continue;
                 }
                 return build_buffered_response(StatusCode::SERVICE_UNAVAILABLE, &headers, body);
@@ -4415,7 +4414,7 @@ async fn forward_request(
                             exclude.insert(acct.id);
                             // Replay while an account may still serve the model, or a
                             // configured fallback model remains (like the 404 entitlement case).
-                            if shared.account_manager.has_candidate(Some(&exclude), Some(m))
+                            if has_candidate(&exclude, Some(m))
                                 || !fallback_queue.is_empty()
                             {
                                 continue;
@@ -4480,9 +4479,7 @@ async fn forward_request(
                 tried.insert(acct.id);
                 tried.extend(&tried_capacity);
                 if tried_non_exhaustion_429 <= rate_limit_failovers
-                    && shared
-                        .account_manager
-                        .has_candidate(Some(&tried), current_model.as_deref())
+                    && has_candidate(&tried, current_model.as_deref())
                 {
                     exclude.insert(acct.id);
                     continue;
@@ -4542,10 +4539,7 @@ async fn forward_request(
                 last_5xx = Some((status, headers.clone(), body.clone()));
                 exclude.insert(acct.id);
                 tried_5xx.insert(acct.id);
-                if shared
-                    .account_manager
-                    .has_candidate(Some(&exclude), current_model.as_deref())
-                {
+                if has_candidate(&exclude, current_model.as_deref()) {
                     continue;
                 }
                 // (2) Every account 5xx'd: upstream overload. Back off and retry the fleet — unless
@@ -4595,10 +4589,7 @@ async fn forward_request(
                     exclude.insert(acct.id);
                     let mut tried = exclude.clone();
                     tried.extend(&tried_capacity);
-                    if shared
-                        .account_manager
-                        .has_candidate(Some(&tried), current_model.as_deref())
-                    {
+                    if has_candidate(&tried, current_model.as_deref()) {
                         continue;
                     }
                 }

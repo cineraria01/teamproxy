@@ -892,6 +892,64 @@ fn gateway_add_reads_the_key_from_standard_input() {
     }
 }
 
+/// `gateway add --route` stores the paths the account takes, `accounts` shows them, and a prefix
+/// that cannot be one adds nothing.
+#[test]
+fn gateway_add_route_is_stored_shown_and_checked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("teamgateway.json");
+    save_config_atomic(&cfg_path, &config_on_closed_port(PoolKind::Gateway)).unwrap();
+    let add = |name: &str, extra: &[&str]| {
+        let mut args = vec!["gateway", "add", "--preset", "custom", "--url", "http://127.0.0.1:8940/v1"];
+        args.extend(["--api-key", "sk-local", "--name", name]);
+        args.extend(extra);
+        run_in(tmp.path(), &cfg_path, &args)
+    };
+    let on_disk = || -> Value { serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap() };
+
+    let out = add("plain", &["--json"]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let out = add("video", &["--route", "/v1/videos", "--route=/v1/images/", "--json"]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let routes = json!(["/v1/videos", "/v1/images"]);
+    let added: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(added["routePrefixes"], routes, "{added}");
+    assert_eq!(on_disk()["accounts"][1]["routePrefixes"], routes);
+    assert!(on_disk()["accounts"][0].get("routePrefixes").is_none(), "nothing is written without --route");
+
+    let before = on_disk();
+    for bad in [
+        &["--route", "v1/videos"][..],
+        &["--route", "/v1/../x"],
+        &["--route", "/v1/%2e%2e"],
+        &["--route", "/"],
+        &["--route="],
+        &["--route", "/v1/videos", "--route"],
+        &["--route", "/v1/videos", "--route", "--json"],
+    ] {
+        let out = add("bad", bad);
+        assert_eq!(out.status.code(), Some(2), "{bad:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let out = add("bad", &["--json", "--route", "v1/videos"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap()["error"], "invalid_route");
+    assert_eq!(on_disk(), before, "a refused add writes nothing");
+
+    // Other commands that save the file keep it, and both listings show it.
+    assert!(run_in(tmp.path(), &cfg_path, &["gateway", "rename", "video", "영상"]).status.success());
+    let out = run_in(tmp.path(), &cfg_path, &["gateway", "accounts", "--json"]);
+    let listed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(listed["accounts"][1]["name"], "영상", "{listed}");
+    assert_eq!(listed["accounts"][1]["routePrefixes"], routes, "{listed}");
+    assert!(listed["accounts"][0].get("routePrefixes").is_none(), "{listed}");
+    let out = run_in(tmp.path(), &cfg_path, &["gateway", "accounts"]);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(!lines[0].contains("route=") && lines[1].ends_with("route=/v1/videos,/v1/images"), "{text}");
+    let out = run_in(tmp.path(), &cfg_path, &["gateway", "add", "--help"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("--route"), "the help names it");
+}
+
 #[test]
 fn shortcut_alias_and_default_yolo_rules_match_fleet_contract() {
     use teamproxy_cli::commands::apply_default_yolo_args;

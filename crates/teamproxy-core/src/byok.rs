@@ -1146,7 +1146,7 @@ pub fn is_allowed_byok_upstream_path(canonical_path: &str, pool: PoolKind) -> bo
 
 /// `pathname` (already trailing-slash-trimmed) equals `prefix` (ignoring its trailing slash),
 /// or lies under it segment-wise (`/v1/oauthx` is not under `/v1/oauth`).
-fn path_is_under(pathname: &str, prefix: &str) -> bool {
+pub(crate) fn path_is_under(pathname: &str, prefix: &str) -> bool {
     let base = prefix.trim_end_matches('/');
     pathname
         .strip_prefix(base)

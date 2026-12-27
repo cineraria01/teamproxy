@@ -3,6 +3,7 @@
 //! quota tracking (Anthropic/Ultra/7d_oi/Codex/Agy/Grok/Cursor), reset-credit ledger,
 //! coalesced OAuth token refresh, and quota snapshot persistence.
 
+use crate::byok::{canonical_byok_pathname, path_is_under};
 use crate::codex_reset_credits::{
     classify_reset_credit_outcome, is_codex_reset_credit_pending,
     parse_codex_reset_credits_available, within_codex_reset_credit_grace,
@@ -19,7 +20,7 @@ use crate::providers::agy::{
 use crate::providers::anthropic::{model_quota_label, refresh_access_token};
 use crate::providers::codex::refresh_codex_access_token;
 use crate::providers::cursor::CursorUsage;
-use crate::providers::gateway::GatewayCreditInfo;
+use crate::providers::gateway::{effective_route_prefixes, GatewayCreditInfo};
 use crate::providers::grok::{
     parse_grok_rate_limit, refresh_grok_access_token, GrokRateLimit, GrokUser,
 };
@@ -185,6 +186,17 @@ pub enum AcquireFailureReason {
     AllAuthError,
     /// No account is enabled.
     NoEnabledAccounts,
+    /// Every account takes only its own `routePrefixes`, and none of them covers the path.
+    NoRoute,
+}
+
+/// What an [`AccountManager::acquire_account_for`] request is, besides the model it names.
+#[derive(Debug, Clone, Copy)]
+pub struct RequestKind<'a> {
+    /// Whether its answer carries the account's quota headers.
+    pub measures_quota: bool,
+    /// Its path (no query), for a pool whose accounts have `routePrefixes`.
+    pub path: Option<&'a str>,
 }
 
 /// How old (ms) a quota reading may get before it counts as stale, from the config's
@@ -426,6 +438,9 @@ pub struct LiveAccount {
     pub default_model: Option<String>,
     pub http_referer: Option<String>,
     pub x_title: Option<String>,
+    /// The paths this account takes, and the only ones (`routePrefixes`; empty in every pool but
+    /// Gateway). Read through [`ManagerState::lane`] and [`Self::is_routed`].
+    pub route_prefixes: Vec<String>,
     pub expires_at: Option<i64>,
     pub status: AccountStatus,
     pub subscription_disabled: bool,
@@ -611,6 +626,7 @@ struct Waiter {
     model: Option<String>,
     preferred_uuid: Option<String>,
     measures_quota: bool,
+    path: Option<String>,
     tx: oneshot::Sender<Option<AcquiredAccount>>,
 }
 
@@ -1278,8 +1294,9 @@ impl AccountManager {
             .count()
     }
 
-    /// Why `acquire_account(exclude, .., model, ..)` just returned `None`, judged on the live
-    /// state in this order:
+    /// Why `acquire_account_for(exclude, .., model, ..)` just returned `None`, judged on the live
+    /// state of the accounts that take `path`, in this order:
+    /// - none does although the pool has accounts → `NoRoute`;
     /// - no enabled account → `NoEnabledAccounts`; every enabled one parked `Error` → `AllAuthError`;
     /// - a single-active pool waiting for the account it switches away from → `SwitchDraining`;
     /// - among the accounts outside `exclude` (all live ones when `exclude` covers them all):
@@ -1294,10 +1311,11 @@ impl AccountManager {
         &self,
         exclude: Option<&HashSet<u64>>,
         model: Option<&str>,
+        path: Option<&str>,
     ) -> AcquireFailureReason {
         let mut st = self.lock_state();
         let now = now_ms();
-        st.acquire_failure_reason(exclude, model, now)
+        st.acquire_failure_reason(exclude, model, path, now)
     }
 
     /// True when the account's OAuth access token has expired (an expired credential must never
@@ -1422,6 +1440,7 @@ impl AccountManager {
         let cur_usable = st
             .accounts
             .get(st.current_index)
+            .filter(|a| !a.is_routed())
             .map(|a| a.id)
             .is_some_and(|cur_id| st.is_usable_now_by_id(cur_id, now));
         if cur_usable {
@@ -1559,13 +1578,15 @@ impl AccountManager {
         model: Option<&str>,
         preferred_uuid: Option<&str>,
     ) -> Option<AcquiredAccount> {
-        self.acquire_account_for(exclude, timeout_ms, affinity_key, model, preferred_uuid, true)
+        let kind = RequestKind { measures_quota: true, path: None };
+        self.acquire_account_for(exclude, timeout_ms, affinity_key, model, preferred_uuid, kind)
             .await
     }
 
-    /// [`Self::acquire_account`] for a request whose answer may carry no quota headers
-    /// (`measures_quota: false`): it goes to a measured account in the usual order and never
-    /// spends an unmeasured account's measuring attempts.
+    /// [`Self::acquire_account`] for a request of a given kind. One whose answer may carry no quota
+    /// headers (`measures_quota: false`) goes to a measured account in the usual order and never
+    /// spends an unmeasured account's measuring attempts; one whose `path` some accounts take
+    /// goes to those only.
     pub async fn acquire_account_for(
         &self,
         exclude: Option<&HashSet<u64>>,
@@ -1573,13 +1594,13 @@ impl AccountManager {
         affinity_key: Option<&str>,
         model: Option<&str>,
         preferred_uuid: Option<&str>,
-        measures_quota: bool,
+        kind: RequestKind<'_>,
     ) -> Option<AcquiredAccount> {
         let rx = {
             let mut st = self.lock_state();
             let now = now_ms();
             if let Some(acct) =
-                st.try_acquire(exclude, affinity_key, model, preferred_uuid, measures_quota, now)
+                st.try_acquire(exclude, affinity_key, model, preferred_uuid, kind, now)
             {
                 return Some(acct);
             }
@@ -1590,7 +1611,7 @@ impl AccountManager {
             }
             let can_queue = match preferred_uuid {
                 None => {
-                    st.any_capped(exclude, model, now)
+                    st.any_capped(exclude, model, kind.path, now)
                         || st.single_active_switch_pending(exclude, model, now)
                 }
                 Some(uuid) => st
@@ -1613,7 +1634,8 @@ impl AccountManager {
                 affinity_key: affinity_key.map(str::to_string),
                 model: model.map(str::to_string),
                 preferred_uuid: preferred_uuid.map(str::to_string),
-                measures_quota,
+                measures_quota: kind.measures_quota,
+                path: kind.path.map(str::to_string),
                 tx,
             });
             rx
@@ -2391,14 +2413,19 @@ impl AccountManager {
             .and_then(|a| a.quota.codex_reset_credit_reset_at)
     }
 
-    /// Outside `exclude`, is any account available for `model` with a free slot (JS `anyUsable`)?
-    pub fn any_usable(&self, exclude: Option<&HashSet<u64>>, model: Option<&str>) -> bool {
+    /// Outside `exclude`, is any account that takes `path` available for `model` with a free slot
+    /// (JS `anyUsable`)?
+    pub fn any_usable(
+        &self,
+        exclude: Option<&HashSet<u64>>,
+        model: Option<&str>,
+        path: Option<&str>,
+    ) -> bool {
         let mut st = self.lock_state();
         let now = now_ms();
-        let ids: Vec<u64> = st.accounts.iter().map(|a| a.id).collect();
-        ids.into_iter().any(|id| {
+        st.lane(path).into_iter().any(|id| {
             !exclude.is_some_and(|e| e.contains(&id))
-                && st.is_available_by_id(id, model, now)
+                && st.can_serve_by_id(id, model, now)
                 && st.has_capacity_by_id(id)
         })
     }
@@ -2408,17 +2435,26 @@ impl AccountManager {
     pub fn any_capped(&self, exclude: Option<&HashSet<u64>>, model: Option<&str>) -> bool {
         let mut st = self.lock_state();
         let now = now_ms();
-        st.any_capped(exclude, model, now)
+        st.any_capped(exclude, model, None, now)
     }
 
     /// Outside `exclude`, could any account serve `model` now or once a slot frees
     /// (JS `hasUsable(extra) || hasCapped(extra)`)? False = the request is at a real dead end.
     pub fn has_candidate(&self, exclude: Option<&HashSet<u64>>, model: Option<&str>) -> bool {
+        self.has_candidate_on(None, exclude, model)
+    }
+
+    /// [`Self::has_candidate`] among the accounts that take `path`.
+    pub fn has_candidate_on(
+        &self,
+        path: Option<&str>,
+        exclude: Option<&HashSet<u64>>,
+        model: Option<&str>,
+    ) -> bool {
         let mut st = self.lock_state();
         let now = now_ms();
-        let ids: Vec<u64> = st.accounts.iter().map(|a| a.id).collect();
-        ids.into_iter().any(|id| {
-            !exclude.is_some_and(|e| e.contains(&id)) && st.is_available_by_id(id, model, now)
+        st.lane(path).into_iter().any(|id| {
+            !exclude.is_some_and(|e| e.contains(&id)) && st.can_serve_by_id(id, model, now)
         })
     }
 
@@ -3627,8 +3663,9 @@ impl AccountManager {
         let now = now_ms();
         let mut added = 0usize;
         let mut removed_ids = Vec::new();
-        let title = st.provider.display_title();
-        let limits = PoolLimits::from_config(disk, st.provider);
+        let pool = st.provider;
+        let title = pool.display_title();
+        let limits = PoolLimits::from_config(disk, pool);
         st.switch_threshold = limits.switch_threshold;
         st.reeval_interval_ms = limits.reeval_interval_ms;
         st.max_concurrent_default = limits.max_concurrent_default;
@@ -3726,6 +3763,7 @@ impl AccountManager {
             a.default_model = da.default_model.clone();
             a.http_referer = da.http_referer.clone();
             a.x_title = da.x_title.clone();
+            a.route_prefixes = live_route_prefixes(pool, da);
             // Heals below are picked up by the drain_waiters/reprioritize after the loop.
             if a.provider == PoolKind::Codex {
                 // From disk (persist = false): never echoed back as a metadata event.
@@ -3999,6 +4037,19 @@ impl AccountManager {
             .collect()
     }
 
+    /// [`Self::enabled_non_error_account_ids`] of the accounts that take `path`.
+    pub fn live_account_ids_on(&self, path: Option<&str>) -> HashSet<u64> {
+        let lane = self.lock_state().lane(path);
+        let live = self.enabled_non_error_account_ids();
+        lane.into_iter().filter(|id| live.contains(id)).collect()
+    }
+
+    /// Whether `path` is kept from some of the pool's accounts by `routePrefixes`.
+    pub fn path_narrows_pool(&self, path: Option<&str>) -> bool {
+        let st = self.lock_state();
+        st.lane(path).len() < st.accounts.len()
+    }
+
     /// Return credential-free status JSON (matching `AccountManager.getStatus` contract).
     pub fn get_status(&self, include_identity: bool) -> Value {
         let mut st = self.lock_state();
@@ -4100,29 +4151,29 @@ impl AccountManager {
                 if let Some(ref dm) = a.default_model {
                     obj.insert("defaultModel".to_string(), json!(dm));
                 }
+                if a.is_routed() {
+                    obj.insert("routePrefixes".to_string(), json!(a.route_prefixes));
+                }
                 Value::Object(obj)
             })
             .collect();
 
+        // An account that takes only its own paths is never the one the pool uses now.
+        let can_be_current =
+            |idx: usize| usable_flags.get(idx) == Some(&true) && !st.accounts[idx].is_routed();
         let usable_count = usable_flags.iter().filter(|&&u| u).count();
         let total_count = accounts_json.len();
         let mut root = serde_json::Map::new();
         if include_identity {
             let cur_idx = manual_id
                 .and_then(|mid| st.index_of_id(mid))
-                .filter(|&idx| usable_flags.get(idx).copied().unwrap_or(false))
-                .or_else(|| {
-                    usable_flags
-                        .get(st.current_index)
-                        .copied()
-                        .unwrap_or(false)
-                        .then_some(st.current_index)
-                })
+                .filter(|&idx| can_be_current(idx))
+                .or_else(|| can_be_current(st.current_index).then_some(st.current_index))
                 .or_else(|| {
                     order_ids
                         .iter()
                         .filter_map(|&id| st.index_of_id(id))
-                        .find(|&idx| usable_flags.get(idx).copied().unwrap_or(false))
+                        .find(|&idx| can_be_current(idx))
                 });
             let cur_acct = cur_idx.and_then(|idx| st.accounts.get(idx));
             root.insert(
@@ -4160,11 +4211,21 @@ impl AccountManager {
     /// model's weekly window, capacity cooldown, model quarantine, agy group block); the pool
     /// recovers with the soonest account. Accounts with no known block are not counted.
     pub fn soonest_recovery_ms(&self, model: Option<&str>) -> Option<(i64, Option<String>)> {
+        self.soonest_recovery_ms_on(None, model)
+    }
+
+    /// [`Self::soonest_recovery_ms`] among the accounts that take `path`.
+    pub fn soonest_recovery_ms_on(
+        &self,
+        path: Option<&str>,
+        model: Option<&str>,
+    ) -> Option<(i64, Option<String>)> {
         let st = self.lock_state();
         let now = now_ms();
+        let lane = st.lane(path);
         let mut best_ms = i64::MAX;
         let mut best_plan: Option<String> = None;
-        for a in &st.accounts {
+        for a in st.accounts.iter().filter(|a| lane.contains(&a.id)) {
             if !a.enabled || a.status == AccountStatus::Error {
                 continue;
             }
@@ -4264,6 +4325,14 @@ fn find_live_account_by_id_or_name(accounts: &[LiveAccount], target: &str) -> Op
     accounts.iter().position(|a| a.name == target)
 }
 
+/// An account's `routePrefixes` as the live pool reads them: only the gateway pool has any.
+fn live_route_prefixes(pool: PoolKind, acct: &AccountConfig) -> Vec<String> {
+    match pool {
+        PoolKind::Gateway => effective_route_prefixes(acct.route_prefixes.as_deref()),
+        _ => Vec::new(),
+    }
+}
+
 fn build_live_account(
     id: u64,
     index: usize,
@@ -4323,6 +4392,7 @@ fn build_live_account(
         default_model: acct.default_model.clone(),
         http_referer: acct.http_referer.clone(),
         x_title: acct.x_title.clone(),
+        route_prefixes: live_route_prefixes(pool_provider, acct),
         expires_at: normalize_expires_at(acct.expires_at),
         status,
         subscription_disabled: org_disabled,
@@ -4362,6 +4432,11 @@ fn build_live_account(
 }
 
 impl LiveAccount {
+    /// It takes only its own paths (`routePrefixes`), never the pool's ordinary requests.
+    fn is_routed(&self) -> bool {
+        !self.route_prefixes.is_empty()
+    }
+
     /// Record an OAuth refresh `(previous, new)` into this account's unsaved rotation chain under
     /// the `ManagerState` lock so no concurrent disk sync can roll back to a spent link.
     fn record_token_rotation(&mut self, event: &TokenRefreshEvent) {
@@ -4855,7 +4930,37 @@ impl ManagerState {
         false
     }
 
+    /// The accounts a request for `path` may go to — the one rule of `routePrefixes`: when some
+    /// account's prefix covers the path, only the accounts whose prefix does (turned off or
+    /// resting ones included, so the request never leaks to an account of another kind);
+    /// otherwise, and for `None`, only the accounts without a prefix.
+    fn lane(&self, path: Option<&str>) -> Vec<u64> {
+        self.claimed_lane(path).unwrap_or_else(|| {
+            self.accounts.iter().filter(|a| !a.is_routed()).map(|a| a.id).collect()
+        })
+    }
+
+    /// [`Self::lane`] when some account's prefix covers `path`.
+    fn claimed_lane(&self, path: Option<&str>) -> Option<Vec<u64>> {
+        let raw = path.filter(|_| self.accounts.iter().any(LiveAccount::is_routed))?;
+        let path = canonical_byok_pathname(raw).unwrap_or_else(|| raw.to_string());
+        let lane: Vec<u64> = self
+            .accounts
+            .iter()
+            .filter(|a| a.route_prefixes.iter().any(|p| path_is_under(&path, p)))
+            .map(|a| a.id)
+            .collect();
+        (!lane.is_empty()).then_some(lane)
+    }
+
+    /// Can the account take the pool's ordinary requests for `model` now? Everything that moves
+    /// or follows the current account asks this, so an account with `routePrefixes` never becomes
+    /// it; requests on such an account's path ask [`Self::can_serve_by_id`].
     fn is_available_by_id(&mut self, id: u64, model: Option<&str>, now: i64) -> bool {
+        self.account_by_id(id).is_some_and(|a| !a.is_routed()) && self.can_serve_by_id(id, model, now)
+    }
+
+    fn can_serve_by_id(&mut self, id: u64, model: Option<&str>, now: i64) -> bool {
         let Some(pos) = self.index_of_id(id) else {
             return false;
         };
@@ -5022,6 +5127,9 @@ impl ManagerState {
         let Some(pos) = self.index_of_id(id) else {
             return Some("removed");
         };
+        if self.accounts[pos].is_routed() {
+            return Some("route-only");
+        }
         if !self.accounts[pos].enabled {
             return Some("disabled");
         }
@@ -5076,6 +5184,7 @@ impl ManagerState {
         if let Some(why) = self.manual_block(id, false, now) {
             let text = match why {
                 "removed" => "removed",
+                "route-only" => "it takes only its own paths now",
                 "disabled" => "disabled",
                 "error" => "error",
                 "throttled" => "throttled",
@@ -5133,7 +5242,7 @@ impl ManagerState {
         let mut soonest_id = None;
         let mut soonest_time = i64::MAX;
         for a in &self.accounts {
-            if !a.enabled || a.status == AccountStatus::Error {
+            if !a.enabled || a.status == AccountStatus::Error || a.is_routed() {
                 continue;
             }
             if self.is_capacity_cooling(a, model, now) {
@@ -5202,12 +5311,18 @@ impl ManagerState {
                 self.recover_soonest(model, now)
             };
         }
+        self.best_of(eligible_ids, model, now)
+    }
+
+    /// The first of `eligible_ids` in the usual order; a tie goes to the next one after the
+    /// current account. Moves nothing.
+    fn best_of(&self, mut eligible_ids: Vec<u64>, model: Option<&str>, now: i64) -> Option<u64> {
         eligible_ids.sort_by(|&ia, &ib| {
             let a = self.account_by_id(ia).unwrap();
             let b = self.account_by_id(ib).unwrap();
             self.selection_compare(a, b, model, now)
         });
-        let top = self.account_by_id(eligible_ids[0]).unwrap();
+        let top = self.account_by_id(*eligible_ids.first()?)?;
         let p0 = top.priority.unwrap_or(i64::MAX);
         let w0 = self.weekly_reset_time(top, model, now);
         let r0 = self.session_reset_time(top, model, now);
@@ -5513,12 +5628,17 @@ impl ManagerState {
         &mut self,
         exclude: Option<&HashSet<u64>>,
         model: Option<&str>,
+        path: Option<&str>,
         now: i64,
     ) -> AcquireFailureReason {
+        let lane = self.lane(path);
+        if lane.is_empty() && !self.accounts.is_empty() {
+            return AcquireFailureReason::NoRoute;
+        }
         let enabled: Vec<(u64, bool)> = self
             .accounts
             .iter()
-            .filter(|a| a.enabled)
+            .filter(|a| a.enabled && lane.contains(&a.id))
             .map(|a| (a.id, a.status == AccountStatus::Error))
             .collect();
         if enabled.is_empty() {
@@ -5532,7 +5652,7 @@ impl ManagerState {
             return AcquireFailureReason::SwitchDraining;
         }
         // The accounts this request may still use; when it has excluded every one of them the
-        // answer describes the pool as a whole.
+        // answer describes all of them.
         let mut candidates: Vec<u64> = live
             .iter()
             .copied()
@@ -5544,7 +5664,7 @@ impl ManagerState {
         let mut short_ms: Option<i64> = None;
         for &id in &candidates {
             // Servable but no free slot (or a lapsed cooldown still draining in-flight requests).
-            if self.is_available_by_id(id, model, now) {
+            if self.can_serve_by_id(id, model, now) {
                 return AcquireFailureReason::AllCapped;
             }
             if self.is_near_quota_by_id(id, model, now) {
@@ -5567,13 +5687,18 @@ impl ManagerState {
         }
     }
 
-    fn any_capped(&mut self, exclude: Option<&HashSet<u64>>, model: Option<&str>, now: i64) -> bool {
-        let ids: Vec<u64> = self.accounts.iter().map(|a| a.id).collect();
-        for id in ids {
+    fn any_capped(
+        &mut self,
+        exclude: Option<&HashSet<u64>>,
+        model: Option<&str>,
+        path: Option<&str>,
+        now: i64,
+    ) -> bool {
+        for id in self.lane(path) {
             if exclude.is_some_and(|e| e.contains(&id)) {
                 continue;
             }
-            if self.is_available_by_id(id, model, now) && !self.has_capacity_by_id(id) {
+            if self.can_serve_by_id(id, model, now) && !self.has_capacity_by_id(id) {
                 return true;
             }
         }
@@ -5586,9 +5711,23 @@ impl ManagerState {
         affinity_key: Option<&str>,
         model: Option<&str>,
         preferred_uuid: Option<&str>,
-        measures_quota: bool,
+        kind: RequestKind<'_>,
         now: i64,
     ) -> Option<AcquiredAccount> {
+        let measures_quota = kind.measures_quota;
+        if let Some(mut lane) = self.claimed_lane(kind.path) {
+            // Beside the pool's order: the current account, a manual pick and the connection's
+            // affinity are about the other requests and stay as they are.
+            lane.retain(|&id| {
+                !exclude.is_some_and(|e| e.contains(&id))
+                    && self.can_serve_by_id(id, model, now)
+                    && self.has_capacity_by_id(id)
+            });
+            let id = self.best_of(lane, model, now)?;
+            let a = self.account_by_id_mut(id)?;
+            a.inflight += 1;
+            return Some(AcquiredAccount::from(&*a));
+        }
         if self.single_active_account {
             // One account serves at a time (Codex sequential routing, dd2445e): while an account
             // is busy a request joins it or waits for it to drain — a failover retry or a
@@ -5744,7 +5883,7 @@ impl ManagerState {
                 waiter.affinity_key.as_deref(),
                 waiter.model.as_deref(),
                 waiter.preferred_uuid.as_deref(),
-                waiter.measures_quota,
+                RequestKind { measures_quota: waiter.measures_quota, path: waiter.path.as_deref() },
                 now,
             ) {
                 let id = acct.id;
@@ -5765,7 +5904,7 @@ impl ManagerState {
             }
             let can_wait = match waiter.preferred_uuid.as_deref() {
                 None => {
-                    self.any_capped(ex, waiter.model.as_deref(), now)
+                    self.any_capped(ex, waiter.model.as_deref(), waiter.path.as_deref(), now)
                         || self.single_active_switch_pending(ex, waiter.model.as_deref(), now)
                 }
                 Some(uuid) => self
@@ -5822,13 +5961,15 @@ impl ManagerState {
     }
 
     fn has_other_available_by_id(&mut self, account_id: u64, now: i64) -> bool {
+        // An account kept to its own paths cannot stand in for the others, nor they for it.
+        let routed = self.account_by_id(account_id).is_some_and(LiveAccount::is_routed);
         let ids: Vec<u64> = self
             .accounts
             .iter()
-            .filter(|a| a.id != account_id)
+            .filter(|a| a.id != account_id && a.is_routed() == routed)
             .map(|a| a.id)
             .collect();
-        ids.into_iter().any(|id| self.is_available_by_id(id, None, now))
+        ids.into_iter().any(|id| self.can_serve_by_id(id, None, now))
     }
 
     fn mark_auth_error_by_id(&mut self, account_id: u64, reason: &str, now: i64) {
@@ -6097,6 +6238,9 @@ mod tests {
     /// Queue wait for an acquire the test releases a slot for: generous, so it never times out.
     const QUEUED_MS: u64 = HANG_GUARD.as_millis() as u64;
 
+    /// A request whose answer carries no quota headers.
+    const UNMEASURING: RequestKind<'static> = RequestKind { measures_quota: false, path: None };
+
     fn make_agy_account(name: &str, enabled: Option<bool>, priority: Option<i64>) -> AccountConfig {
         AccountConfig {
             name: name.to_string(),
@@ -6341,8 +6485,8 @@ mod tests {
     async fn a_queued_unmetered_request_spends_no_measuring_attempt() {
         let am = claude_pool(&["only"]);
         am.state.lock().unwrap().accounts[0].max_concurrent = 1;
-        let held = am.acquire_account_for(None, 0, None, None, None, false).await.unwrap();
-        let mut queued = Box::pin(am.acquire_account_for(None, QUEUED_MS, None, None, None, false));
+        let held = am.acquire_account_for(None, 0, None, None, None, UNMEASURING).await.unwrap();
+        let mut queued = Box::pin(am.acquire_account_for(None, QUEUED_MS, None, None, None, UNMEASURING));
         never_finishes("an acquire while the only slot is held", &mut queued).await;
         am.release_account(held.id);
         assert_eq!(queued.await.unwrap().name, "only");
@@ -6379,7 +6523,7 @@ mod tests {
         measure_weekly(&am, "soon", 5);
         let tries = |am: &AccountManager| am.state.lock().unwrap().accounts[0].warmup_tries;
         for key in [None, Some("conn"), Some("conn")] {
-            let a = am.acquire_account_for(None, 0, key, None, None, false).await.unwrap();
+            let a = am.acquire_account_for(None, 0, key, None, None, UNMEASURING).await.unwrap();
             assert_eq!(a.name, "soon");
             am.release_account(a.id);
         }
@@ -6389,12 +6533,12 @@ mod tests {
         am.release_account(a.id);
         // A manual pick is the operator's: it serves these requests even when unmeasured.
         am.use_account("unmeasured");
-        let a = am.acquire_account_for(None, 0, None, None, None, false).await.unwrap();
+        let a = am.acquire_account_for(None, 0, None, None, None, UNMEASURING).await.unwrap();
         assert_eq!(a.name, "unmeasured");
         am.release_account(a.id);
         // With nothing measured at all the request is still served.
         let am = claude_pool(&["a", "b"]);
-        assert!(am.acquire_account_for(None, 0, None, None, None, false).await.is_some());
+        assert!(am.acquire_account_for(None, 0, None, None, None, UNMEASURING).await.is_some());
         assert_eq!(tries(&am), 0);
     }
 
@@ -7336,6 +7480,7 @@ mod tests {
                 model: None,
                 preferred_uuid: None,
                 measures_quota: true,
+                path: None,
                 tx,
             });
         }
@@ -8146,10 +8291,10 @@ mod tests {
         let am = AccountManager::from_config(&cfg);
         let ids = ids_of(&am);
         let only_a: HashSet<u64> = [ids[1]].into_iter().collect();
-        assert!(am.any_usable(Some(&only_a), None));
+        assert!(am.any_usable(Some(&only_a), None, None));
         let held = am.acquire_account(Some(&only_a), 0, None, None, None).await.unwrap();
         assert_eq!(held.id, ids[0]);
-        assert!(!am.any_usable(Some(&only_a), None));
+        assert!(!am.any_usable(Some(&only_a), None, None));
         assert!(am.any_capped(Some(&only_a), None));
         assert!(am.has_candidate(Some(&only_a), None), "a capped account is still a candidate");
         am.mark_model_unsupported(ids[0], "m", 60_000);
@@ -8928,6 +9073,112 @@ mod tests {
         (am, ids)
     }
 
+    // ---- gateway `routePrefixes` -------------------------------------------------------
+
+    fn gateway_cfg(accounts: Value) -> TeamProxyConfig {
+        serde_json::from_value(json!({ "provider": "gateway", "accounts": accounts })).unwrap()
+    }
+
+    fn gateway_key(name: &str, routes: &[&str]) -> Value {
+        json!({ "name": name, "type": "apikey", "apiKey": format!("key-{name}"), "maxConcurrent": 1,
+                "routePrefixes": routes })
+    }
+
+    fn on_path(path: &str) -> RequestKind<'_> {
+        RequestKind { measures_quota: true, path: Some(path) }
+    }
+
+    /// A request waiting for a busy account keeps to its path when an account of the other kind is
+    /// added meanwhile — the very moment a video account is registered on a busy pool.
+    #[tokio::test]
+    async fn a_queued_request_never_moves_to_an_account_of_another_path() {
+        let (chat, video) = (gateway_key("chat", &[]), gateway_key("video", &["/v1/videos"]));
+        for (first, own, second) in [(&chat, "/v1/chat/completions", &video), (&video, "/v1/videos", &chat)] {
+            let am = AccountManager::from_config(&gateway_cfg(json!([first])));
+            let held = am.acquire_account_for(None, 0, None, None, None, on_path(own)).await.unwrap();
+            let mut queued =
+                Box::pin(am.acquire_account_for(None, QUEUED_MS, Some("conn"), None, None, on_path(own)));
+            never_finishes("an acquire while the only slot of its path is held", &mut queued).await;
+
+            assert_eq!(am.sync_accounts_from_disk(&gateway_cfg(json!([first, second]))), 1);
+            never_finishes("an acquire offered an account of another path", &mut queued).await;
+            am.release_account(held.id);
+            assert_eq!(within("the freed slot", queued).await.unwrap().id, held.id, "{own}");
+        }
+    }
+
+    /// The setting follows the config file while the pool runs: an account that starts taking only
+    /// its own paths stops being the current one and the manual pick, and comes back when it ends.
+    #[test]
+    fn route_prefixes_follow_the_config_and_give_up_the_current_place() {
+        let open = json!([gateway_key("a", &[]), gateway_key("b", &[])]);
+        let routed = json!([gateway_key("a", &["/v1/videos/"]), gateway_key("b", &[])]);
+        let am = AccountManager::from_config(&gateway_cfg(open.clone()));
+        assert!(am.use_account("a").ok);
+        let seen = |am: &AccountManager| {
+            let st = am.get_status(true);
+            (st["currentAccount"].clone(), st["manualAccount"]["name"].clone(), st["accounts"][0]["routePrefixes"].clone())
+        };
+        assert_eq!(seen(&am), (json!("a"), json!("a"), Value::Null));
+
+        am.sync_accounts_from_disk(&gateway_cfg(routed.clone()));
+        assert_eq!(seen(&am), (json!("b"), Value::Null, json!(["/v1/videos"])));
+        assert_eq!(am.use_account("a").reason, Some("route-only"));
+        assert_eq!(am.get_active_account(None, None).unwrap().name, "b");
+        assert_eq!(am.rotate_active_account(None, None)["rotated"], false, "nothing to rotate to");
+
+        // A saved snapshot of when `a` was in use does not bring it back.
+        let mut snap = am.export_quota_snapshot(None);
+        snap.current_account_id = None;
+        snap.current_account = Some("a".to_string());
+        let restarted = AccountManager::from_config(&gateway_cfg(routed));
+        restarted.import_quota_snapshot(&snap);
+        restarted.apply_startup_priority();
+        assert_eq!(seen(&restarted).0, json!("b"));
+
+        am.sync_accounts_from_disk(&gateway_cfg(open));
+        assert!(am.use_account("a").ok);
+        assert_eq!(seen(&am).0, json!("a"));
+    }
+
+    #[test]
+    fn failure_reasons_and_recovery_are_judged_within_the_path() {
+        let am = AccountManager::from_config(&gateway_cfg(json!([
+            gateway_key("chat", &[]),
+            gateway_key("video", &["/v1/videos"]),
+        ])));
+        let ids = ids_of(&am);
+        let (chat, video) = (Some("/v1/models"), Some("/v1/videos/1"));
+        am.mark_rate_limited(ids[1], 600);
+        assert!(matches!(
+            am.acquire_failure_reason(None, None, video),
+            AcquireFailureReason::ShortCooldown { retry_ms } if retry_ms > 500_000
+        ));
+        assert_eq!(am.soonest_recovery_ms_on(chat, None), None);
+        assert!(am.soonest_recovery_ms_on(video, None).is_some_and(|(ms, _)| ms > 500_000));
+        assert!(!am.has_candidate_on(video, None, None) && am.has_candidate_on(chat, None, None));
+        assert!(!am.any_usable(None, None, video) && am.any_usable(None, None, chat));
+        // Neither stands in for the other when the last account is about to be parked.
+        assert!(!am.has_other_available_account(ids[0]) && !am.has_other_available_account(ids[1]));
+
+        am.set_enabled("chat", false);
+        assert_eq!(am.acquire_failure_reason(None, None, chat), AcquireFailureReason::NoEnabledAccounts);
+        let only_video = AccountManager::from_config(&gateway_cfg(json!([gateway_key("v", &["/v1/videos"])])));
+        assert_eq!(only_video.acquire_failure_reason(None, None, chat), AcquireFailureReason::NoRoute);
+        let empty = AccountManager::from_config(&gateway_cfg(json!([])));
+        assert_eq!(empty.acquire_failure_reason(None, None, chat), AcquireFailureReason::NoEnabledAccounts);
+    }
+
+    /// Only the gateway pool reads the setting.
+    #[test]
+    fn other_pools_ignore_route_prefixes() {
+        let mut a = acct("codex", "a");
+        a.route_prefixes = Some(vec!["/v1/videos".to_string()]);
+        let am = manager(PoolKind::Codex, vec![a]);
+        assert_eq!(am.get_active_account(None, None).unwrap().name, "a");
+        assert!(!am.path_narrows_pool(Some("/v1/videos")));
+    }
+
     #[test]
     fn b1_failure_reason_tells_disabled_auth_capped_short_and_quota_apart() {
         let model = Some("gemini-3-pro");
@@ -8940,7 +9191,7 @@ mod tests {
         };
         set(&|a| a.enabled = false);
         assert_eq!(
-            am.acquire_failure_reason(None, model),
+            am.acquire_failure_reason(None, model, None),
             AcquireFailureReason::NoEnabledAccounts
         );
         set(&|a| {
@@ -8948,7 +9199,7 @@ mod tests {
             a.status = AccountStatus::Error;
             a.error_reason = Some("auth-revoked".to_string());
         });
-        assert_eq!(am.acquire_failure_reason(None, model), AcquireFailureReason::AllAuthError);
+        assert_eq!(am.acquire_failure_reason(None, model, None), AcquireFailureReason::AllAuthError);
         set(&|a| {
             a.status = AccountStatus::Active;
             a.error_reason = None;
@@ -8960,7 +9211,7 @@ mod tests {
             let a = &mut st.accounts[0];
             a.inflight = a.max_concurrent;
         }
-        assert_eq!(am.acquire_failure_reason(None, model), AcquireFailureReason::AllCapped);
+        assert_eq!(am.acquire_failure_reason(None, model, None), AcquireFailureReason::AllCapped);
         // The capped one now throttled for a few seconds: a short cooldown, not the week.
         {
             let mut st = am.state.lock().unwrap();
@@ -8969,7 +9220,7 @@ mod tests {
             a.status = AccountStatus::Throttled;
             a.rate_limited_until = Some(now_ms() + 5_000);
         }
-        match am.acquire_failure_reason(None, model) {
+        match am.acquire_failure_reason(None, model, None) {
             AcquireFailureReason::ShortCooldown { retry_ms } => {
                 assert!(retry_ms > 0 && retry_ms <= 5_000, "retry_ms={retry_ms}")
             }
@@ -8984,13 +9235,13 @@ mod tests {
         }
         am.mark_capacity_cooldown(ids[0], "gemini-3-pro", 8_000);
         assert!(matches!(
-            am.acquire_failure_reason(None, model),
+            am.acquire_failure_reason(None, model, None),
             AcquireFailureReason::ShortCooldown { retry_ms } if retry_ms > 5_000 && retry_ms <= 8_000
         ));
         // Both quota-blocked: exhausted.
         am.clear_capacity_cooldown(ids[0], "gemini-3-pro");
         am.block_agy_group(ids[0], "gemini", 7 * DAY);
-        assert_eq!(am.acquire_failure_reason(None, model), AcquireFailureReason::QuotaExhausted);
+        assert_eq!(am.acquire_failure_reason(None, model, None), AcquireFailureReason::QuotaExhausted);
     }
 
     /// A Codex pool leaving an account that still has requests in flight is not "out of slots":
@@ -9005,13 +9256,13 @@ mod tests {
             st.serving_home = Some(ids[0]);
             st.accounts[0].inflight = st.accounts[0].max_concurrent;
         }
-        assert_eq!(am.acquire_failure_reason(None, None), AcquireFailureReason::AllCapped);
+        assert_eq!(am.acquire_failure_reason(None, None, None), AcquireFailureReason::AllCapped);
         am.mark_rate_limited(ids[0], 3_600);
-        assert_eq!(am.acquire_failure_reason(None, None), AcquireFailureReason::SwitchDraining);
+        assert_eq!(am.acquire_failure_reason(None, None, None), AcquireFailureReason::SwitchDraining);
         // With nowhere to switch to, the limit itself is the cause.
         am.mark_rate_limited(ids[1], 3_600);
         assert!(matches!(
-            am.acquire_failure_reason(None, None),
+            am.acquire_failure_reason(None, None, None),
             AcquireFailureReason::ShortCooldown { .. }
         ));
     }
@@ -9253,7 +9504,7 @@ mod tests {
         am.block_agy_group(ids[0], "gemini", 7 * DAY);
         am.mark_rate_limited(ids[0], 3);
         // No model → no group gates the request (near check); only the 3s throttle holds it.
-        match am.acquire_failure_reason(None, None) {
+        match am.acquire_failure_reason(None, None, None) {
             AcquireFailureReason::ShortCooldown { retry_ms } => {
                 assert!(retry_ms > 0 && retry_ms <= 3_000, "retry_ms={retry_ms}")
             }
