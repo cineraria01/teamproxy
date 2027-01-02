@@ -446,10 +446,21 @@ pub fn resolve_cursor_bin() -> Result<PathBuf, crate::cli_tools::UnifiedCliOnly>
 /// backend pointed at the proxy. The host must be `localhost` — with an IP, cursor-agent sends
 /// inference straight to Cursor.
 pub fn build_cursor_run_env(port: u16) -> HashMap<OsString, OsString> {
-    child_env_os(
+    let mut env = child_env_os(
         &[("CURSOR_API_ENDPOINT", format!("http://localhost:{port}"))],
         &["TEAMCLAUDE_PROVIDER", "TEAMCLAUDE_CONFIG"],
-    )
+    );
+    env.insert(OsString::from("CURSOR_WEBSITE_URL"), cursor_cli_website_url());
+    env
+}
+
+/// The `CURSOR_WEBSITE_URL` cursor-agent needs beside the proxy's endpoint: given an endpoint it
+/// does not know and no web address, it opens its own login page on that endpoint (a 404). One
+/// the user has set stays as it is.
+pub fn cursor_cli_website_url() -> OsString {
+    std::env::var_os("CURSOR_WEBSITE_URL")
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| OsString::from(CURSOR_WEBSITE_URL))
 }
 
 // ── Cursor OpenAI-compatible surface & isolated lane helpers ─────────────
@@ -907,6 +918,8 @@ mod tests {
             env.get(&OsString::from("CURSOR_API_ENDPOINT")),
             Some(&OsString::from("http://localhost:3460"))
         );
+        // Without it cursor-agent opens its login page on the endpoint above.
+        assert!(env.contains_key(&OsString::from("CURSOR_WEBSITE_URL")));
         assert!(!env.contains_key(&OsString::from("TEAMCLAUDE_CONFIG")));
     }
 }

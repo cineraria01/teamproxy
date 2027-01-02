@@ -1742,6 +1742,58 @@ fn env_prints_the_port_of_the_running_server() {
     assert_eq!(env_line(), line_for(state.port), "the running server's own port");
 }
 
+/// cursor-agent builds its login page's address from an API endpoint it does not know, so the
+/// proxy's own address alone opens a 404 (`http://localhost:<port>/loginDeepControl…`): `run` and
+/// `env` name Cursor's web address too, and leave one the user has set as it is.
+#[test]
+fn cursor_login_page_stays_on_the_cursor_website() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let cfg_path = home.join("teambuild.json");
+    let mut cfg = lifecycle_config(PoolKind::Cursor);
+    cfg.proxy.port = closed_port();
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let cfg_s = cfg_path.to_str().unwrap();
+    // (what the user's shell has, what cursor-agent must get); empty is the same as unset.
+    let own = "https://own.example/a'b";
+    let cases = [(None, "https://cursor.com"), (Some(""), "https://cursor.com"), (Some(own), own)];
+    let cli = |args: &[&str], set: Option<&str>| {
+        let mut cmd = isolated_cli_command(home, args);
+        cmd.env("TEAMCLAUDE_CONFIG", &cfg_path).env_remove("CURSOR_WEBSITE_URL").stdin(Stdio::null());
+        cmd.envs(set.map(|v| ("CURSOR_WEBSITE_URL", v)));
+        cmd
+    };
+
+    for (set, want) in cases {
+        let out = run_isolated(&mut cli(&["cursor", "env", "--config", cfg_s], set));
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8(out.stdout).unwrap();
+        let expected = [
+            format!("export CURSOR_API_ENDPOINT=\"http://localhost:{}\"", cfg.proxy.port),
+            format!("export CURSOR_WEBSITE_URL='{}'", want.replace('\'', r"'\''")),
+        ];
+        assert_eq!(text.lines().collect::<Vec<_>>(), expected, "{set:?}");
+    }
+
+    let bin_dir = home.join("fake-bin");
+    let Some(fake) = fake_cli(&bin_dir, "cursor-agent", "unused") else { return };
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\nprintf '%s\\n' \"${CURSOR_API_ENDPOINT-unset}\" \"${CURSOR_WEBSITE_URL-unset}\" > \"${0%/*}/env\"\nexit 7\n",
+    )
+    .unwrap();
+    let _guard = ServerGuard::for_pool(home, &cfg_path, "cursor");
+    let up = run_lifecycle(home, &cfg_path, &["cursor", "server", "--daemon", "--port", "0", "--config", cfg_s]);
+    assert!(up.status.success(), "stderr: {}", String::from_utf8_lossy(&up.stderr));
+    let port = teamproxy_core::config::read_server_state(&cfg_path).expect("daemon wrote .server.json").port;
+    for (set, want) in cases {
+        let out = run_isolated(cli(&["cursor", "run"], set).env("TEAMBUILD_CURSOR_BIN", &fake));
+        assert_eq!(out.status.code(), Some(7), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let env = std::fs::read_to_string(bin_dir.join("env")).unwrap();
+        assert_eq!(env.lines().collect::<Vec<_>>(), [format!("http://localhost:{port}").as_str(), want], "{set:?}");
+    }
+}
+
 /// A `tailscale` that only writes down, one line per call, what it was asked. `None` on Windows.
 fn fake_tailscale(dir: &std::path::Path) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let ts = fake_cli(dir, "tailscale", "unused")?;

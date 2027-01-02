@@ -57,7 +57,8 @@ use teamproxy_core::providers::codex::{
     resolve_codex_cli_bin, revoke_codex_refresh_token, CodexCredentials,
 };
 use teamproxy_core::providers::cursor::{
-    build_cursor_run_env, login_cursor_browser, read_cursor_local_login, resolve_cursor_bin,
+    build_cursor_run_env, cursor_cli_website_url, login_cursor_browser, read_cursor_local_login,
+    resolve_cursor_bin,
 };
 use teamproxy_core::providers::gateway::{
     build_gateway_run_env, check_route_prefix, resolve_account_base_url, GatewayPreset,
@@ -4074,6 +4075,8 @@ async fn cmd_env(pool: PoolKind, config_path: &Path, _args: &[String]) -> Result
         }
         PoolKind::Cursor => {
             println!("export CURSOR_API_ENDPOINT=\"http://localhost:{port}\"");
+            let website = cursor_cli_website_url();
+            println!("export CURSOR_WEBSITE_URL={}", posix_single_quote(&website.to_string_lossy()));
         }
         PoolKind::Gateway => {
             let default_model = cfg

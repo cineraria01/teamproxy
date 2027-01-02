@@ -109,6 +109,9 @@ change. Zero runtime dependencies (`node:http2` only).
   `CURSOR_API_ENDPOINT=http://localhost:<port>` and the user's normal environment. Binary: `TEAMCURSOR_CURSOR_BIN` →
   `$HOME/.local/bin/cursor-agent` → bare `cursor-agent`; ENOENT names the resolved path. cursor-agent must be signed in
   locally once.
+  `CURSOR_WEBSITE_URL=https://cursor.com` goes with the endpoint (`cursor env` prints both; one the user has set stays):
+  with the endpoint alone, cursor-agent opens its own login page on the proxy, `http://localhost:<port>/loginDeepControl…`
+  → 404 (measured 2027-01-02, 2026.12.02-8b70b6c).
 - Never revoke or delete anyone's tokens.
 
 ### Proxy
